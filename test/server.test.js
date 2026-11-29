@@ -4029,8 +4029,21 @@ test('45. STORAGE_BACKEND=s3 (MEGA S4 full media + proxies mode) stores original
   assert.ok(s3Objects.has(s3ProxyKeyA), 'Auto-generated image proxy should be stored in MEGA S4');
   assert.deepEqual(await listLocalStorageFiles(ctx.storageDir), [], 'Local STORAGE_DIR must remain empty in S3 mode');
 
-  // 3. 360px grid thumbnail generated from S3 proxy & cached on local SSD DATA_DIR/thumb-cache
+  // 3. 360px grid thumbnail is pre-warmed by background ProxyQueue onto local SSD DATA_DIR/thumb-cache (0 S3 GETs!)
+  //    AND also regenerates on-demand from the S3 proxy if cleared from local SSD cache
   const getsBeforeThumb = stats.gets;
+  const thumbWarm = await ctx.request(`/api/photo/${hashA}/preview?size=thumb`, {
+    headers: { ...aliceHeaders, Accept: 'image/webp,image/*,*/*' },
+  });
+  assert.equal(thumbWarm.status, 200);
+  assert.equal(thumbWarm.headers['x-thumb-cache'], 'hit');
+  assert.equal(thumbWarm.headers['x-photo-variant'], 'thumb-webp');
+  assert.equal(thumbWarm.headers['content-type'], 'image/webp');
+  assert.ok(thumbWarm.buffer.length > 50 && thumbWarm.buffer.length < realJpegA.length);
+  assert.equal(stats.gets, getsBeforeThumb, 'Pre-warmed SSD thumb must serve with 0 S3 calls');
+
+  // Clear local SSD thumb to verify on-demand S3 proxy -> SSD generation & subsequent cache hit
+  await fsp.unlink(path.join(ctx.dataDir, 'thumb-cache', 'alice', `${hashA}.webp`));
   const thumb1 = await ctx.request(`/api/photo/${hashA}/preview?size=thumb`, {
     headers: { ...aliceHeaders, Accept: 'image/webp,image/*,*/*' },
   });
@@ -4039,7 +4052,7 @@ test('45. STORAGE_BACKEND=s3 (MEGA S4 full media + proxies mode) stores original
   assert.equal(thumb1.headers['x-photo-variant'], 'thumb-webp');
   assert.equal(thumb1.headers['content-type'], 'image/webp');
   assert.ok(thumb1.buffer.length > 50 && thumb1.buffer.length < realJpegA.length);
-  assert.equal(stats.gets, getsBeforeThumb + 1, 'First thumb fetch should read S3 proxy once');
+  assert.equal(stats.gets, getsBeforeThumb + 1, 'Cold SSD thumb fetch should read S3 proxy once');
 
   const thumb2 = await ctx.request(`/api/photo/${hashA}/preview?size=thumb`, {
     headers: { ...aliceHeaders, Accept: 'image/webp,image/*,*/*' },
@@ -4849,8 +4862,10 @@ test('51) HEIC/HEIF conversion capability, Docker libheif packages, browser-safe
   assert.ok(webAppJs.includes("THUMB_DISK_CACHE_NAME = 'photohub-thumbs-v2'"));
   assert.ok(webAppJs.includes("LEGACY_THUMB_DISK_CACHE_NAME = 'photohub-thumbs-v1'"));
   assert.ok(webAppJs.includes('isNonBrowserImageContentType'));
-  assert.ok(webIndexHtml.includes('/web/app.js?v=15'));
-  assert.ok(webSwJs.includes('photohub-shell-v15'));
+  const appJsVer = /\/web\/app\.js\?v=(\d+)/.exec(webIndexHtml);
+  const swVer = /photohub-shell-v(\d+)/.exec(webSwJs);
+  assert.ok(appJsVer && Number(appJsVer[1]) >= 15, 'index.html should cache-bust app.js at v15+');
+  assert.ok(swVer && Number(swVer[1]) >= 15, 'sw.js should use photohub-shell-v15+');
 
   // Start test server and verify /api/health + fallback from unreadable .heic proxy to valid PNG master
   const ctx = await startTestServer({
@@ -5005,4 +5020,194 @@ test('52) iOS zero-App-Group Share Extension, mixed-media activation rule, hando
   assert.ok(authSwift.includes('refreshGatewayRouteIfStale') && authSwift.includes('resolved.refreshedToken'));
   assert.ok(apiSwift.includes('catch let apiErr as APIClientError'));
   assert.ok(iosWorkflow.includes('PhotoHubShareExtension.appex'));
+});
+
+test('53) Backend HDR tone-mapping, HEIC proxy migration, storage hygiene, and Webpage v16 UX upgrades work end-to-end', async (t) => {
+  const fs = require('fs');
+  const {
+    buildVideoEncodeArgs,
+    getCapabilities,
+    resolveThumbCacheDir,
+  } = require('../src/services/proxyService');
+
+  // 1. HDR tone-mapping ffmpeg filter chain + Rec.709 color tags for both NVENC and CPU libx264
+  const nvencHdrArgs = buildVideoEncodeArgs({
+    sourcePath: '/tmp/hdr_dolby.mov',
+    videoTmp: '/tmp/out.tmp.mp4',
+    targetHeight: 720,
+    qualityNum: 0.72,
+    normMaster: 'a'.repeat(64),
+    useNvenc: true,
+    nvencPreset: 'p4',
+    hdrTonemap: true,
+  });
+  const vfNvencIdx = nvencHdrArgs.indexOf('-vf');
+  assert.ok(vfNvencIdx > 0);
+  assert.ok(nvencHdrArgs[vfNvencIdx + 1].includes('tonemap=tonemap=hable'));
+  assert.ok(nvencHdrArgs[vfNvencIdx + 1].includes('zscale=t=bt709:m=bt709:r=tv'));
+  assert.ok(nvencHdrArgs.includes('-colorspace') && nvencHdrArgs.includes('bt709'));
+  assert.ok(nvencHdrArgs.includes('-color_trc') && nvencHdrArgs.includes('-color_primaries'));
+
+  const cpuSdrArgs = buildVideoEncodeArgs({
+    sourcePath: '/tmp/sdr.mp4',
+    videoTmp: '/tmp/out.tmp.mp4',
+    useNvenc: false,
+    hdrTonemap: false,
+  });
+  assert.ok(!cpuSdrArgs.includes('-color_trc'), 'SDR clips should not add HDR tone-mapping overhead');
+
+  const caps = await getCapabilities();
+  assert.equal(typeof caps.hdrTonemap, 'boolean');
+
+  // 2. Start live test server with Admin key to test HEIC migration endpoint, hygiene sweep, and overview analytics
+  const ctx = await startTestServer({
+    apiKey: 'hygiene-user-key',
+    adminKey: 'hygiene-admin-key',
+    requireAuth: true,
+  });
+  t.after(() => ctx.cleanup());
+
+  // Health exposes hdrTonemap capability
+  const healthRes = await ctx.request('/api/health');
+  assert.equal(healthRes.status, 200);
+  const healthBody = await healthRes.json();
+  assert.equal(typeof healthBody.hdrTonemap, 'boolean');
+
+  // Upload a valid real PNG photo + register a legacy `.heic` proxy so overview counts it
+  const sharp = require('sharp');
+  const pngBuf = await sharp({
+    create: { width: 120, height: 90, channels: 3, background: { r: 60, g: 140, b: 220 } },
+  })
+    .png()
+    .toBuffer();
+  const pngSha = crypto.createHash('sha256').update(pngBuf).digest('hex');
+
+  const upRes = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer hygiene-user-key',
+      'Content-Type': 'image/png',
+      'X-File-Name': 'IMG_HYGIENE_TEST.PNG',
+      'X-File-Sha256': pngSha,
+      'X-Skip-Auto-Proxy': '1',
+    },
+    body: pngBuf,
+  });
+  assert.equal(upRes.status, 200);
+
+  const fakeHeicProxy = Buffer.from('000000186674797068656963000000006d69663168656963', 'hex');
+  const fakeProxySha = crypto.createHash('sha256').update(fakeHeicProxy).digest('hex');
+  const regRes = await ctx.request('/api/proxy/register', {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer hygiene-user-key',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      masterHash: pngSha,
+      proxyHash: fakeProxySha,
+      proxyFormat: 'heic',
+      proxyBase64: fakeHeicProxy.toString('base64'),
+    }),
+  });
+  assert.equal(regRes.status, 200);
+
+  // Overview exposes analytics.legacyHeicProxyCount & system.capabilities.hdrTonemap
+  const ovRes = await ctx.request('/api/admin/overview', {
+    headers: { 'X-Admin-Key': 'hygiene-admin-key' },
+  });
+  assert.equal(ovRes.status, 200);
+  const ovBody = await ovRes.json();
+  assert.equal(ovBody.success, true);
+  assert.equal(typeof ovBody.analytics.legacyHeicProxyCount, 'number');
+  assert.equal(typeof ovBody.system.capabilities.hdrTonemap, 'boolean');
+
+  // Migrate HEIC & warm thumbs endpoint queues cleanly
+  const migRes = await ctx.request('/api/admin/migrate-heic-proxies', {
+    method: 'POST',
+    headers: {
+      'X-Admin-Key': 'hygiene-admin-key',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ warmThumbs: true }),
+  });
+  assert.equal(migRes.status, 200);
+  const migBody = await migRes.json();
+  assert.equal(migBody.success, true);
+  assert.equal(typeof migBody.queuedCount, 'number');
+  assert.ok(migBody.queuedCount >= 1, 'Expected at least 1 queued migration/thumb-warm job');
+  await ctx.app.locals.proxyQueue.waitForIdle(5000);
+
+  // 3. Storage Hygiene: plant a stale `.tmp` file, an expired orphan chunk dir, an orphan thumb, AND a valid thumb
+  const staleTmpPath = path.join(ctx.storageDir, 'abandoned_upload.tmp');
+  await fsp.writeFile(staleTmpPath, Buffer.alloc(2048, 0x41));
+  const oldDate = new Date(Date.now() - 2 * 60 * 60 * 1000); // 2 hours ago
+  await fsp.utimes(staleTmpPath, oldDate, oldDate);
+
+  const orphanChunkDir = path.join(ctx.storageDir, '.chunked-uploads', 'chk_orphan_expired');
+  await fsp.mkdir(orphanChunkDir, { recursive: true });
+  await fsp.writeFile(
+    path.join(orphanChunkDir, 'session.json'),
+    JSON.stringify({ updatedAt: new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString() }),
+    'utf8'
+  );
+
+  const thumbsDir = resolveThumbCacheDir({
+    dataDir: ctx.dataDir,
+    folderName: null,
+    storageDir: ctx.storageDir,
+  });
+  await fsp.mkdir(thumbsDir, { recursive: true });
+  const validThumbPath = path.join(thumbsDir, `${pngSha}.webp`);
+  const orphanThumbPath = path.join(thumbsDir, `${'deadbeef'.repeat(8)}.webp`);
+  await fsp.writeFile(validThumbPath, Buffer.from('RIFF0000WEBPvalid'));
+  await fsp.writeFile(orphanThumbPath, Buffer.from('RIFF0000WEBPorphan'));
+
+  const hygRes = await ctx.request('/api/admin/cleanup-hygiene', {
+    method: 'POST',
+    headers: {
+      'X-Admin-Key': 'hygiene-admin-key',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({}),
+  });
+  assert.equal(hygRes.status, 200);
+  const hygBody = await hygRes.json();
+  assert.equal(hygBody.success, true);
+  assert.ok(hygBody.removedTempFiles >= 1, 'Expected stale .tmp file removed');
+  assert.ok(hygBody.removedOrphanThumbs >= 1, 'Expected orphan thumb removed');
+  assert.ok(hygBody.expiredChunkSessions >= 1, 'Expected expired chunk session removed');
+  assert.ok(hygBody.freedBytes > 0, 'Expected positive freedBytes');
+
+  // Verify stale/orphan artifacts gone while valid thumb & real master photo stay untouched!
+  assert.equal(fs.existsSync(staleTmpPath), false);
+  assert.equal(fs.existsSync(orphanThumbPath), false);
+  assert.equal(fs.existsSync(orphanChunkDir), false);
+  assert.equal(fs.existsSync(validThumbPath), true, 'Valid cached thumbnail must NEVER be deleted');
+  const masterDownload = await ctx.request(`/api/photo/${pngSha}`, {
+    headers: { Authorization: 'Bearer hygiene-user-key' },
+  });
+  assert.equal(masterDownload.status, 200);
+  assert.equal(Buffer.compare(masterDownload.buffer, pngBuf), 0);
+
+  // 4. Verify Webpage v16 + Admin Dashboard UI wiring
+  const [webHtml, webSw, webCss, webJs, adminHtml] = await Promise.all([
+    fsp.readFile(path.join(__dirname, '..', 'src', 'views', 'web', 'index.html'), 'utf8'),
+    fsp.readFile(path.join(__dirname, '..', 'src', 'views', 'web', 'sw.js'), 'utf8'),
+    fsp.readFile(path.join(__dirname, '..', 'src', 'views', 'web', 'styles.css'), 'utf8'),
+    fsp.readFile(path.join(__dirname, '..', 'src', 'views', 'web', 'app.js'), 'utf8'),
+    fsp.readFile(path.join(__dirname, '..', 'src', 'views', 'adminDashboard.html'), 'utf8'),
+  ]);
+
+  assert.ok(webHtml.includes('styles.css?v=16') && webHtml.includes('app.js?v=16'));
+  assert.ok(webSw.includes("photohub-shell-v16"));
+  assert.ok(webHtml.includes('id="timelineScrubber"') && webHtml.includes('id="scrubberPill"'));
+  assert.ok(webHtml.includes('id="lbQualityBtn"') && webHtml.includes('id="lbSlideshowBtn"'));
+  assert.ok(webHtml.includes('id="uploadRetryBtn"'));
+  assert.ok(webCss.includes('.timeline-scrubber') && webCss.includes('.lb-pill-btn'));
+  assert.ok(webJs.includes('async function runServerSearch') && webJs.includes('function renderTimelineScrubber'));
+  assert.ok(webJs.includes('function toggleLightboxVideoQuality') && webJs.includes('function toggleSlideshow'));
+  assert.ok(webJs.includes('function retryFailedWebUploads') && webJs.includes('function formatDurationShort'));
+  assert.ok(adminHtml.includes('triggerHeicMigration') && adminHtml.includes('triggerHygieneCleanup'));
+  assert.ok(adminHtml.includes('HDR ToneMap') && adminHtml.includes('NVENC GPU'));
 });

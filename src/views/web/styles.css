@@ -2993,6 +2993,170 @@ button:disabled {
   color: #fff;
 }
 
+/* ==================== TIMELINE DATE SCRUBBER ==================== */
+
+.timeline-scrubber {
+  position: fixed;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 65;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  user-select: none;
+  touch-action: none;
+  pointer-events: none;
+}
+
+.scrubber-rail {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 3px;
+  min-height: 150px;
+  max-height: min(62vh, 460px);
+  padding: 10px 6px;
+  border-radius: 999px;
+  background: var(--card-glass);
+  border: 1px solid var(--border);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+  cursor: ns-resize;
+  transition: opacity 0.2s ease, border-color 0.2s ease;
+}
+
+.scrubber-rail:hover,
+.timeline-scrubber.is-dragging .scrubber-rail {
+  border-color: var(--orange);
+}
+
+.scrubber-tick {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.65rem;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: 6px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  transition: color 0.15s ease, transform 0.15s ease, background 0.15s ease;
+}
+
+.scrubber-tick::after {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--border);
+  flex-shrink: 0;
+  transition: background 0.15s ease, transform 0.15s ease;
+}
+
+.scrubber-tick.is-major::after {
+  width: 7px;
+  height: 7px;
+  background: var(--muted);
+}
+
+.scrubber-tick:hover,
+.scrubber-tick.is-active {
+  color: var(--orange);
+  background: var(--soft-peach);
+}
+
+.scrubber-tick:hover::after,
+.scrubber-tick.is-active::after {
+  background: var(--orange);
+  transform: scale(1.25);
+}
+
+.scrubber-pill {
+  pointer-events: none;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, var(--orange), var(--deep-orange));
+  color: #fff;
+  font-size: 0.78rem;
+  font-weight: 800;
+  white-space: nowrap;
+  box-shadow: 0 10px 24px rgba(249, 115, 22, 0.35);
+  animation: fadeQuick 0.14s ease;
+}
+
+/* ==================== LIGHTBOX QUALITY TOGGLE & SLIDESHOW ==================== */
+
+.lb-pill-btn {
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+  font: inherit;
+  font-size: 0.76rem;
+  font-weight: 800;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.16s ease, border-color 0.16s ease, transform 0.14s ease;
+}
+
+.lb-pill-btn:hover {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.lb-pill-btn.is-original {
+  background: linear-gradient(135deg, var(--orange), var(--deep-orange));
+  border-color: transparent;
+  box-shadow: 0 6px 18px rgba(249, 115, 22, 0.4);
+}
+
+.lb-icon-btn.is-active {
+  background: linear-gradient(135deg, var(--orange), var(--deep-orange));
+  border-color: transparent;
+  color: #fff;
+}
+
+.upload-tray-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+@media (max-width: 760px) {
+  .timeline-scrubber {
+    right: 4px;
+  }
+  .scrubber-rail {
+    padding: 8px 4px;
+    max-height: 52vh;
+  }
+  .scrubber-tick span {
+    display: none;
+  }
+  .scrubber-tick.is-major span {
+    display: inline;
+    font-size: 0.6rem;
+  }
+  .lb-pill-btn {
+    height: 32px;
+    padding: 0 9px;
+    font-size: 0.7rem;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

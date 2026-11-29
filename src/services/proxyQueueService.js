@@ -10,10 +10,16 @@ const fs = require('fs');
 const fsp = require('fs/promises');
 const os = require('os');
 const path = require('path');
+const crypto = require('crypto');
 const {
   isVideoFilename,
+  isNonBrowserImageFilename,
+  resolveThumbCacheDir,
+  hasHeifConvert,
+  convertHeicFileToJpegBuffer,
   getCapabilities,
   generateServerSideProxy,
+  generateGridThumbnail,
 } = require('./proxyService');
 const { analyzePhotoFile } = require('./mediaAnalysisService');
 const {
@@ -22,6 +28,7 @@ const {
   buildS3ProxyKey,
   uploadFileToS3,
   downloadS3ObjectToFile,
+  deleteS3Object,
 } = require('./s3Service');
 
 const MAX_RECENT_JOBS = 25;
@@ -60,7 +67,16 @@ class ProxyQueueService {
     }
   }
 
-  enqueue({ hashIndex, storageDir, folderName = null, masterHash, originalName = '', source = 'web' }) {
+  enqueue({
+    hashIndex,
+    storageDir,
+    folderName = null,
+    masterHash,
+    originalName = '',
+    source = 'web',
+    migrateHeic = false,
+    warmThumb = true,
+  }) {
     const normHash = String(masterHash || '').trim().toLowerCase();
     if (!hashIndex || !storageDir || !normHash) return false;
 
@@ -78,6 +94,8 @@ class ProxyQueueService {
       masterHash: normHash,
       originalName,
       source,
+      migrateHeic: Boolean(migrateHeic),
+      warmThumb: Boolean(warmThumb),
       enqueuedAt: new Date().toISOString(),
     });
 
@@ -94,9 +112,12 @@ class ProxyQueueService {
       if (count >= limit) break;
       if (entry.storageType === 's3' && !s3Ready) continue;
       const isVid = isVideoFilename(entry.originalName || entry.relativePath || '');
+      const hasLegacyHeicProxy = Boolean(
+        !isVid && entry.proxyRelativePath && isNonBrowserImageFilename(entry.proxyRelativePath)
+      );
       const needsProxy = isVid
         ? !entry.proxyRelativePath || !entry.videoProxyRelativePath
-        : !entry.proxyRelativePath || typeof entry.dHash !== 'string';
+        : !entry.proxyRelativePath || hasLegacyHeicProxy || typeof entry.dHash !== 'string';
       if (!needsProxy) continue;
       if (
         this.enqueue({
@@ -105,13 +126,94 @@ class ProxyQueueService {
           folderName,
           masterHash: canonicalHash,
           originalName: entry.originalName || '',
-          source: 'backfill',
+          source: hasLegacyHeicProxy ? 'heic-migrate' : 'backfill',
+          migrateHeic: hasLegacyHeicProxy,
+          warmThumb: true,
         })
       ) {
         count += 1;
       }
     }
     return count;
+  }
+
+  /**
+   * Enqueues background jobs to:
+   *  1) Convert legacy iOS `.proxies/<hash>.heic` / `.heif` proxies into universal `.jpg`
+   *     (preserving the original iOS `proxyHash` in `record.proxyHashes` for dedup!), AND
+   *  2) Optionally pre-warm missing 360px `.webp` grid thumbnails on local SSD (`DATA_DIR/thumb-cache`).
+   */
+  enqueueHeicMigrationForContext(
+    { hashIndex, storageDir, folderName = null },
+    { limit = 1000, warmThumbs = true } = {}
+  ) {
+    if (!hashIndex || !storageDir) return { queuedCount: 0, heicQueued: 0, thumbWarmQueued: 0 };
+    const s3Ready = Boolean(this.config && isS3Configured(this.config.s3));
+    const thumbsDir = resolveThumbCacheDir({
+      dataDir: this.config && this.config.dataDir,
+      folderName,
+      storageDir,
+    });
+    let queuedCount = 0;
+    let heicQueued = 0;
+    let thumbWarmQueued = 0;
+    const unique = hashIndex._getUniqueMasterRecords();
+
+    // Pass 1: prioritize legacy .heic/.heif proxy conversions first
+    for (const { canonicalHash, entry } of unique) {
+      if (queuedCount >= limit) break;
+      if (!entry || entry.deletedAt) continue;
+      if ((entry.storageType === 's3' || entry.proxyStorageType === 's3') && !s3Ready) continue;
+      const isVid = isVideoFilename(entry.originalName || entry.relativePath || '');
+      const hasLegacyHeicProxy = Boolean(
+        !isVid && entry.proxyRelativePath && isNonBrowserImageFilename(entry.proxyRelativePath)
+      );
+      if (!hasLegacyHeicProxy) continue;
+      if (
+        this.enqueue({
+          hashIndex,
+          storageDir,
+          folderName,
+          masterHash: canonicalHash,
+          originalName: entry.originalName || '',
+          source: 'heic-migrate',
+          migrateHeic: true,
+          warmThumb: Boolean(warmThumbs),
+        })
+      ) {
+        queuedCount += 1;
+        heicQueued += 1;
+      }
+    }
+
+    // Pass 2: pre-warm any missing 360px grid thumbnails so gallery scrolling is instant
+    if (warmThumbs && queuedCount < limit) {
+      for (const { canonicalHash, entry } of unique) {
+        if (queuedCount >= limit) break;
+        if (!entry || entry.deletedAt) continue;
+        if (entry.storageType === 's3' && entry.proxyStorageType === 's3' && !s3Ready) continue;
+        const webpPath = path.join(thumbsDir, `${canonicalHash}.webp`);
+        const jpgPath = path.join(thumbsDir, `${canonicalHash}.jpg`);
+        if (fs.existsSync(webpPath) || fs.existsSync(jpgPath)) continue;
+        if (
+          this.enqueue({
+            hashIndex,
+            storageDir,
+            folderName,
+            masterHash: canonicalHash,
+            originalName: entry.originalName || '',
+            source: 'thumb-warm',
+            migrateHeic: false,
+            warmThumb: true,
+          })
+        ) {
+          queuedCount += 1;
+          thumbWarmQueued += 1;
+        }
+      }
+    }
+
+    return { queuedCount, heicQueued, thumbWarmQueued };
   }
 
   _drain() {
@@ -154,13 +256,27 @@ class ProxyQueueService {
 
       const storeInS3 = Boolean(s3Config && (isPrimaryS3Backend(this.config) || isMasterS3));
       const isVid = isVideoFilename(record.originalName || record.relativePath || '');
+      const hasLegacyHeicProxy = Boolean(
+        !isVid && record.proxyRelativePath && isNonBrowserImageFilename(record.proxyRelativePath)
+      );
+      const needsHeicMigration = Boolean(hasLegacyHeicProxy && job.migrateHeic);
       const needsProxy = isVid
         ? !record.proxyRelativePath || !record.videoProxyRelativePath
         : !record.proxyRelativePath;
       const needsMetrics =
         !isVid && (typeof record.dHash !== 'string' || typeof record.blurScore !== 'number');
+      const thumbsDir = resolveThumbCacheDir({
+        dataDir: this.config && this.config.dataDir,
+        folderName: job.rawFolderName,
+        storageDir: job.storageDir,
+      });
+      const cachedWebpPath = path.join(thumbsDir, `${lookup.masterHash}.webp`);
+      const cachedJpgPath = path.join(thumbsDir, `${lookup.masterHash}.jpg`);
+      const needsThumbWarm = Boolean(
+        job.warmThumb && !fs.existsSync(cachedWebpPath) && !fs.existsSync(cachedJpgPath)
+      );
 
-      if (!needsProxy && !needsMetrics) {
+      if (!needsProxy && !needsHeicMigration && !needsMetrics && !needsThumbWarm) {
         this.stats.skipped += 1;
         return;
       }
@@ -193,6 +309,88 @@ class ProxyQueueService {
 
       let didWork = false;
       let localProxyPathForAnalysis = null;
+
+      // Migrate legacy iOS `.proxies/<hash>.heic` -> universal `.proxies/<hash>.jpg`
+      // Keeps iOS's original `proxyHash` in `record.proxyHashes` via `registerProxy()` so dedup never breaks!
+      if (needsHeicMigration && (await hasHeifConvert())) {
+        const oldProxyRel = record.proxyRelativePath;
+        const oldProxyIsS3 = record.proxyStorageType === 's3';
+        let heicSourcePath = null;
+
+        if (oldProxyIsS3 && s3Config) {
+          const dlHeic = path.join(tmpWorkDir, `legacy_proxy${path.extname(oldProxyRel) || '.heic'}`);
+          await downloadS3ObjectToFile({
+            s3Config,
+            objectKey: oldProxyRel,
+            destPath: dlHeic,
+          }).catch(() => {});
+          if (fs.existsSync(dlHeic)) heicSourcePath = dlHeic;
+        } else {
+          const localHeic = path.join(job.storageDir, oldProxyRel);
+          if (fs.existsSync(localHeic)) heicSourcePath = localHeic;
+        }
+
+        if (!heicSourcePath) {
+          heicSourcePath = await ensureSourceFile();
+        }
+
+        if (heicSourcePath) {
+          const jpgBuf = await convertHeicFileToJpegBuffer(heicSourcePath, 84);
+          if (jpgBuf && jpgBuf.length > 0) {
+            const jpgFileName = `${lookup.masterHash}.jpg`;
+            const proxiesDir = storeInS3
+              ? path.join(tmpWorkDir, '.proxies')
+              : path.join(job.storageDir, '.proxies');
+            await fsp.mkdir(proxiesDir, { recursive: true });
+            const jpgOutPath = path.join(proxiesDir, jpgFileName);
+            const jpgTmpPath = `${jpgOutPath}.${process.pid}.${Date.now()}.tmp.jpg`;
+            await fsp.writeFile(jpgTmpPath, jpgBuf);
+            await fsp.rename(jpgTmpPath, jpgOutPath);
+
+            const newProxyHash = crypto.createHash('sha256').update(jpgBuf).digest('hex');
+            let newProxyRel = `.proxies/${jpgFileName}`;
+            let newProxyStorageType = 'disk';
+
+            if (storeInS3) {
+              const s3ImgKey = buildS3ProxyKey({
+                folderName: job.rawFolderName,
+                masterHash: lookup.masterHash,
+                ext: '.jpg',
+                prefix: s3Config.prefix,
+              });
+              await uploadFileToS3({
+                s3Config,
+                objectKey: s3ImgKey,
+                filePath: jpgOutPath,
+                contentType: 'image/jpeg',
+              });
+              newProxyRel = s3ImgKey;
+              newProxyStorageType = 's3';
+            }
+
+            localProxyPathForAnalysis = jpgOutPath;
+            await job.hashIndex.registerProxy(lookup.masterHash, newProxyHash, record.assetId || '', {
+              proxyRelativePath: newProxyRel,
+              proxyStorageType: newProxyStorageType,
+              proxySize: jpgBuf.length,
+            });
+            record.proxyRelativePath = newProxyRel;
+            record.proxyStorageType = newProxyStorageType;
+            record.proxySize = jpgBuf.length;
+
+            // Remove replaced legacy `.heic` proxy and any now-redundant `_preview.jpg` cache file
+            if (oldProxyRel && oldProxyRel !== newProxyRel) {
+              if (oldProxyIsS3 && s3Config) {
+                await deleteS3Object({ s3Config, objectKey: oldProxyRel }).catch(() => {});
+              } else {
+                await fsp.unlink(path.join(job.storageDir, oldProxyRel)).catch(() => {});
+              }
+            }
+            await fsp.unlink(path.join(thumbsDir, `${lookup.masterHash}_preview.jpg`)).catch(() => {});
+            didWork = true;
+          }
+        }
+      }
 
       if (needsProxy) {
         const sourcePath = await ensureSourceFile();
@@ -300,6 +498,46 @@ class ProxyQueueService {
           const metrics = await analyzePhotoFile(analysisPath, record.originalName);
           if (metrics) {
             await job.hashIndex.updateVisualMetrics(lookup.masterHash, metrics);
+            didWork = true;
+          }
+        }
+      }
+
+      // Pre-warm 360px SSD grid thumbnail so webpage scrolling hits local SSD cache on first load
+      if (job.warmThumb && !fs.existsSync(cachedWebpPath) && !fs.existsSync(cachedJpgPath)) {
+        let thumbSourcePath = localProxyPathForAnalysis;
+        let thumbIsVideo = false;
+        if (!thumbSourcePath && record.proxyRelativePath) {
+          if (record.proxyStorageType === 's3' && s3Config) {
+            const proxyExt = path.extname(record.proxyRelativePath) || '.jpg';
+            const tmpThumbSrc = path.join(tmpWorkDir, `thumb_src${proxyExt}`);
+            if (!fs.existsSync(tmpThumbSrc)) {
+              await downloadS3ObjectToFile({
+                s3Config,
+                objectKey: record.proxyRelativePath,
+                destPath: tmpThumbSrc,
+              }).catch(() => {});
+            }
+            if (fs.existsSync(tmpThumbSrc)) thumbSourcePath = tmpThumbSrc;
+          } else {
+            const candidate = path.join(job.storageDir, record.proxyRelativePath);
+            if (fs.existsSync(candidate)) thumbSourcePath = candidate;
+          }
+        }
+        if (!thumbSourcePath) {
+          thumbSourcePath = await ensureSourceFile();
+          thumbIsVideo = isVid;
+        }
+        if (thumbSourcePath) {
+          const warmed = await generateGridThumbnail({
+            sourcePath: thumbSourcePath,
+            thumbsDir,
+            masterHash: lookup.masterHash,
+            width: 360,
+            format: 'webp',
+            isVideo: thumbIsVideo,
+          }).catch(() => null);
+          if (warmed && warmed.buffer && warmed.buffer.length > 0) {
             didWork = true;
           }
         }

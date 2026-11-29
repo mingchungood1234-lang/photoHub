@@ -248,6 +248,7 @@
         <div class="toolbar">
           <button id="genProxiesAllBtn">Generate Missing Proxies</button>
           <button id="rescanAllBtn">Rescan Disks</button>
+          <button id="cleanupHygieneBtn">Storage Hygiene</button>
           <button id="exportCsvBtn">Export CSV</button>
           <button id="refreshBtn" class="primary">Refresh</button>
           <button id="logoutBtn" class="hidden">Lock</button>
@@ -418,7 +419,10 @@
         <div class="panel">
           <div class="panel-head">
             <h2>Recent Background Proxy &amp; Analysis Jobs</h2>
-            <button class="small primary" onclick="triggerBackfill(null)">Backfill All Missing Proxies</button>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button class="small" onclick="triggerHeicMigration(null)">Convert HEIC &amp; Warm Thumbs</button>
+              <button class="small primary" onclick="triggerBackfill(null)">Backfill All Missing Proxies</button>
+            </div>
           </div>
           <div class="table-wrap">
             <table>
@@ -589,7 +593,10 @@
       document.getElementById('legTrash').textContent = `${fmtBytes(trashB)} (${ana.totalTrashItems || 0})`;
 
       document.getElementById('statMediaSplit').textContent = `${(ana.totalPhotosCount || 0).toLocaleString()} photos · ${(ana.totalVideosCount || 0).toLocaleString()} videos`;
-      document.getElementById('statProxyCov').textContent = `${ana.proxyCoveragePct ?? 100}%`;
+      document.getElementById('statProxyCov').textContent =
+        (ana.legacyHeicProxyCount || 0) > 0
+          ? `${ana.proxyCoveragePct ?? 100}% (${ana.legacyHeicProxyCount} HEIC)`
+          : `${ana.proxyCoveragePct ?? 100}%`;
       document.getElementById('statGeoCount').textContent = `${(ana.totalGeoTagged || 0).toLocaleString()} mapped`;
       document.getElementById('statAlbumCount').textContent = `${(ana.totalAlbums || 0).toLocaleString()} albums`;
 
@@ -600,7 +607,10 @@
       const caps = sys.capabilities || {};
       document.getElementById('sysCaps').innerHTML =
         `<span class="badge ${caps.sharp ? 'green' : 'red'}">sharp ${caps.sharp ? '✓' : '✕'}</span> ` +
-        `<span class="badge ${caps.ffmpeg ? 'green' : 'orange'}">ffmpeg ${caps.ffmpeg ? '✓' : '✕'}</span>`;
+        `<span class="badge ${caps.ffmpeg ? 'green' : 'orange'}">ffmpeg ${caps.ffmpeg ? '✓' : '✕'}</span> ` +
+        `<span class="badge ${caps.nvenc ? 'green' : 'blue'}">${caps.nvenc ? 'NVENC GPU ✓' : 'CPU x264'}</span> ` +
+        `<span class="badge ${caps.heicSupported ? 'green' : 'orange'}">HEIC ${caps.heicSupported ? '✓' : '✕'}</span> ` +
+        `<span class="badge ${caps.hdrTonemap ? 'green' : 'orange'}">HDR ToneMap ${caps.hdrTonemap ? '✓' : '✕'}</span>`;
 
       // Federated storage nodes
       const nodes = data.nodes || [];
@@ -803,6 +813,44 @@
       await loadOverview();
     }
 
+    async function triggerHeicMigration(folderKey) {
+      const res = await fetch('/api/admin/migrate-heic-proxies', {
+        method: 'POST',
+        headers: getHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ ...(folderKey ? { folderKey } : {}), warmThumbs: true }),
+      });
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        alert(out.error || 'HEIC migration failed');
+        return;
+      }
+      alert(
+        `Queued ${out.queuedCount || 0} item(s) (${out.heicQueued || 0} legacy HEIC proxies + ${out.thumbWarmQueued || 0} SSD thumbnails).`
+      );
+      await loadOverview();
+    }
+
+    async function triggerHygieneCleanup() {
+      const res = await fetch('/api/admin/cleanup-hygiene', {
+        method: 'POST',
+        headers: getHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({}),
+      });
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        alert(out.error || 'Storage hygiene failed');
+        return;
+      }
+      alert(
+        `Hygiene complete across ${out.scannedFolders || 0} folder(s):\n` +
+        `• Removed ${out.removedTempFiles || 0} stale temp file(s)\n` +
+        `• Removed ${out.removedOrphanThumbs || 0} orphan thumbnail(s)\n` +
+        `• Cleaned ${out.expiredChunkSessions || 0} expired chunk upload(s)\n` +
+        `• Freed ${fmtBytes(out.freedBytes || 0)}`
+      );
+      await loadOverview();
+    }
+
     async function revokeShareAdmin(token) {
       if (!confirm('Revoke this public share link immediately?')) return;
       const res = await fetch(`/api/admin/shares/${encodeURIComponent(token)}`, {
@@ -881,6 +929,7 @@
 
     document.getElementById('refreshBtn').addEventListener('click', loadOverview);
     document.getElementById('rescanAllBtn').addEventListener('click', () => rescanFolder(null));
+    document.getElementById('cleanupHygieneBtn').addEventListener('click', triggerHygieneCleanup);
     document.getElementById('genProxiesAllBtn').addEventListener('click', () => triggerBackfill(null));
     document.getElementById('exportCsvBtn').addEventListener('click', exportUsersCsv);
     document.getElementById('logoutBtn').addEventListener('click', () => {

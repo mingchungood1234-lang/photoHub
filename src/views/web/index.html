@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/web/styles.css?v=15" />
+  <link rel="stylesheet" href="/web/styles.css?v=16" />
 </head>
 <body>
   <!-- Animated Sunny Boot Splash Screen -->
@@ -463,6 +463,12 @@
       <!-- Timeline Grid Container -->
       <div id="galleryTimeline" class="gallery-timeline"></div>
 
+      <!-- Draggable Timeline Date Scrubber (fast jump across months & years) -->
+      <aside id="timelineScrubber" class="timeline-scrubber hidden" aria-label="Jump to date">
+        <div id="scrubberPill" class="scrubber-pill hidden" aria-hidden="true"></div>
+        <div id="scrubberRail" class="scrubber-rail"></div>
+      </aside>
+
       <!-- Infinite Scroll Sentinel / Load More -->
       <div id="loadMoreWrap" class="load-more-wrap hidden">
         <div class="inline-spinner"></div>
@@ -518,9 +524,11 @@
         <span id="lbMeta">2026-11-27 · 4.2 MB</span>
       </div>
       <div class="lb-top-actions">
-        <button type="button" class="lb-icon-btn" id="lbFavBtn" aria-label="Toggle favorite" title="Favorite">♡</button>
-        <button type="button" class="lb-icon-btn" id="lbInfoBtn" aria-label="Photo details" title="Details">i</button>
-        <button type="button" class="lb-icon-btn" id="lbCloseBtn" aria-label="Close viewer">✕</button>
+        <button type="button" class="lb-pill-btn hidden" id="lbQualityBtn" aria-label="Switch video quality" title="Toggle HD Proxy / Original video (Q)">HD Proxy</button>
+        <button type="button" class="lb-icon-btn" id="lbSlideshowBtn" aria-label="Toggle slideshow" title="Slideshow (S)">▶</button>
+        <button type="button" class="lb-icon-btn" id="lbFavBtn" aria-label="Toggle favorite" title="Favorite (F)">♡</button>
+        <button type="button" class="lb-icon-btn" id="lbInfoBtn" aria-label="Photo details" title="Details (I)">i</button>
+        <button type="button" class="lb-icon-btn" id="lbCloseBtn" aria-label="Close viewer" title="Close (Esc)">✕</button>
       </div>
     </div>
 
@@ -725,7 +733,10 @@
         <strong id="uploadTrayTitle">Uploading photos…</strong>
         <span id="uploadTraySub">Preparing files…</span>
       </div>
-      <button type="button" class="btn-soft btn-xs" id="uploadCancelBtn">Cancel</button>
+      <div class="upload-tray-actions">
+        <button type="button" class="btn-primary btn-xs hidden" id="uploadRetryBtn">Retry Failed</button>
+        <button type="button" class="btn-soft btn-xs" id="uploadCancelBtn">Cancel</button>
+      </div>
     </div>
     <div class="upload-tray-track">
       <div class="upload-tray-fill" id="uploadTrayFill" style="width: 0%"></div>
@@ -745,6 +756,6 @@
     </div>
   </footer>
 
-  <script src="/web/app.js?v=15" defer></script>
+  <script src="/web/app.js?v=16" defer></script>
 </body>
 </html>

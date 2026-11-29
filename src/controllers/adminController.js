@@ -10,7 +10,13 @@
 const os = require('os');
 const path = require('path');
 const { isS3Configured, isPrimaryS3Backend } = require('../services/s3Service');
-const { isVideoFilename, getCapabilities: getProxyCapabilities } = require('../services/proxyService');
+const {
+  isVideoFilename,
+  isNonBrowserImageFilename,
+  hasHeifConvert,
+  getCapabilities: getProxyCapabilities,
+} = require('../services/proxyService');
+const { runStorageHygiene } = require('../services/storageHygieneService');
 const { gbToBytes } = require('../config/env');
 
 const DASHBOARD_HTML_PATH = path.join(__dirname, '..', 'views', 'adminDashboard.html');
@@ -72,6 +78,7 @@ function createAdminController({
         let totalVideosCount = 0;
         let totalGeoTagged = 0;
         let totalWithProxy = 0;
+        let totalLegacyHeicProxies = 0;
         let totalTrashBytes = 0;
         let totalTrashItems = 0;
         const countedFolders = new Set();
@@ -87,14 +94,26 @@ function createAdminController({
             let withProxy = 0;
             let vidCnt = 0;
             let geoCnt = 0;
+            let heicProxyCnt = 0;
             for (const m of masters) {
               if (m.hasProxy || m.hasPreview) withProxy += 1;
               if (isVideoFilename(m.originalName || m.savedPath || '')) vidCnt += 1;
               if (typeof m.gpsLat === 'number' && typeof m.gpsLng === 'number') geoCnt += 1;
             }
+            for (const { entry } of ctx.hashIndex._getUniqueMasterRecords()) {
+              if (
+                entry &&
+                !entry.deletedAt &&
+                entry.proxyRelativePath &&
+                isNonBrowserImageFilename(entry.proxyRelativePath)
+              ) {
+                heicProxyCnt += 1;
+              }
+            }
             row.videoCount = vidCnt;
             row.photoCount = masters.length - vidCnt;
             row.geoTaggedCount = geoCnt;
+            row.legacyHeicProxyCount = heicProxyCnt;
             row.proxyCoveragePct =
               masters.length > 0 ? Math.round((withProxy / masters.length) * 100) : 100;
 
@@ -104,6 +123,7 @@ function createAdminController({
               totalPhotosCount += masters.length - vidCnt;
               totalGeoTagged += geoCnt;
               totalWithProxy += withProxy;
+              totalLegacyHeicProxies += heicProxyCnt;
               totalTrashBytes += usage.trashBytes || 0;
               totalTrashItems += usage.trashItemCount || 0;
             }
@@ -113,6 +133,7 @@ function createAdminController({
             row.videoCount = 0;
             row.photoCount = row.itemCount || 0;
             row.geoTaggedCount = 0;
+            row.legacyHeicProxyCount = 0;
             row.proxyCoveragePct = 100;
           }
         }
@@ -155,6 +176,7 @@ function createAdminController({
             totalTrashItems,
             proxyCoveragePct:
               totalActiveMedia > 0 ? Math.round((totalWithProxy / totalActiveMedia) * 100) : 100,
+            legacyHeicProxyCount: totalLegacyHeicProxies,
             activeShareCount: activeShares.length,
             totalShareViews: activeShares.reduce((s, x) => s + (Number(x.viewCount) || 0), 0),
           },
@@ -206,6 +228,81 @@ function createAdminController({
           success: true,
           queuedCount,
           proxyQueue: await proxyQueue.getStatus(),
+        });
+      } catch (err) {
+        return res.status(500).json({ success: false, error: err.message });
+      }
+    },
+
+    async migrateHeicProxies(req, res) {
+      try {
+        if (!proxyQueue) {
+          return res.status(501).json({ success: false, error: 'Background proxy queue is not enabled.' });
+        }
+        const folderKey = req.body && req.body.folderKey ? String(req.body.folderKey) : null;
+        const warmThumbs = !(req.body && req.body.warmThumbs === false);
+        const limit = Math.min(5000, Math.max(1, Number((req.body && req.body.limit) || 1000)));
+        const heicSupported = await hasHeifConvert();
+
+        await contextService.getServerCapacitySummary();
+        let queuedCount = 0;
+        let heicQueued = 0;
+        let thumbWarmQueued = 0;
+
+        const enqueueFor = (ctx) => {
+          if (!ctx) return;
+          const remaining = Math.max(0, limit - queuedCount);
+          if (remaining <= 0) return;
+          const out = proxyQueue.enqueueHeicMigrationForContext(ctx, {
+            limit: remaining,
+            warmThumbs,
+          });
+          queuedCount += out.queuedCount || 0;
+          heicQueued += out.heicQueued || 0;
+          thumbWarmQueued += out.thumbWarmQueued || 0;
+        };
+
+        if (folderKey) {
+          enqueueFor(getHashIndexForFolderKey(folderKey));
+        } else {
+          enqueueFor({
+            folderName: null,
+            storageDir: config.storageDir,
+            hashIndex: contextService.defaultHashIndex,
+          });
+          for (const ctx of contextService.folderContexts.values()) {
+            enqueueFor(ctx);
+          }
+        }
+
+        return res.json({
+          success: true,
+          queuedCount,
+          heicQueued,
+          thumbWarmQueued,
+          heicSupported,
+          proxyQueue: await proxyQueue.getStatus(),
+        });
+      } catch (err) {
+        return res.status(500).json({ success: false, error: err.message });
+      }
+    },
+
+    async cleanupHygiene(req, res) {
+      try {
+        const minTempAgeMs =
+          req.body && req.body.minTempAgeMs !== undefined
+            ? Math.max(0, Number(req.body.minTempAgeMs) || 0)
+            : 30 * 60 * 1000;
+        const report = await runStorageHygiene({
+          config,
+          contextService,
+          chunkedUploadService,
+          minTempAgeMs,
+        });
+        return res.json({
+          success: true,
+          ...report,
         });
       } catch (err) {
         return res.status(500).json({ success: false, error: err.message });

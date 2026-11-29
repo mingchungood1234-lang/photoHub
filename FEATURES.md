@@ -41,24 +41,25 @@
 - **Duplicate & proxy safety:**
   - Pre-upload dedup via `GET /api/check/:hash` and `POST /api/check/batch` (up to 500 hashes/call).
   - Serializes concurrent identical uploads (`withUploadHashLock`) and blocks compressed `PHOTOHUB_PROXY_*` or `PhotoHubProxy:`-tagged files from ever overwriting or duplicating full originals.
-- **Web uploader `429 Retry-After` backoff:** Automatically pauses & retries on `429`, `502`, `503`, or transient drops with live tray status and instant cancel support.
+- **Web uploader `429 Retry-After` backoff, live throughput/ETA & per-file retry:** Automatically pauses & retries on `429`, `502`, `503`, or transient drops, displays live upload speed (`MB/s`) and remaining ETA in the upload tray, and retains failed files in the tray with a 1-click **Retry Failed (N)** button (plus **Dismiss**) so bulk folder drops never have to be re-selected.
 - **Key files:** [src/controllers/uploadController.js](src/controllers/uploadController.js), [src/services/storageService.js](src/services/storageService.js), [src/services/chunkedUploadService.js](src/services/chunkedUploadService.js), [src/views/web/app.js](src/views/web/app.js).
 
 ---
 
-## 4. Server-Side & Hardware-Accelerated Video Proxy Pipeline (NVIDIA NVENC)
+## 4. Server-Side & Hardware-Accelerated Video Proxy Pipeline (NVIDIA NVENC + HDR Tone-Mapping)
 
 - **How it works:**
   - **Image proxies (`sharp` / `libheif` `heif-convert` / `ffmpeg`):** Auto-generated on upload via background `ProxyQueueService` or on demand via `POST /api/proxy/generate`, plus mobile-uploaded proxies via `POST /api/proxy/register` and `POST /api/proxy/:masterHash/video`. Incoming iOS `proxyFormat: "heic"` base64 proxies are automatically converted to universal `.jpg` via `heif-convert` when available (while preserving iOS's original `proxyHash` for dedup).
-  - **NVIDIA NVENC hardware transcoding (`VIDEO_HWACCEL=auto|nvenc|cpu`):**
+  - **Background legacy `.heic` proxy migration & 360px SSD thumb pre-warming (`POST /api/admin/migrate-heic-proxies`):** Converts existing `.proxies/<hash>.heic` files in the background into universal `.proxies/<hash>.jpg` (preserving all prior iOS `proxyHashes` in `HashIndex`, removing the old `.heic` proxy + redundant `_preview.jpg`) and pre-warms missing 360px `.webp` grid thumbnails in `DATA_DIR/thumb-cache/<folder>/` (also auto-warmed on every new background proxy job).
+  - **NVIDIA NVENC hardware transcoding (`VIDEO_HWACCEL=auto|nvenc|cpu`) + 10-bit HDR / Dolby Vision / HLG tone-mapping:**
     - Runs a cached 1-frame `256x256` `h264_nvenc` probe once at startup so GPU storage nodes (e.g. RTX 2060 Turing) encode with `-c:v h264_nvenc -preset p4 -rc vbr -cq <24|28|31> -b:v 0 -pix_fmt yuv420p -movflags +faststart` at up to `FFMPEG_CONCURRENCY=3` parallel jobs, while CPU-only VPS nodes automatically stay on `libx264` (`1` job).
-    - Keeps decode/rotation/10-bit HDR scaling reliable on CPU and automatically falls back per file to `libx264` if an unusual mobile clip fails NVENC.
-  - **Windows Docker Desktop (WSL 2) & Linux GPU support:** [Dockerfile.gpu](Dockerfile.gpu) (`node:22-bookworm-slim` glibc + `ffmpeg` + `libheif-examples` (`heif-convert`) + `NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`) and [docker-gpu.yml](docker-gpu.yml) sit alongside the Alpine VPS [Dockerfile](Dockerfile) (`ffmpeg` + `libheif-tools`) / [docker-compose.yml](docker-compose.yml). `/api/health` exposes `heicSupported`, `nvencEnabled`, and `videoEncoder`.
+    - Probes each video's color transfer/primaries via `ffprobe` (`smpte2084` PQ/Dolby Vision, `arib-std-b67` HLG, or 10-bit `bt2020`) and applies `zscale` + `tonemap=hable` → Rec.709 SDR tone-mapping (to both video poster and MP4 proxy when `zscale`+`tonemap` are compiled into `ffmpeg`), with automatic per-file fallback to non-tonemapped / CPU `libx264` if an unusual clip fails.
+  - **Windows Docker Desktop (WSL 2) & Linux GPU support:** [Dockerfile.gpu](Dockerfile.gpu) (`node:22-bookworm-slim` glibc + `ffmpeg` + `libheif-examples` (`heif-convert`) + `NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`) and [docker-gpu.yml](docker-gpu.yml) sit alongside the Alpine VPS [Dockerfile](Dockerfile) (`ffmpeg` + `libheif-tools`) / [docker-compose.yml](docker-compose.yml). `/api/health` exposes `heicSupported`, `nvencEnabled`, `hdrTonemap`, and `videoEncoder`.
 - **Key files:** [src/services/proxyService.js](src/services/proxyService.js), [src/services/proxyQueueService.js](src/services/proxyQueueService.js), [src/controllers/proxyController.js](src/controllers/proxyController.js), [src/controllers/healthController.js](src/controllers/healthController.js), [Dockerfile.gpu](Dockerfile.gpu), [docker-gpu.yml](docker-gpu.yml).
 
 ---
 
-## 5. Fast Webpage Proxy Photo Fetching & Multi-Tier Caching
+## 5. Fast Webpage Proxy Photo Fetching, Timeline Scrubber, Lightbox Controls & Multi-Tier Caching
 
 - **How it works:**
   - **Server 360px micro-thumbnails (`GET /api/photo/:hash/preview?size=thumb`):** Generates tiny WebP (or JPEG fallback) 360px grid thumbnails (~10–25 KB) from local or S3 proxies/masters using a `sharp` → native `libheif` (`heif-convert`) → `ffmpeg` cascade (including instant 1-frame poster extraction for newly uploaded un-proxied videos and automatic master fallback if a `.heic` proxy cannot decode) and caches them on fast local SSD (`DATA_DIR/thumb-cache/<user>/`) with `ETag 304` and automatic cleanup on photo delete.
@@ -67,8 +68,9 @@
     - L1 in-memory LRU (`800` ObjectURLs) for instant zero-shimmer re-renders, with `img.onerror` recovery and eviction so broken/unreadable blobs never leave tiles blank.
     - L2 persistent Browser Cache Storage (`photohub-thumbs-v2`, up to `2500` entries; automatically purges legacy `v1` and never caches non-browser MIME types like `image/heic`) for 1–3 ms reload hits with zero server traffic.
     - `IntersectionObserver` + LIFO viewport-first queue (`MAX_CONCURRENT_THUMBS=10`) with `AbortController` cancellation of scrolled-past tiles and automatic follow-up refreshes (`2.8s` & `7.5s`) after web uploads.
-  - **Progressive Lightbox:** Displays the cached 360px thumbnail immediately while streaming the browser-safe full preview and preloading adjacent items (`±1`, `±2`).
-- **Key files:** [src/controllers/photoController.js](src/controllers/photoController.js), [src/services/proxyService.js](src/services/proxyService.js), [src/views/web/app.js](src/views/web/app.js).
+  - **Draggable Timeline Date Scrubber:** Right-edge glass rail (`#timelineScrubber`) with Year/Month anchor ticks, click/pointer-drag scrubbing across rendered sections, and a live floating date pill (`#scrubberPill`).
+  - **Progressive Lightbox + Video Quality Toggle + Slideshow + Shortcuts:** Displays the cached 360px thumbnail immediately while streaming the full preview and preloading adjacent items (`±1`, `±2`); adds an **HD Proxy / Original** video toggle (`#lbQualityBtn`, preserves playback timestamp!), a **Slideshow (`▶`/`⏸`)** mode (`#lbSlideshowBtn`, 4s photo interval + waits for video end), and power keyboard shortcuts (`Space`, `S`, `Q`, `F`, `Delete`/`Backspace`, `I`, `←`/`→`, `Esc`).
+- **Key files:** [src/controllers/photoController.js](src/controllers/photoController.js), [src/services/proxyService.js](src/services/proxyService.js), [src/views/web/app.js](src/views/web/app.js), [src/views/web/index.html](src/views/web/index.html), [src/views/web/styles.css](src/views/web/styles.css), [src/views/web/sw.js](src/views/web/sw.js).
 
 ---
 
@@ -94,7 +96,7 @@
 ## 8. Albums, Custom Categories, Search, Smart Cleanup, Trash & Public Shares
 
 - **Albums & Dynamic Custom Categories:** Create/edit/delete albums with preset categories (`Trips`, `Events`, `Family`) or type any custom category name via the custom text field; custom categories automatically appear as dynamic pills in the album filter bar (no static "Custom" pill). *(Memories section removed from the webpage UI.)*
-- **Smart Search:** Instant keyword filtering across filenames, dates, months, locations, cameras, media types (`photo`/`video`), `favorite`, and `protected`.
+- **Smart Search (Full-Library Server-Side + Instant Client Feedback):** Typing in `#gallerySearchInput` shows instant local matches while querying `GET /api/photos?q=...` (debounced 220 ms, sequence-guarded, paginated on scroll, honoring active `mediaType` & `year` filters) across the user's entire cloud library — filenames, dates, months, locations, cameras, media types (`photo`/`video`), `favorite`, and `protected`.
 - **Smart Cleanup (`GET /api/photos/cleanup-suggestions`):** Uses `sharp` to compute 64-bit perceptual `dHash` (burst/near-duplicate grouping) and Laplacian variance `blurScore` (blurry shot detection) across both local disk and MEGA S4/S3 photos.
 - **30-Day Trash & Bulk ZIP:** Soft-delete to Trash with 30-day retention, restore, permanent empty, and zero-temp-file streaming ZIP exports (`POST /api/photos/download-zip`).
 - **Public Expiring Share Links (`/s/:token`):** Optional expiration, view limits, view-only download toggle, async `scrypt` passcode protection, multi-node proxying, and S3/disk streaming.
@@ -114,10 +116,11 @@
 
 ---
 
-## 10. Admin Dashboard & Multi-User Quotas
+## 10. Admin Dashboard, Storage Hygiene & Multi-User Quotas
 
-- **Admin Dashboard (`/admin` & `/api/admin/*`):** Protected by `ADMIN_KEY` or `ADMIN_EMAILS`; shows live node capacity telemetry across Gateway + Storage Nodes, per-user storage usage & quota overrides (`DEFAULT_QUOTA_GB`, `USER_QUOTAS`), proxy coverage, active chunked upload sessions, active shares, background `ProxyQueueService` status, and video encoder capabilities (`h264_nvenc` vs `libx264`).
-- **Key files:** [src/controllers/adminController.js](src/controllers/adminController.js), [src/services/contextService.js](src/services/contextService.js), [src/views/adminDashboard.html](src/views/adminDashboard.html).
+- **Admin Dashboard (`/admin` & `/api/admin/*`):** Protected by `ADMIN_KEY` or `ADMIN_EMAILS`; shows live node capacity telemetry across Gateway + Storage Nodes, per-user storage usage & quota overrides (`DEFAULT_QUOTA_GB`, `USER_QUOTAS`), proxy coverage (including `legacyHeicProxyCount`), active chunked upload sessions, active shares, background `ProxyQueueService` status, live transcoder capability badges (`sharp`, `ffmpeg`, `NVENC GPU` / `CPU x264`, `HEIC`, `HDR ToneMap`), 1-click **Convert HEIC & Warm Thumbs** (`POST /api/admin/migrate-heic-proxies`), and 1-click **Storage Hygiene** (`POST /api/admin/cleanup-hygiene`).
+- **Automated & On-Demand Storage Hygiene ([storageHygieneService.js](src/services/storageHygieneService.js)):** Periodic 6-hour background sweep (and manual Admin trigger) safely reclaims disk space from stale `.tmp`/`.tmp.jpg`/`.tmp.mp4` staging files, expired `.chunked-uploads` directories, and orphan SSD thumbnails in `DATA_DIR/thumb-cache/` whose canonical hash is no longer indexed — without ever touching real photos, videos, or active proxies.
+- **Key files:** [src/controllers/adminController.js](src/controllers/adminController.js), [src/services/storageHygieneService.js](src/services/storageHygieneService.js), [src/services/contextService.js](src/services/contextService.js), [src/views/adminDashboard.html](src/views/adminDashboard.html).
 
 ---
 
@@ -134,6 +137,9 @@
 
 ## Changelog
 
+- **2026-11-29:** Implemented Backend + Webpage improvements:
+  - **Backend:** Added 10-bit HDR / Dolby Vision / HLG → SDR Rec.709 `zscale`+`tonemap=hable` video proxy & poster tone-mapping (`probeVideoHdr` + automatic per-file fallback); added background legacy `.heic` → `.jpg` proxy migration & 360px SSD thumbnail pre-warming (`POST /api/admin/migrate-heic-proxies`, preserving iOS `proxyHashes` for dedup); added automated 6h + on-demand **Storage Hygiene** (`src/services/storageHygieneService.js`, `POST /api/admin/cleanup-hygiene`) cleaning stale `.tmp` files, orphan thumb-cache entries, and expired chunked sessions; upgraded `/admin` dashboard with `NVENC`/`HEIC`/`HDR ToneMap` capability badges, `legacyHeicProxyCount`, and 1-click migration & hygiene buttons.
+  - **Webpage (`v16`):** Upgraded gallery search to full-library server-side `GET /api/photos?q=` with debounced instant feedback & infinite-scroll pagination; added draggable right-edge **Timeline Date Scrubber** with floating date pill; added Lightbox **HD Proxy / Original** video quality toggle (preserving playback timestamp), **Slideshow** mode, and power keyboard shortcuts (`Space`, `S`, `Q`, `F`, `Delete`/`Backspace`); added live upload speed (`MB/s`), remaining ETA, and 1-click **Retry Failed (N)** button to the Upload Tray; bumped PWA shell cache to `photohub-shell-v16`.
 - **2026-11-29:** Debugged & enhanced iOS native-gallery Share Original pipeline end-to-end: replaced temp-file POSIX dates in `ShareViewController` with true EXIF (`ImageIO`) & QuickTime (`AVFoundation`) capture date/duration/dimensions/marker extraction and runtime `UIApplication` check; fixed `ProxyGenerator.extractMasterHashPrefix` for prefixed filenames; added Step 7 capture-fingerprint matching & timezone fallback in `OriginalMediaResolver`; wired cold-launch storage-node + `refreshedToken` sync; eliminated SwiftUI nested Share Sheet presentation collisions with `NativeActivityPresenter` + `OriginalFileActivityItemSource` (`LPLinkMetadata`); added linear download progress bar and 1-tap **Share Link** button for large originals on `ShareOriginalOverlaySheet`.
 
 - **2026-11-29:** Added zero-App-Group native iOS Share Extension (`PhotoHubShareExtension`) so `photoHub` appears in Apple Photos' native Share Sheet for large 4K videos, ProRAW `.DNG`s, Live Photos, and mixed multi-select batches (works on Free Apple Developer Accounts), expanded `CFBundleDocumentTypes` with in-place opening, added `v=2&items=` multi-item URL handoff + `proxyHash` resolution in `OriginalMediaResolver`, added single-stream fallback for `≥ 4 MB` parallel-Range downloads in `PhotoHubAPIClient`, and added `.appex` validation to `.github/workflows/ios-build.yml`.

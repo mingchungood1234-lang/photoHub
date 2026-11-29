@@ -60,6 +60,7 @@ const { AlbumStore } = require('./services/albumService');
 const { ProxyQueueService } = require('./services/proxyQueueService');
 const { configureProxyService } = require('./services/proxyService');
 const { ChunkedUploadService } = require('./services/chunkedUploadService');
+const { runStorageHygiene } = require('./services/storageHygieneService');
 const { mountRoutes } = require('./routes');
 
 async function createApp(configOverrides = {}) {
@@ -109,6 +110,16 @@ async function createApp(configOverrides = {}) {
   app.locals.flushAllIndexes = contextService.flushAllIndexes;
   app.locals.proxyQueue = proxyQueue;
   app.locals.sessionSecret = sessionSecret;
+  app.locals.runStorageHygiene = (opts = {}) =>
+    runStorageHygiene({ config, contextService, chunkedUploadService, ...opts });
+
+  // Periodic background storage hygiene sweep (every 6h, `.unref()` so tests/CLI exit immediately)
+  const hygieneTimer = setInterval(() => {
+    runStorageHygiene({ config, contextService, chunkedUploadService }).catch(() => {});
+  }, 6 * 60 * 60 * 1000);
+  if (typeof hygieneTimer.unref === 'function') {
+    hygieneTimer.unref();
+  }
 
   // Global security headers & malformed URL/null-byte protection
   app.use(securityHeadersMiddleware);

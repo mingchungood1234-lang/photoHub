@@ -549,13 +549,16 @@ class ChunkedUploadService {
 
   async cleanupStaleSessions(maxAgeMs = SESSION_TTL_MS) {
     const cutoff = Date.now() - maxAgeMs;
+    let removed = 0;
     for (const [id, session] of this.sessions.entries()) {
       const updatedMs = Date.parse(session.updatedAt || session.startedAt || '') || 0;
       if (updatedMs > 0 && updatedMs < cutoff) {
         this.sessions.delete(id);
         await fsp.rm(this._sessionDir(session.storageDir, id), { recursive: true, force: true }).catch(() => {});
+        removed += 1;
       }
     }
+    return removed;
   }
 }
 

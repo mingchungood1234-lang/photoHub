@@ -33,11 +33,15 @@ const HEIC_EXTENSIONS = new Set(['.heic', '.heif', '.avif']);
 const NON_BROWSER_IMAGE_EXTENSIONS = new Set(['.heic', '.heif', '.dng', '.tif', '.tiff']);
 
 let cachedFfmpegAvailable = null;
+let cachedFfprobeAvailable = null;
 let cachedNvencAvailable = null;
 let cachedHeifConvertAvailable = null;
+let cachedZscaleTonemapAvailable = null;
 let ffmpegProbePromise = null;
+let ffprobeProbePromise = null;
 let nvencProbePromise = null;
 let heifConvertProbePromise = null;
+let zscaleTonemapProbePromise = null;
 let transcodeSettings = {
   hwaccel: 'auto', // 'auto' | 'nvenc' | 'cpu'
   nvencPreset: 'p4',
@@ -110,6 +114,21 @@ function isHeicFilename(name = '') {
 
 function isNonBrowserImageFilename(name = '') {
   return NON_BROWSER_IMAGE_EXTENSIONS.has(path.extname(String(name)).toLowerCase());
+}
+
+/**
+ * Shared SSD thumbnail cache directory resolver so `photoController`, `proxyQueueService`,
+ * and `storageHygieneService` all read/write/prune the exact same cache path per user folder.
+ */
+function resolveThumbCacheDir({ dataDir = null, folderName = null, storageDir = '' } = {}) {
+  if (dataDir) {
+    const safeFolder =
+      String(folderName || '_root_')
+        .trim()
+        .replace(/[^a-zA-Z0-9_-]/g, '_') || '_root_';
+    return path.join(dataDir, 'thumb-cache', safeFolder);
+  }
+  return path.join(storageDir, '.proxies', 'thumbs');
 }
 
 async function hasHeifConvert() {
@@ -214,6 +233,101 @@ async function hasFfmpeg() {
   return ffmpegProbePromise;
 }
 
+async function hasFfprobe() {
+  if (cachedFfprobeAvailable !== null) {
+    return cachedFfprobeAvailable;
+  }
+  if (!ffprobeProbePromise) {
+    ffprobeProbePromise = new Promise((resolve) => {
+      execFile('ffprobe', ['-version'], { timeout: 3000 }, (err) => {
+        cachedFfprobeAvailable = !err;
+        ffprobeProbePromise = null;
+        resolve(cachedFfprobeAvailable);
+      });
+    });
+  }
+  return ffprobeProbePromise;
+}
+
+/**
+ * Probes whether this host's `ffmpeg` build includes both `zscale` (libzimg) and `tonemap`
+ * so 10-bit HDR / Dolby Vision / HLG iPhone clips can be accurately tone-mapped to SDR Rec.709.
+ */
+async function hasZscaleTonemap() {
+  if (cachedZscaleTonemapAvailable !== null) {
+    return cachedZscaleTonemapAvailable;
+  }
+  if (!(await hasFfmpeg())) {
+    cachedZscaleTonemapAvailable = false;
+    return false;
+  }
+  if (!zscaleTonemapProbePromise) {
+    zscaleTonemapProbePromise = new Promise((resolve) => {
+      execFile('ffmpeg', ['-hide_banner', '-filters'], { timeout: 4000, maxBuffer: 2 * 1024 * 1024 }, (err, stdout) => {
+        if (err || !stdout) {
+          cachedZscaleTonemapAvailable = false;
+        } else {
+          const text = String(stdout);
+          cachedZscaleTonemapAvailable = /\bzscale\b/.test(text) && /\btonemap\b/.test(text);
+        }
+        zscaleTonemapProbePromise = null;
+        resolve(cachedZscaleTonemapAvailable);
+      });
+    });
+  }
+  return zscaleTonemapProbePromise;
+}
+
+/**
+ * Inspects the first video stream via `ffprobe` to detect 10-bit HDR / Dolby Vision (PQ `smpte2084`)
+ * or HLG (`arib-std-b67`) clips so web proxies get tone-mapped instead of looking washed out.
+ */
+async function probeVideoHdr(sourcePath) {
+  const empty = { isHdr: false, colorTransfer: null, colorPrimaries: null, pixFmt: null };
+  if (!sourcePath || !(await hasFfprobe())) return empty;
+  return new Promise((resolve) => {
+    execFile(
+      'ffprobe',
+      [
+        '-v', 'error',
+        '-select_streams', 'v:0',
+        '-show_entries', 'stream=color_transfer,color_primaries,pix_fmt',
+        '-of', 'json',
+        sourcePath,
+      ],
+      { timeout: 6000, maxBuffer: 512 * 1024 },
+      (err, stdout) => {
+        if (err || !stdout) {
+          resolve(empty);
+          return;
+        }
+        try {
+          const parsed = JSON.parse(String(stdout));
+          const stream = Array.isArray(parsed.streams) ? parsed.streams[0] : null;
+          if (!stream) {
+            resolve(empty);
+            return;
+          }
+          const colorTransfer = String(stream.color_transfer || '').toLowerCase() || null;
+          const colorPrimaries = String(stream.color_primaries || '').toLowerCase() || null;
+          const pixFmt = String(stream.pix_fmt || '').toLowerCase() || null;
+          const isHdrTransfer = colorTransfer === 'smpte2084' || colorTransfer === 'arib-std-b67';
+          const isBt2020TenBit =
+            colorPrimaries === 'bt2020' && Boolean(pixFmt && /(?:10le|10be|p010|12le|12be)/.test(pixFmt));
+          resolve({
+            isHdr: isHdrTransfer || isBt2020TenBit,
+            colorTransfer,
+            colorPrimaries,
+            pixFmt,
+          });
+        } catch {
+          resolve(empty);
+        }
+      }
+    );
+  });
+}
+
 /**
  * Probes real NVIDIA NVENC hardware encoding (`h264_nvenc`) with a tiny 1-frame 256x256 test
  * (above Turing's 145px minimum frame dimension). Automatically returns `false` on CPU-only VPS nodes.
@@ -259,11 +373,14 @@ async function hasNvenc() {
 
 async function getCapabilities() {
   const [ffmpeg, heifConvert] = await Promise.all([hasFfmpeg(), hasHeifConvert()]);
-  const nvenc = ffmpeg ? await hasNvenc() : false;
+  const [nvenc, hdrTonemap] = ffmpeg
+    ? await Promise.all([hasNvenc(), hasZscaleTonemap()])
+    : [false, false];
   return {
     sharp: Boolean(sharpModule),
     ffmpeg,
     nvenc,
+    hdrTonemap,
     heifConvert,
     heicSupported: Boolean(heifConvert),
     videoEncoder: nvenc ? 'h264_nvenc' : ffmpeg ? 'libx264' : null,
@@ -274,6 +391,9 @@ async function getCapabilities() {
   };
 }
 
+const HDR_TONEMAP_FILTER_CHAIN =
+  'zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p';
+
 function buildVideoEncodeArgs({
   sourcePath,
   videoTmp,
@@ -282,9 +402,14 @@ function buildVideoEncodeArgs({
   normMaster = '',
   useNvenc = false,
   nvencPreset = 'p4',
+  hdrTonemap = false,
 }) {
   const cqOrCrf = qualityNum >= 0.78 ? '24' : qualityNum < 0.59 ? '31' : '28';
   const videoScaleFilter = `scale='if(gte(iw,ih),-2,min(${targetHeight},iw))':'if(gte(iw,ih),min(${targetHeight},ih),-2)'`;
+  const vf = hdrTonemap ? `${videoScaleFilter},${HDR_TONEMAP_FILTER_CHAIN}` : videoScaleFilter;
+  const colorFlags = hdrTonemap
+    ? ['-colorspace', 'bt709', '-color_trc', 'bt709', '-color_primaries', 'bt709']
+    : [];
 
   if (useNvenc) {
     return [
@@ -296,7 +421,8 @@ function buildVideoEncodeArgs({
       '-cq', cqOrCrf,
       '-b:v', '0',
       '-pix_fmt', 'yuv420p',
-      '-vf', videoScaleFilter,
+      '-vf', vf,
+      ...colorFlags,
       '-c:a', 'aac',
       '-b:a', '96k',
       '-metadata', `description=PhotoHubProxy:${normMaster}`,
@@ -313,7 +439,8 @@ function buildVideoEncodeArgs({
     '-preset', 'veryfast',
     '-crf', cqOrCrf,
     '-pix_fmt', 'yuv420p',
-    '-vf', videoScaleFilter,
+    '-vf', vf,
+    ...colorFlags,
     '-c:a', 'aac',
     '-b:a', '96k',
     '-metadata', `description=PhotoHubProxy:${normMaster}`,
@@ -420,31 +547,40 @@ async function generateServerSideProxy({
     const videoTmp = `${videoPath}.tmp.mp4`;
 
     try {
+      // Detect 10-bit HDR / Dolby Vision / HLG once per video so both poster & MP4 proxy tone-map cleanly to SDR Rec.709
+      const [hdrInfo, zscaleOk, useNvenc] = await Promise.all([
+        probeVideoHdr(sourcePath),
+        hasZscaleTonemap(),
+        hasNvenc(),
+      ]);
+      const shouldTonemap = Boolean(hdrInfo.isHdr && zscaleOk);
+      const posterVf = shouldTonemap
+        ? `scale='min(800,iw)':-2,${HDR_TONEMAP_FILTER_CHAIN}`
+        : "scale='min(800,iw)':-2";
+
       // Extract a compressed 800px poster frame quickly
+      const extractPoster = async (seek, vf) => {
+        const args = ['-y'];
+        if (seek) args.push('-ss', seek);
+        args.push('-i', sourcePath, '-frames:v', '1', '-vf', vf, '-q:v', '4', posterTmp);
+        await runFfmpeg(args, 30000);
+      };
       try {
-        await runFfmpeg([
-          '-y',
-          '-ss', '00:00:00.5',
-          '-i', sourcePath,
-          '-frames:v', '1',
-          '-vf', "scale='min(800,iw)':-2",
-          '-q:v', '4',
-          posterTmp,
-        ], 30000);
+        await extractPoster('00:00:00.5', posterVf);
       } catch {
-        // Retry at t=0 for ultra-short clips (< 0.5s)
-        await runFfmpeg([
-          '-y',
-          '-i', sourcePath,
-          '-frames:v', '1',
-          '-vf', "scale='min(800,iw)':-2",
-          '-q:v', '4',
-          posterTmp,
-        ], 30000).catch(() => {});
+        // Retry at t=0 (and without tonemap if zscale disliked an unusual pixel format)
+        try {
+          await extractPoster(null, posterVf);
+        } catch {
+          if (shouldTonemap) {
+            await extractPoster(null, "scale='min(800,iw)':-2").catch(() => {});
+          }
+        }
       }
 
       // Encode lightweight compressed H.264 + AAC proxy MP4 honoring user's resolution/detail preference.
-      // Uses NVIDIA NVENC (`h264_nvenc`) on GPU storage nodes with automatic per-file CPU `libx264` fallback.
+      // Uses NVIDIA NVENC (`h264_nvenc`) on GPU storage nodes + HDR-to-SDR tone-mapping when needed,
+      // with automatic per-file fallback to non-tonemapped / CPU `libx264`.
       const targetHeight =
         maxPx >= 2400 ? 1440 :
         maxPx >= 1800 ? 1080 :
@@ -452,8 +588,17 @@ async function generateServerSideProxy({
         maxPx > 0 ? 480 :
         qualityNum < 0.59 ? 540 : 720;
 
-      const useNvenc = await hasNvenc();
+      const encodeAttempts = [];
       if (useNvenc) {
+        if (shouldTonemap) encodeAttempts.push({ useNvenc: true, hdrTonemap: true });
+        encodeAttempts.push({ useNvenc: true, hdrTonemap: false });
+      }
+      if (shouldTonemap) encodeAttempts.push({ useNvenc: false, hdrTonemap: true });
+      encodeAttempts.push({ useNvenc: false, hdrTonemap: false });
+
+      let lastEncodeErr = null;
+      for (let i = 0; i < encodeAttempts.length; i += 1) {
+        const attempt = encodeAttempts[i];
         try {
           await runFfmpeg(
             buildVideoEncodeArgs({
@@ -462,41 +607,27 @@ async function generateServerSideProxy({
               targetHeight,
               qualityNum,
               normMaster,
-              useNvenc: true,
+              useNvenc: attempt.useNvenc,
               nvencPreset: transcodeSettings.nvencPreset,
+              hdrTonemap: attempt.hdrTonemap,
             }),
             180000
           );
-        } catch (nvencErr) {
-          console.warn(
-            `[proxy] NVENC encode failed for ${path.basename(originalName || sourcePath)}, falling back to CPU libx264:`,
-            nvencErr && nvencErr.message ? nvencErr.message.slice(0, 180) : nvencErr
-          );
+          lastEncodeErr = null;
+          break;
+        } catch (encErr) {
+          lastEncodeErr = encErr;
           await fsp.unlink(videoTmp).catch(() => {});
-          await runFfmpeg(
-            buildVideoEncodeArgs({
-              sourcePath,
-              videoTmp,
-              targetHeight,
-              qualityNum,
-              normMaster,
-              useNvenc: false,
-            }),
-            180000
-          );
+          if (i < encodeAttempts.length - 1) {
+            console.warn(
+              `[proxy] Encode attempt (${attempt.useNvenc ? 'nvenc' : 'cpu'}${attempt.hdrTonemap ? '+hdr' : ''}) failed for ${path.basename(originalName || sourcePath)}, trying fallback:`,
+              encErr && encErr.message ? encErr.message.slice(0, 160) : encErr
+            );
+          }
         }
-      } else {
-        await runFfmpeg(
-          buildVideoEncodeArgs({
-            sourcePath,
-            videoTmp,
-            targetHeight,
-            qualityNum,
-            normMaster,
-            useNvenc: false,
-          }),
-          180000
-        );
+      }
+      if (lastEncodeErr) {
+        throw lastEncodeErr;
       }
 
       let proxyRelativePath = null;
@@ -818,10 +949,14 @@ module.exports = {
   isVideoFilename,
   isHeicFilename,
   isNonBrowserImageFilename,
+  resolveThumbCacheDir,
   configureProxyService,
   hasFfmpeg,
+  hasFfprobe,
   hasNvenc,
+  hasZscaleTonemap,
   hasHeifConvert,
+  probeVideoHdr,
   convertHeicFileToJpegBuffer,
   convertHeicBufferToJpegBuffer,
   getCapabilities,

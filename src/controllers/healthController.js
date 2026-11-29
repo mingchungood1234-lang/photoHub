@@ -25,6 +25,7 @@ function createHealthController({ config, contextService, nodeAllocationService 
         videoEncoder: caps ? caps.videoEncoder : null,
         nvencEnabled: Boolean(caps && caps.nvenc),
         heicSupported: Boolean(caps && caps.heicSupported),
+        hdrTonemap: Boolean(caps && caps.hdrTonemap),
       });
     },
 
