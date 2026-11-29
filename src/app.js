@@ -17,6 +17,7 @@
  */
 
 const express = require('express');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { Readable } = require('stream');
@@ -25,6 +26,7 @@ const {
   resolveSessionSecret,
   verifyToken,
   selectNodeForUser,
+  sameHttpOrigin,
   isAssignedNodeLocal,
   UserDirectory,
   OneTimeExchangeStore,
@@ -342,6 +344,7 @@ async function createApp(configOverrides = {}) {
   };
   tryAddOrigin(config.publicUrl);
   tryAddOrigin(config.publicWebUrl);
+  tryAddOrigin(config.gatewayUrl);
   for (const rawOrigin of config.corsAllowedOrigins || []) {
     tryAddOrigin(rawOrigin);
   }
@@ -388,6 +391,107 @@ async function createApp(configOverrides = {}) {
     return next();
   });
 
+  // External user-backend (`GATEWAY_URL`) helper for storage worker nodes and standalone webpage hosts:
+  // caches live `/api/auth/resolve` results for 30s per token hash so thumbnail/media bursts stay fast.
+  const gatewayResolveCache = new Map(); // sha256(token) -> { nodeId, serverUrl, user, refreshedToken, expiresAt }
+  const getExternalGatewayForReq = (reqBaseUrl) => {
+    const gw = String(config.gatewayUrl || '').trim().replace(/\/+$/, '');
+    if (!gw) return null;
+    if (reqBaseUrl && sameHttpOrigin(gw, reqBaseUrl)) return null;
+    if (config.publicUrl && sameHttpOrigin(gw, config.publicUrl)) return null;
+    return gw;
+  };
+  const resolveNodeViaExternalGateway = async (externalGateway, token, { bypassCache = false } = {}) => {
+    const tokenKey = crypto.createHash('sha256').update(String(token || '')).digest('hex');
+    const now = Date.now();
+    if (!bypassCache) {
+      const cached = gatewayResolveCache.get(tokenKey);
+      if (cached && cached.expiresAt > now) {
+        return { ok: true, status: 200, data: cached };
+      }
+    }
+    try {
+      const upstream = await fetch(`${externalGateway}/api/auth/resolve`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (upstream.status === 401) {
+        gatewayResolveCache.delete(tokenKey);
+        return { ok: false, status: 401, data: null };
+      }
+      const remote = await upstream.json().catch(() => null);
+      if (!upstream.ok || !remote || !remote.success || !remote.serverUrl) {
+        return { ok: false, status: upstream.status || 502, data: null };
+      }
+      const entry = {
+        nodeId: remote.nodeId || 'primary',
+        serverUrl: String(remote.serverUrl).replace(/\/+$/, ''),
+        user: remote.user || null,
+        refreshedToken: remote.refreshedToken || null,
+        expiresAt: now + 30_000,
+      };
+      if (gatewayResolveCache.size > 500) {
+        const oldestKey = gatewayResolveCache.keys().next().value;
+        if (oldestKey) gatewayResolveCache.delete(oldestKey);
+      }
+      gatewayResolveCache.set(tokenKey, entry);
+      return { ok: true, status: 200, data: entry };
+    } catch {
+      return { ok: false, status: 502, data: null };
+    }
+  };
+
+  // Allow zero-secret standalone webpage hosts (`GATEWAY_URL` configured without duplicating `AUTH_SESSION_SECRET`)
+  // to still resolve the signed-in user's assigned storage node via the existing user backend.
+  app.use(async (req, res, next) => {
+    if (
+      req.path !== '/api/auth/resolve' &&
+      req.path !== '/api/auth/resolve-node'
+    ) {
+      return next();
+    }
+    const reqBaseUrl = contextService.resolveRequestBaseUrl(req);
+    const externalGateway = getExternalGatewayForReq(reqBaseUrl);
+    if (!externalGateway) return next();
+
+    const authHeader = String(req.headers.authorization || '').trim();
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const token = String(bearer || req.query.apiKey || '').trim();
+    if (!token) return next();
+
+    // If the token verifies with our local AUTH_SESSION_SECRET, let the normal controller handle it
+    const localPayload = verifyToken(token, sessionSecret);
+    if (localPayload && localPayload.typ === 'session') return next();
+
+    const remote = await resolveNodeViaExternalGateway(externalGateway, token, { bypassCache: true });
+    if (remote.status === 401) {
+      return res.status(401).json({
+        success: false,
+        error: 'Unauthorized: Sign in with Google or provide a valid session token.',
+      });
+    }
+    if (!remote.ok || !remote.data) {
+      return res.status(502).json({
+        success: false,
+        error: `User backend (${externalGateway}) is currently unreachable.`,
+      });
+    }
+    return res.json({
+      success: true,
+      serverUrl: remote.data.serverUrl,
+      nodeId: remote.data.nodeId,
+      // Because local AUTH_SESSION_SECRET didn't verify this token, never route to local disk
+      isLocalNode: false,
+      resolvedViaGateway: true,
+      ...(remote.data.refreshedToken ? { refreshedToken: remote.data.refreshedToken } : {}),
+      user: remote.data.user,
+    });
+  });
+
   // Same-origin Gateway proxy for web gallery users assigned to a remote STORAGE_NODE
   // (eliminates CORS, HTTPS->HTTP mixed-content blocks, and private LAN/Tailscale node reachability issues).
   const WEB_PROXY_ALLOWED_PATH_RE =
@@ -403,42 +507,78 @@ async function createApp(configOverrides = {}) {
     const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     const token = String(bearer || req.query.apiKey || '').trim();
     const payload = token ? verifyToken(token, sessionSecret) : null;
-    if (!payload || payload.typ !== 'session') {
+    const hasValidLocalSession = Boolean(payload && payload.typ === 'session');
+
+    // Resolve the user's CURRENT allocated node live (honors external GATEWAY_URL, updated USER_NODE_MAP /
+    // STORAGE_NODES, and saved users.json assignedUrl even if the user's 30-day JWT was minted earlier!).
+    const reqBaseUrl = contextService.resolveRequestBaseUrl(req);
+    const localNodeId = contextService.resolveEffectiveLocalNodeId(null, reqBaseUrl);
+    const externalGateway = getExternalGatewayForReq(reqBaseUrl);
+
+    let targetNode = null;
+    if (externalGateway && token) {
+      const remote = await resolveNodeViaExternalGateway(externalGateway, token);
+      if (remote.status === 401) {
+        return res.status(401).json({
+          success: false,
+          error: 'Unauthorized: Sign in with Google or provide a valid session token.',
+        });
+      }
+      if (remote.ok && remote.data && remote.data.serverUrl) {
+        targetNode = {
+          id: remote.data.nodeId || 'primary',
+          url: remote.data.serverUrl,
+        };
+      }
+    }
+
+    if (!hasValidLocalSession && !targetNode) {
       return res.status(401).json({
         success: false,
         error: 'Unauthorized: Sign in with Google or provide a valid session token.',
       });
     }
 
-    // Resolve the user's CURRENT allocated node live (honors updated USER_NODE_MAP / STORAGE_NODES
-    // and custom node URLs even if the user's 30-day JWT was minted before the node changed!).
-    const reqBaseUrl = contextService.resolveRequestBaseUrl(req);
-    const localNodeId = contextService.resolveEffectiveLocalNodeId(null, reqBaseUrl);
-    const existingUser =
-      (payload.sub && userDirectory.getBySub(payload.sub)) ||
-      (payload.email && userDirectory.getByEmail(payload.email)) ||
-      null;
-    const resolved =
-      payload.email || payload.sub
-        ? selectNodeForUser({
-            sub: payload.sub || existingUser?.sub,
-            email: payload.email || existingUser?.email,
-            publicBaseUrl: reqBaseUrl,
-            config,
-            existingNodeId: existingUser?.nodeId || payload.nodeId,
-          })
-        : { nodeId: payload.nodeId || 'primary', serverUrl: reqBaseUrl };
+    if (!targetNode) {
+      const existingUser =
+        (payload.sub && userDirectory.getBySub(payload.sub)) ||
+        (payload.email && userDirectory.getByEmail(payload.email)) ||
+        null;
+      const resolved =
+        payload.email || payload.sub
+          ? selectNodeForUser({
+              sub: payload.sub || existingUser?.sub,
+              email: payload.email || existingUser?.email,
+              publicBaseUrl: reqBaseUrl,
+              config,
+              existingNodeId: existingUser?.nodeId || payload.nodeId,
+              existingAssignedUrl: existingUser?.assignedUrl || null,
+            })
+          : { nodeId: payload.nodeId || 'primary', serverUrl: reqBaseUrl };
 
-    const targetNode = {
-      id: resolved.nodeId || 'primary',
-      url: resolved.serverUrl || reqBaseUrl,
-    };
-    const isLocalTarget = isAssignedNodeLocal({
-      nodeId: targetNode.id,
-      serverUrl: targetNode.url,
-      localNodeId,
-      publicBaseUrl: reqBaseUrl,
-    });
+      targetNode = {
+        id: resolved.nodeId || 'primary',
+        url: resolved.serverUrl || reqBaseUrl,
+      };
+    }
+
+    const isLocalTarget =
+      hasValidLocalSession &&
+      (isAssignedNodeLocal({
+        nodeId: targetNode.id,
+        serverUrl: targetNode.url,
+        localNodeId,
+        publicBaseUrl: reqBaseUrl,
+      }) ||
+        Boolean(
+          config.publicUrl &&
+            isAssignedNodeLocal({
+              nodeId: targetNode.id,
+              serverUrl: targetNode.url,
+              localNodeId,
+              publicBaseUrl: config.publicUrl,
+            })
+        ));
 
     if (isLocalTarget) {
       // Rewrite cleanly to local `/api/*` so local routes serve it directly with zero extra hop

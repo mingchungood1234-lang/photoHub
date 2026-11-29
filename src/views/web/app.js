@@ -14,11 +14,15 @@
     serverConfig: {
       googleEnabled: false,
       directNodeMedia: true,
+      gatewayUrl: null,
+      hasExternalGateway: false,
+      localNodeId: null,
     },
     session: null, // { token, serverUrl, authMode, user }
     directNodeActive: false,
     directNodeUrl: null,
     whoami: null,
+    lastNodeResolveMs: 0,
     activeView: 'landing', // 'landing' | 'gallery'
     photos: [],
     protectedPhotos: [],
@@ -668,7 +672,11 @@
 
   async function startGoogleLogin() {
     if (!state.serverConfig.googleEnabled) {
-      openLoginModal('Google Login is not configured on this server yet.');
+      openLoginModal(
+        state.serverConfig.hasExternalGateway
+          ? 'Could not reach Google Login on your configured GATEWAY_URL backend.'
+          : 'Google Login is not configured on this server yet.'
+      );
       return;
     }
     try {
@@ -676,7 +684,8 @@
       const challenge = await computePkceChallenge(verifier);
       storePkceVerifier(verifier);
       const redirectUri = `${window.location.origin}/auth/callback`;
-      const startUrl = new URL('/api/auth/google/start', window.location.origin);
+      const authBase = state.serverConfig.gatewayUrl || window.location.origin;
+      const startUrl = new URL('/api/auth/google/start', authBase);
       startUrl.searchParams.set('code_challenge', challenge);
       startUrl.searchParams.set('redirect_uri', redirectUri);
       window.location.href = startUrl.toString();
@@ -850,6 +859,7 @@
       if (!data || !data.success) {
         return { ok: false, unauthorized: false };
       }
+      state.lastNodeResolveMs = Date.now();
 
       const prevNodeId = state.session.nodeId || 'primary';
       const prevServerUrl = String(state.session.serverUrl || '').replace(/\/+$/, '');
@@ -899,15 +909,21 @@
     const pillEl = $('navServerPill');
     if (!labelEl || !pillEl || !state.session) return;
     const nodeId = state.session.nodeId || 'primary';
+    const gwSuffix = state.serverConfig.gatewayUrl
+      ? ` · User backend: ${state.serverConfig.gatewayUrl}`
+      : '';
     if (isRemoteAssignedSession(state.session)) {
       const modeLabel = state.directNodeActive ? 'direct' : 'relay';
       labelEl.textContent = `${nodeId} (${modeLabel})`;
       pillEl.title = state.directNodeActive
-        ? `Connected directly to allocated storage node ${nodeId} (${state.directNodeUrl})`
-        : `Connected to allocated storage node ${nodeId} via VPS gateway`;
+        ? `Connected directly to allocated storage node ${nodeId} (${state.directNodeUrl})${gwSuffix}`
+        : `Connected to allocated storage node ${nodeId} via gateway proxy${gwSuffix}`;
+    } else if (state.serverConfig.hasExternalGateway && nodeId !== 'primary') {
+      labelEl.textContent = `${nodeId} (local)`;
+      pillEl.title = `Connected locally to allocated storage node ${nodeId}${gwSuffix}`;
     } else {
       labelEl.textContent = 'Online';
-      pillEl.title = `Connected to ${nodeId}`;
+      pillEl.title = `Connected to ${nodeId}${gwSuffix}`;
     }
   }
 
@@ -1059,6 +1075,23 @@
     if (state.isLoadingPhotos || state.isMutatingProtection || uploadState.isRunning) return;
     const now = Date.now();
     if (!force && now - state.lastAutoSyncMs < 5000) return;
+    // Periodically re-check the user's assigned storage node from the backend (at most every 60s)
+    // so moving a user to a different storage node takes effect cleanly without reloading the tab.
+    if (force || now - state.lastNodeResolveMs >= 60_000) {
+      const syncRes = await refreshAssignedStorageNode();
+      if (syncRes && syncRes.unauthorized) {
+        signOut(false);
+        showToast('Session expired — please sign in again.', 'rose');
+        openLoginModal();
+        return;
+      }
+      if (syncRes && syncRes.nodeChanged) {
+        await probeDirectStorageNode();
+        updateServerNodeIndicator();
+        await loadGallery(false, { silent: false });
+        return;
+      }
+    }
     await loadGallery(false, { silent: true });
   }
 
@@ -6300,6 +6333,9 @@
         state.serverConfig = {
           googleEnabled: Boolean(cfg.googleEnabled),
           directNodeMedia: cfg.directNodeMedia !== false,
+          gatewayUrl: cfg.gatewayUrl ? String(cfg.gatewayUrl).replace(/\/+$/, '') : null,
+          hasExternalGateway: Boolean(cfg.hasExternalGateway && cfg.gatewayUrl),
+          localNodeId: cfg.localNodeId || null,
         };
         const pill = $('navServerPill');
         pill.classList.add('is-online');

@@ -23,6 +23,7 @@ const {
   verifyToken,
   isAllowedAppRedirectUri,
   selectNodeForUser,
+  sameHttpOrigin,
   isAssignedNodeLocal,
 } = require('../models/userModel');
 const { isS3Configured, isPrimaryS3Backend } = require('../services/s3Service');
@@ -47,6 +48,13 @@ function buildAllowedWebOrigins(baseUrl, config, req = null) {
   addUrl(baseUrl);
   addUrl(config && config.publicUrl);
   addUrl(config && config.publicWebUrl);
+  addUrl(config && config.gatewayUrl);
+  for (const rawOrigin of (config && config.corsAllowedOrigins) || []) {
+    addUrl(rawOrigin);
+  }
+  for (const node of (config && config.storageNodes) || []) {
+    addUrl(node && node.url);
+  }
   if (req && req.headers && req.headers.host) {
     const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http')
       .split(',')[0]
@@ -65,12 +73,71 @@ function createAuthController({
   contextService,
   nodeAllocationService = null,
 }) {
+  function getExternalGatewayUrl(reqBaseUrl = '') {
+    const gw = String((config && config.gatewayUrl) || '').trim().replace(/\/+$/, '');
+    if (!gw) return null;
+    if (reqBaseUrl && sameHttpOrigin(gw, reqBaseUrl)) return null;
+    if (config && config.publicUrl && sameHttpOrigin(gw, config.publicUrl)) return null;
+    return gw;
+  }
+
+  function computeIsLocalForThisHost({ nodeId, serverUrl, reqBaseUrl }) {
+    const localNodeId = contextService.resolveEffectiveLocalNodeId(null, reqBaseUrl);
+    if (
+      isAssignedNodeLocal({
+        nodeId,
+        serverUrl,
+        localNodeId,
+        publicBaseUrl: reqBaseUrl,
+      })
+    ) {
+      return true;
+    }
+    if (
+      config &&
+      config.publicUrl &&
+      isAssignedNodeLocal({
+        nodeId,
+        serverUrl,
+        localNodeId,
+        publicBaseUrl: config.publicUrl,
+      })
+    ) {
+      return true;
+    }
+    return false;
+  }
+
   return {
-    getConfig(req, res) {
-      const googleEnabled = Boolean(config.googleClientId && config.googleClientSecret);
+    async getConfig(req, res) {
+      const reqBaseUrl = contextService.resolveRequestBaseUrl(req);
+      const externalGateway = getExternalGatewayUrl(reqBaseUrl);
+      let remoteCfg = null;
+      if (externalGateway) {
+        try {
+          const upstream = await fetch(`${externalGateway}/api/auth/config`, {
+            method: 'GET',
+            headers: { Accept: 'application/json' },
+            signal: AbortSignal.timeout(2500),
+          });
+          if (upstream.ok) {
+            remoteCfg = await upstream.json().catch(() => null);
+          }
+        } catch {
+          remoteCfg = null;
+        }
+      }
+
+      const localGoogleEnabled = Boolean(config.googleClientId && config.googleClientSecret);
+      const googleEnabled = Boolean(
+        localGoogleEnabled || (remoteCfg && remoteCfg.googleEnabled)
+      );
       const apiKeyEnabled = Boolean(config.userKeyMap.size > 0 || config.apiKey);
       const authRequired = Boolean(
-        apiKeyEnabled || Boolean(config.googleClientId) || config.requireAuth
+        apiKeyEnabled ||
+          Boolean(config.googleClientId) ||
+          Boolean(externalGateway) ||
+          config.requireAuth
       );
       return res.json({
         success: true,
@@ -79,10 +146,20 @@ function createAuthController({
         authRequired,
         storageBackend: isPrimaryS3Backend(config) ? 's3' : 'disk',
         s3Enabled: isS3Configured(config.s3),
-        hasStorageNodes: config.storageNodes.length > 0,
-        nodeCount: config.storageNodes.length || 1,
-        nodeAllocationMode: config.nodeAllocationMode || 'ordered',
+        hasStorageNodes: Boolean(
+          config.storageNodes.length > 0 || (remoteCfg && remoteCfg.hasStorageNodes)
+        ),
+        nodeCount: Math.max(
+          config.storageNodes.length || 1,
+          Number(remoteCfg && remoteCfg.nodeCount) || 1
+        ),
+        nodeAllocationMode:
+          (remoteCfg && remoteCfg.nodeAllocationMode) || config.nodeAllocationMode || 'ordered',
         directNodeMedia: config.directNodeMedia !== false,
+        gatewayUrl: externalGateway || null,
+        hasExternalGateway: Boolean(externalGateway),
+        ...(externalGateway ? { gatewayReachable: Boolean(remoteCfg && remoteCfg.success) } : {}),
+        localNodeId: contextService.resolveEffectiveLocalNodeId(null, reqBaseUrl) || null,
       });
     },
 
@@ -264,27 +341,127 @@ function createAuthController({
       }
     },
 
-    exchangeCode(req, res) {
+    async exchangeCode(req, res) {
       const { code, codeVerifier } = req.body || {};
       const session = exchangeStore.consume({ code, codeVerifier });
-      if (!session) {
-        return res.status(401).json({
-          success: false,
-          error: 'Invalid, expired, or mismatched authorization code.',
+      if (session) {
+        return res.json({
+          success: true,
+          token: session.token,
+          serverUrl: session.serverUrl,
+          nodeId: session.nodeId,
+          isLocalNode: session.isLocalNode !== false,
+          user: session.user,
         });
       }
-      return res.json({
-        success: true,
-        token: session.token,
-        serverUrl: session.serverUrl,
-        nodeId: session.nodeId,
-        isLocalNode: session.isLocalNode !== false,
-        user: session.user,
+
+      const reqBaseUrl = contextService.resolveRequestBaseUrl(req);
+      const externalGateway = getExternalGatewayUrl(reqBaseUrl);
+      if (externalGateway && code && codeVerifier) {
+        try {
+          const upstream = await fetch(`${externalGateway}/api/auth/exchange`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            body: JSON.stringify({ code, codeVerifier }),
+            signal: AbortSignal.timeout(8000),
+          });
+          const body = await upstream.json().catch(() => null);
+          if (!upstream.ok || !body || !body.success || !body.token) {
+            return res.status(upstream.status || 401).json(
+              body || {
+                success: false,
+                error: 'Invalid, expired, or mismatched authorization code.',
+              }
+            );
+          }
+          const assignedUrl = String(body.serverUrl || externalGateway).replace(/\/+$/, '');
+          const resolvedNodeId = body.nodeId || 'primary';
+          const isLocalNode = computeIsLocalForThisHost({
+            nodeId: resolvedNodeId,
+            serverUrl: assignedUrl,
+            reqBaseUrl,
+          });
+          return res.json({
+            success: true,
+            token: body.token,
+            serverUrl: assignedUrl,
+            nodeId: resolvedNodeId,
+            isLocalNode,
+            resolvedViaGateway: true,
+            user: body.user || null,
+          });
+        } catch (err) {
+          return res.status(502).json({
+            success: false,
+            error: `Could not reach user backend (${externalGateway}): ${err.message || 'network error'}`,
+          });
+        }
+      }
+
+      return res.status(401).json({
+        success: false,
+        error: 'Invalid, expired, or mismatched authorization code.',
       });
     },
 
     async resolveNode(req, res) {
       const baseUrl = contextService.resolveRequestBaseUrl(req);
+      const externalGateway = getExternalGatewayUrl(baseUrl);
+
+      // When running on a storage node / standalone webpage host with GATEWAY_URL configured,
+      // delegate live node lookup to the existing user backend and recompute `isLocalNode` for THIS host.
+      if (externalGateway && req.userContext.authType === 'google_session') {
+        const authHeader = String(req.headers.authorization || '').trim();
+        const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+        const token = String(bearer || req.query.apiKey || '').trim();
+        if (token) {
+          try {
+            const upstream = await fetch(`${externalGateway}/api/auth/resolve`, {
+              method: 'GET',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                Accept: 'application/json',
+              },
+              signal: AbortSignal.timeout(5000),
+            });
+            if (upstream.status === 401) {
+              return res.status(401).json({
+                success: false,
+                error: 'Session expired on user backend.',
+              });
+            }
+            const remote = await upstream.json().catch(() => null);
+            if (upstream.ok && remote && remote.success && remote.serverUrl) {
+              const assignedUrl = String(remote.serverUrl).replace(/\/+$/, '');
+              const resolvedNodeId = remote.nodeId || 'primary';
+              const isLocalNode = computeIsLocalForThisHost({
+                nodeId: resolvedNodeId,
+                serverUrl: assignedUrl,
+                reqBaseUrl: baseUrl,
+              });
+              return res.json({
+                success: true,
+                serverUrl: assignedUrl,
+                nodeId: resolvedNodeId,
+                isLocalNode,
+                resolvedViaGateway: true,
+                ...(remote.refreshedToken ? { refreshedToken: remote.refreshedToken } : {}),
+                user: remote.user || {
+                  email: req.userContext.email || null,
+                  name: req.userContext.name || null,
+                  folderName: req.userContext.folderName || '',
+                },
+              });
+            }
+          } catch {
+            // Gateway temporarily unreachable -> fall through to local resolution gracefully
+          }
+        }
+      }
+
       const { folderName, email, name, sub, nodeId } = req.userContext;
       const existingUser =
         (sub && userDirectory.getBySub(sub)) ||
@@ -298,16 +475,15 @@ function createAuthController({
               publicBaseUrl: baseUrl,
               config,
               existingNodeId: existingUser?.nodeId || nodeId,
+              existingAssignedUrl: existingUser?.assignedUrl || null,
             })
           : { nodeId: nodeId || 'primary', serverUrl: baseUrl };
 
       const assignedUrl = resolved.serverUrl || baseUrl;
-      const localNodeId = contextService.resolveEffectiveLocalNodeId(null, baseUrl);
-      const isLocalNode = isAssignedNodeLocal({
+      const isLocalNode = computeIsLocalForThisHost({
         nodeId: resolved.nodeId,
         serverUrl: assignedUrl,
-        localNodeId,
-        publicBaseUrl: baseUrl,
+        reqBaseUrl: baseUrl,
       });
 
       // Keep users.json in sync when an admin updates USER_NODE_MAP or STORAGE_NODES

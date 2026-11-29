@@ -127,6 +127,7 @@ function createAuthMiddleware({ config, sessionSecret, contextService }) {
         config.userKeyMap.size > 0 ||
         Boolean(config.apiKey) ||
         Boolean(config.googleClientId) ||
+        Boolean(config.gatewayUrl) ||
         config.requireAuth;
       if (!authRequired) {
         req.userContext = {

@@ -25,6 +25,7 @@ async function startTestServer(extraOverrides = {}) {
     nodeId: '',
     publicUrl: '',
     publicWebUrl: '',
+    gatewayUrl: '',
     storageNodes: '',
     userNodeMap: '',
     ...extraOverrides,
@@ -4685,6 +4686,7 @@ test('50. Changing a user storage node routes webpage & /api/web-node/* live to 
     nodeId: '',
     publicUrl: '',
     publicWebUrl: '',
+    gatewayUrl: '',
     storageNodes: '',
     userNodeMap: `bob@example.com=${gpuBaseUrl}`,
     rateLimitEnabled: false,
@@ -5199,8 +5201,12 @@ test('53) Backend HDR tone-mapping, HEIC proxy migration, storage hygiene, and W
     fsp.readFile(path.join(__dirname, '..', 'src', 'views', 'adminDashboard.html'), 'utf8'),
   ]);
 
-  assert.ok(webHtml.includes('styles.css?v=16') && webHtml.includes('app.js?v=16'));
-  assert.ok(webSw.includes("photohub-shell-v16"));
+  const cssVer = /styles\.css\?v=(\d+)/.exec(webHtml);
+  const jsVer = /app\.js\?v=(\d+)/.exec(webHtml);
+  const swVer53 = /photohub-shell-v(\d+)/.exec(webSw);
+  assert.ok(cssVer && Number(cssVer[1]) >= 16);
+  assert.ok(jsVer && Number(jsVer[1]) >= 16);
+  assert.ok(swVer53 && Number(swVer53[1]) >= 16);
   assert.ok(webHtml.includes('id="timelineScrubber"') && webHtml.includes('id="scrubberPill"'));
   assert.ok(webHtml.includes('id="lbQualityBtn"') && webHtml.includes('id="lbSlideshowBtn"'));
   assert.ok(webHtml.includes('id="uploadRetryBtn"'));
@@ -5210,4 +5216,282 @@ test('53) Backend HDR tone-mapping, HEIC proxy migration, storage hygiene, and W
   assert.ok(webJs.includes('function retryFailedWebUploads') && webJs.includes('function formatDurationShort'));
   assert.ok(adminHtml.includes('triggerHeicMigration') && adminHtml.includes('triggerHygieneCleanup'));
   assert.ok(adminHtml.includes('HDR ToneMap') && adminHtml.includes('NVENC GPU'));
+});
+
+test('54) Webpage with GATEWAY_URL fetches each user storage node from the existing user backend (worker node + zero-secret web host)', async (t) => {
+  const { selectNodeForUser, signToken } = require('../src/models/userModel');
+  const sharedSecret = 'shared-gateway-cluster-secret-54';
+  const sharp = require('sharp');
+
+  // 0. Unit check: selectNodeForUser preserves existingAssignedUrl from users.json even when STORAGE_NODES is empty
+  const preserved = selectNodeForUser({
+    sub: 'u-saved',
+    email: 'saved@example.com',
+    publicBaseUrl: 'https://vps.example.com',
+    config: { storageNodes: [], userNodeMap: new Map() },
+    existingNodeId: 'gpu1',
+    existingAssignedUrl: 'https://gpu1.example.com',
+  });
+  assert.equal(preserved.nodeId, 'gpu1');
+  assert.equal(preserved.serverUrl, 'https://gpu1.example.com');
+
+  const tmpGpu = await fsp.mkdtemp(path.join(os.tmpdir(), 'photohub-gw54-gpu-'));
+  const tmpGw = await fsp.mkdtemp(path.join(os.tmpdir(), 'photohub-gw54-vps-'));
+  const tmpWeb = await fsp.mkdtemp(path.join(os.tmpdir(), 'photohub-gw54-web-'));
+
+  const gpuApp = await createApp({
+    port: 0,
+    storageDir: path.join(tmpGpu, 'uploads'),
+    dataDir: path.join(tmpGpu, 'data'),
+    nodeId: 'gpu2',
+    publicUrl: '',
+    publicWebUrl: '',
+    gatewayUrl: '',
+    storageNodes: '',
+    userNodeMap: '',
+    googleClientId: '',
+    googleClientSecret: '',
+    authSessionSecret: sharedSecret,
+    requireAuth: true,
+    rateLimitEnabled: false,
+  });
+  const gpuServer = await new Promise((resolve) => {
+    const s = gpuApp.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const gpuBaseUrl = `http://127.0.0.1:${gpuServer.address().port}`;
+
+  const gwApp = await createApp({
+    port: 0,
+    storageDir: path.join(tmpGw, 'uploads'),
+    dataDir: path.join(tmpGw, 'data'),
+    nodeId: 'vps1',
+    publicUrl: '',
+    publicWebUrl: '',
+    gatewayUrl: '',
+    storageNodes: '',
+    userNodeMap: '',
+    authSessionSecret: sharedSecret,
+    googleClientId: 'gw-test-client-id',
+    googleClientSecret: 'gw-test-client-secret',
+    requireAuth: true,
+    rateLimitEnabled: false,
+    exchangeGoogleCodeForProfile: async ({ code }) => {
+      if (code === 'alice-code') {
+        return { sub: 'sub-alice-54', email: 'alice@example.com', name: 'Alice' };
+      }
+      return { sub: 'sub-bob-54', email: 'bob@example.com', name: 'Bob' };
+    },
+  });
+  const gwServer = await new Promise((resolve) => {
+    const s = gwApp.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const gwBaseUrl = `http://127.0.0.1:${gwServer.address().port}`;
+
+  // Wire cluster topology: VPS Gateway owns users & maps Alice -> gpu2, Bob -> vps1; GPU node points GATEWAY_URL -> VPS
+  gwApp.locals.config.storageNodes = [
+    { id: 'vps1', url: gwBaseUrl },
+    { id: 'gpu2', url: gpuBaseUrl },
+  ];
+  gwApp.locals.config.userNodeMap = new Map([
+    ['alice@example.com', 'gpu2'],
+    ['bob@example.com', 'vps1'],
+  ]);
+  gpuApp.locals.config.gatewayUrl = gwBaseUrl;
+
+  // Standalone zero-secret webpage host (ONLY knows GATEWAY_URL — does NOT share AUTH_SESSION_SECRET or GOOGLE_CLIENT_ID!)
+  const webOnlyApp = await createApp({
+    port: 0,
+    storageDir: path.join(tmpWeb, 'uploads'),
+    dataDir: path.join(tmpWeb, 'data'),
+    nodeId: '',
+    publicUrl: '',
+    publicWebUrl: '',
+    gatewayUrl: gwBaseUrl,
+    storageNodes: '',
+    userNodeMap: '',
+    googleClientId: '',
+    googleClientSecret: '',
+    authSessionSecret: 'different-unshared-secret-web-only',
+    rateLimitEnabled: false,
+  });
+  const webOnlyServer = await new Promise((resolve) => {
+    const s = webOnlyApp.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const webOnlyBaseUrl = `http://127.0.0.1:${webOnlyServer.address().port}`;
+
+  t.after(async () => {
+    await new Promise((r) => gpuServer.close(r));
+    await new Promise((r) => gwServer.close(r));
+    await new Promise((r) => webOnlyServer.close(r));
+    await fsp.rm(tmpGpu, { recursive: true, force: true });
+    await fsp.rm(tmpGw, { recursive: true, force: true });
+    await fsp.rm(tmpWeb, { recursive: true, force: true });
+  });
+
+  // 1. /api/auth/config on GPU node & zero-secret web host both advertise existing user backend's Google login & gatewayUrl
+  const gpuCfg = await (await fetch(`${gpuBaseUrl}/api/auth/config`)).json();
+  assert.equal(gpuCfg.success, true);
+  assert.equal(gpuCfg.googleEnabled, true);
+  assert.equal(gpuCfg.hasExternalGateway, true);
+  assert.equal(gpuCfg.gatewayReachable, true);
+  assert.equal(gpuCfg.gatewayUrl, gwBaseUrl);
+  assert.equal(gpuCfg.localNodeId, 'gpu2');
+
+  const webOnlyCfg = await (await fetch(`${webOnlyBaseUrl}/api/auth/config`)).json();
+  assert.equal(webOnlyCfg.googleEnabled, true);
+  assert.equal(webOnlyCfg.hasExternalGateway, true);
+  assert.equal(webOnlyCfg.gatewayUrl, gwBaseUrl);
+
+  // 2. Gateway blocks arbitrary external OAuth redirect_uri, while permitting RFC 8252 loopback (`127.0.0.1`) callback
+  const verifier = 'v'.repeat(48);
+  const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+  const evilStart = await fetch(
+    `${gwBaseUrl}/api/auth/google/start?code_challenge=${encodeURIComponent(challenge)}&redirect_uri=${encodeURIComponent('https://evil.attacker.com/auth/callback')}`,
+    { redirect: 'manual' }
+  );
+  assert.equal(evilStart.status, 400);
+
+  const webStart = await fetch(
+    `${gwBaseUrl}/api/auth/google/start?code_challenge=${encodeURIComponent(challenge)}&redirect_uri=${encodeURIComponent(`${webOnlyBaseUrl}/auth/callback`)}`,
+    { redirect: 'manual' }
+  );
+  assert.equal(webStart.status, 302);
+  const googleAuthLoc = new URL(webStart.headers.get('location'));
+  const oauthState = googleAuthLoc.searchParams.get('state');
+  assert.ok(oauthState);
+
+  const cbRes = await fetch(
+    `${gwBaseUrl}/api/auth/google/callback?code=alice-code&state=${encodeURIComponent(oauthState)}`,
+    { redirect: 'manual' }
+  );
+  assert.equal(cbRes.status, 302);
+  const backUrl = new URL(cbRes.headers.get('location'));
+  assert.equal(backUrl.origin, webOnlyBaseUrl);
+  const oneTimeCode = backUrl.searchParams.get('code');
+  assert.ok(oneTimeCode);
+
+  // 3. Zero-secret webpage host exchanges one-time PKCE code via GATEWAY_URL and gets Alice's gpu2 assignment
+  const exRes = await fetch(`${webOnlyBaseUrl}/api/auth/exchange`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ code: oneTimeCode, codeVerifier: verifier }),
+  });
+  assert.equal(exRes.status, 200);
+  const exBody = await exRes.json();
+  assert.equal(exBody.success, true);
+  assert.equal(exBody.nodeId, 'gpu2');
+  assert.equal(exBody.serverUrl, gpuBaseUrl);
+  assert.equal(exBody.isLocalNode, false);
+  assert.equal(exBody.resolvedViaGateway, true);
+  const aliceToken = exBody.token;
+
+  // Upload Alice's photo directly to GPU node (gpu2) and Bob's photo directly to VPS (vps1)
+  const aliceImg = await sharp({
+    create: { width: 80, height: 80, channels: 3, background: { r: 240, g: 120, b: 40 } },
+  })
+    .png()
+    .toBuffer();
+  const aliceUp = await fetch(`${gpuBaseUrl}/api/upload`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${aliceToken}`,
+      'Content-Type': 'image/png',
+      'X-File-Name': 'ALICE_ON_GPU2.PNG',
+      'X-Skip-Auto-Proxy': '1',
+    },
+    body: aliceImg,
+  });
+  assert.equal(aliceUp.status, 200);
+
+  const bobToken = signToken(
+    {
+      typ: 'session',
+      sub: 'sub-bob-54',
+      email: 'bob@example.com',
+      name: 'Bob',
+      folderName: 'google_bob_54',
+      nodeId: 'vps1',
+    },
+    sharedSecret,
+    3600
+  );
+  const bobImg = await sharp({
+    create: { width: 80, height: 80, channels: 3, background: { r: 40, g: 120, b: 240 } },
+  })
+    .png()
+    .toBuffer();
+  const bobUp = await fetch(`${gwBaseUrl}/api/upload`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${bobToken}`,
+      'Content-Type': 'image/png',
+      'X-File-Name': 'BOB_ON_VPS1.PNG',
+      'X-Skip-Auto-Proxy': '1',
+    },
+    body: bobImg,
+  });
+  assert.equal(bobUp.status, 200);
+
+  // 4. On GPU node (nodeId=gpu2), /api/auth/resolve queries GATEWAY_URL and computes isLocalNode accurately per user:
+  //    - Alice (assigned gpu2) -> isLocalNode: true
+  //    - Bob (assigned vps1)   -> isLocalNode: false, and /api/web-node/photos proxies Bob's media from vps1!
+  const aliceOnGpuResolve = await (
+    await fetch(`${gpuBaseUrl}/api/auth/resolve`, {
+      headers: { Authorization: `Bearer ${aliceToken}` },
+    })
+  ).json();
+  assert.equal(aliceOnGpuResolve.success, true);
+  assert.equal(aliceOnGpuResolve.nodeId, 'gpu2');
+  assert.equal(aliceOnGpuResolve.serverUrl, gpuBaseUrl);
+  assert.equal(aliceOnGpuResolve.isLocalNode, true);
+  assert.equal(aliceOnGpuResolve.resolvedViaGateway, true);
+
+  const bobOnGpuResolve = await (
+    await fetch(`${gpuBaseUrl}/api/auth/resolve`, {
+      headers: { Authorization: `Bearer ${bobToken}` },
+    })
+  ).json();
+  assert.equal(bobOnGpuResolve.success, true);
+  assert.equal(bobOnGpuResolve.nodeId, 'vps1');
+  assert.equal(bobOnGpuResolve.serverUrl, gwBaseUrl);
+  assert.equal(bobOnGpuResolve.isLocalNode, false);
+  assert.equal(bobOnGpuResolve.resolvedViaGateway, true);
+
+  const bobPhotosViaGpu = await (
+    await fetch(`${gpuBaseUrl}/api/web-node/photos`, {
+      headers: { Authorization: `Bearer ${bobToken}` },
+    })
+  ).json();
+  assert.equal(bobPhotosViaGpu.success, true);
+  assert.equal(bobPhotosViaGpu.photos.length, 1);
+  assert.equal(bobPhotosViaGpu.photos[0].originalName, 'BOB_ON_VPS1.PNG');
+
+  // 5. On zero-secret webpage host, Alice resolves gpu2 via GATEWAY_URL & fetches her photos through /api/web-node/photos
+  const aliceOnWebOnlyResolve = await (
+    await fetch(`${webOnlyBaseUrl}/api/auth/resolve`, {
+      headers: { Authorization: `Bearer ${aliceToken}` },
+    })
+  ).json();
+  assert.equal(aliceOnWebOnlyResolve.success, true);
+  assert.equal(aliceOnWebOnlyResolve.nodeId, 'gpu2');
+  assert.equal(aliceOnWebOnlyResolve.serverUrl, gpuBaseUrl);
+  assert.equal(aliceOnWebOnlyResolve.isLocalNode, false);
+
+  const alicePhotosViaWebOnly = await (
+    await fetch(`${webOnlyBaseUrl}/api/web-node/photos`, {
+      headers: { Authorization: `Bearer ${aliceToken}` },
+    })
+  ).json();
+  assert.equal(alicePhotosViaWebOnly.success, true);
+  assert.equal(alicePhotosViaWebOnly.photos.length, 1);
+  assert.equal(alicePhotosViaWebOnly.photos[0].originalName, 'ALICE_ON_GPU2.PNG');
+
+  // 6. Verify webpage v17 uses gatewayUrl for Google OAuth start
+  const [webHtml, webSw, webJs] = await Promise.all([
+    fsp.readFile(path.join(__dirname, '..', 'src', 'views', 'web', 'index.html'), 'utf8'),
+    fsp.readFile(path.join(__dirname, '..', 'src', 'views', 'web', 'sw.js'), 'utf8'),
+    fsp.readFile(path.join(__dirname, '..', 'src', 'views', 'web', 'app.js'), 'utf8'),
+  ]);
+  assert.ok(webHtml.includes('app.js?v=17') && webSw.includes('photohub-shell-v17'));
+  assert.ok(webJs.includes('const authBase = state.serverConfig.gatewayUrl || window.location.origin'));
 });

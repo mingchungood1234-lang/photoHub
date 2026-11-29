@@ -244,6 +244,13 @@ function getConfig(overrides = {}) {
     publicWebUrl: String(overrides.publicWebUrl ?? process.env.PUBLIC_WEB_URL ?? '')
       .trim()
       .replace(/\/+$/, ''),
+    // Optional URL of the existing PhotoHub VPS / Auth Gateway backend (e.g. https://photohub.yourdomain.com).
+    // When set on a storage node or standalone webpage host, the webpage signs in through this existing user
+    // backend and fetches each user's assigned storage node from it automatically.
+    gatewayUrl: normalizeNodeUrl(
+      overrides.gatewayUrl ?? process.env.GATEWAY_URL ?? process.env.AUTH_GATEWAY_URL ?? '',
+      'https'
+    ),
     // Allow browsers on the web gallery to fetch thumbnails/media directly from their allocated HTTPS storage node
     // (automatically falls back to the VPS Gateway `/api/web-node/*` proxy if unreachable or HTTP-only).
     directNodeMedia:

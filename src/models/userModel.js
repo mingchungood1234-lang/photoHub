@@ -140,10 +140,15 @@ function isAllowedAppRedirectUri(rawUri, allowedWebOrigins = null) {
         ? [allowedWebOrigins]
         : [];
     if (
-      originsList.length > 0 &&
       (u.protocol === 'http:' || u.protocol === 'https:') &&
       (u.pathname === '/' || u.pathname === '/auth/callback')
     ) {
+      // Allow standard RFC 8252 loopback redirects (`http://localhost:<port>/auth/callback`) so a webpage
+      // running locally on a storage node (e.g. http://localhost:4000) can authenticate via the VPS Gateway.
+      const hostLower = u.hostname.toLowerCase();
+      if (u.protocol === 'http:' && (hostLower === 'localhost' || hostLower === '127.0.0.1')) {
+        return true;
+      }
       for (const candidate of originsList) {
         if (!candidate) continue;
         try {
@@ -184,7 +189,15 @@ function sanitizeGoogleFolderName(email, sub) {
  * 4) Pre-resolved `preferredNodeId` (from ordered capacity failover)
  * 5) Consistent hashing (when NODE_ALLOCATION_MODE=hash) OR first configured node (`node1`, ordered default)
  */
-function selectNodeForUser({ sub, email, publicBaseUrl, config, existingNodeId, preferredNodeId }) {
+function selectNodeForUser({
+  sub,
+  email,
+  publicBaseUrl,
+  config,
+  existingNodeId,
+  existingAssignedUrl = null,
+  preferredNodeId,
+}) {
   const nodes = Array.isArray(config.storageNodes) ? config.storageNodes : [];
   const lowerEmail = String(email || '').trim().toLowerCase();
 
@@ -202,15 +215,27 @@ function selectNodeForUser({ sub, email, publicBaseUrl, config, existingNodeId, 
     }
   }
 
-  if (nodes.length === 0) {
-    return { nodeId: 'primary', serverUrl: String(publicBaseUrl || '').replace(/\/+$/, '') };
-  }
-
-  if (existingNodeId) {
+  if (existingNodeId && nodes.length > 0) {
     const existingNode = nodes.find((n) => n.id === existingNodeId);
     if (existingNode) {
       return { nodeId: existingNode.id, serverUrl: existingNode.url };
     }
+  }
+
+  if (
+    existingAssignedUrl &&
+    /^https?:\/\//i.test(String(existingAssignedUrl).trim()) &&
+    existingNodeId &&
+    existingNodeId !== 'primary'
+  ) {
+    return {
+      nodeId: existingNodeId,
+      serverUrl: String(existingAssignedUrl).trim().replace(/\/+$/, ''),
+    };
+  }
+
+  if (nodes.length === 0) {
+    return { nodeId: 'primary', serverUrl: String(publicBaseUrl || '').replace(/\/+$/, '') };
   }
 
   if (preferredNodeId) {
