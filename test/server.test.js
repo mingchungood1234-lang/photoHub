@@ -4817,3 +4817,111 @@ test('50. Changing a user storage node routes webpage & /api/web-node/* live to 
   assert.equal(bobPhotos.total, 1);
   assert.equal(bobPhotos.photos[0].originalName, 'BOB_CUSTOM_NODE.JPG');
 });
+
+test('51) HEIC/HEIF conversion capability, Docker libheif packages, browser-safe preview fallback, and photohub-thumbs-v2 cache', async (t) => {
+  const {
+    isHeicFilename,
+    isNonBrowserImageFilename,
+    getCapabilities,
+  } = require('../src/services/proxyService');
+
+  assert.equal(isHeicFilename('IMG_0001.HEIC'), true);
+  assert.equal(isHeicFilename('.proxies/abc.heif'), true);
+  assert.equal(isHeicFilename('photo.jpg'), false);
+  assert.equal(isNonBrowserImageFilename('IMG_7716.DNG'), true);
+  assert.equal(isNonBrowserImageFilename('.proxies/abc.heic'), true);
+  assert.equal(isNonBrowserImageFilename('IMG_7715.PNG'), false);
+
+  const caps = await getCapabilities();
+  assert.equal(typeof caps.heifConvert, 'boolean');
+  assert.equal(typeof caps.heicSupported, 'boolean');
+
+  // Verify Dockerfiles install libheif tools for HEIC/HEIF decoding on both GPU & Alpine images
+  const gpuDockerfile = await fsp.readFile(path.join(__dirname, '..', 'Dockerfile.gpu'), 'utf8');
+  const alpineDockerfile = await fsp.readFile(path.join(__dirname, '..', 'Dockerfile'), 'utf8');
+  assert.ok(gpuDockerfile.includes('libheif-examples'), 'Dockerfile.gpu should install libheif-examples (heif-convert)');
+  assert.ok(alpineDockerfile.includes('libheif-tools'), 'Dockerfile should install libheif-tools (heif-convert)');
+
+  // Verify web gallery upgraded to photohub-thumbs-v2, purges legacy v1, and skips caching raw image/heic
+  const webAppJs = await fsp.readFile(path.join(__dirname, '..', 'src', 'views', 'web', 'app.js'), 'utf8');
+  const webIndexHtml = await fsp.readFile(path.join(__dirname, '..', 'src', 'views', 'web', 'index.html'), 'utf8');
+  const webSwJs = await fsp.readFile(path.join(__dirname, '..', 'src', 'views', 'web', 'sw.js'), 'utf8');
+  assert.ok(webAppJs.includes("THUMB_DISK_CACHE_NAME = 'photohub-thumbs-v2'"));
+  assert.ok(webAppJs.includes("LEGACY_THUMB_DISK_CACHE_NAME = 'photohub-thumbs-v1'"));
+  assert.ok(webAppJs.includes('isNonBrowserImageContentType'));
+  assert.ok(webIndexHtml.includes('/web/app.js?v=15'));
+  assert.ok(webSwJs.includes('photohub-shell-v15'));
+
+  // Start test server and verify /api/health + fallback from unreadable .heic proxy to valid PNG master
+  const ctx = await startTestServer({
+    apiKey: 'heic-test-key',
+    requireAuth: true,
+    rateLimitEnabled: false,
+  });
+  t.after(async () => {
+    await ctx.cleanup();
+  });
+
+  const healthRes = await ctx.request('/api/health');
+  assert.equal(healthRes.status, 200);
+  const health = await healthRes.json();
+  assert.equal(health.success, true);
+  assert.equal(typeof health.heicSupported, 'boolean');
+
+  // Upload a valid PNG master (like iOS IMG_7715.PNG)
+  const sharp = require('sharp');
+  const pngBuf = await sharp({
+    create: { width: 480, height: 320, channels: 4, background: { r: 30, g: 144, b: 255, alpha: 1 } },
+  }).png().toBuffer();
+  const pngSha = crypto.createHash('sha256').update(pngBuf).digest('hex');
+
+  const upRes = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer heic-test-key',
+      'Content-Type': 'image/png',
+      'X-File-Name': 'IMG_7715.PNG',
+      'X-File-Sha256': pngSha,
+      'X-Skip-Auto-Proxy': '1',
+    },
+    body: pngBuf,
+  });
+  assert.equal(upRes.status, 200);
+
+  // Register an undecodable `.heic` proxy (simulating iOS proxyFormat='heic' on a host without libheif)
+  const fakeHeicProxy = Buffer.from('000000186674797068656963000000006d69663168656963', 'hex');
+  const fakeProxySha = crypto.createHash('sha256').update(fakeHeicProxy).digest('hex');
+  const regRes = await ctx.request('/api/proxy/register', {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer heic-test-key',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      masterHash: pngSha,
+      proxyHash: fakeProxySha,
+      proxyFormat: 'heic',
+      proxyBase64: fakeHeicProxy.toString('base64'),
+    }),
+  });
+  assert.equal(regRes.status, 200);
+
+  // 1. Grid thumbnail (?size=thumb) MUST succeed with browser-native WebP by falling back to the valid PNG master
+  const thumbRes = await ctx.request(`/api/photo/${pngSha}/preview?size=thumb`, {
+    headers: {
+      Authorization: 'Bearer heic-test-key',
+      Accept: 'image/webp,image/*,*/*',
+    },
+  });
+  assert.equal(thumbRes.status, 200);
+  assert.equal(thumbRes.headers['content-type'], 'image/webp');
+  assert.ok(thumbRes.buffer.length > 50);
+
+  // 2. Full Lightbox preview MUST NOT serve unreadable image/heic when master is a browser-native PNG
+  const fullRes = await ctx.request(`/api/photo/${pngSha}/preview`, {
+    headers: { Authorization: 'Bearer heic-test-key' },
+  });
+  assert.equal(fullRes.status, 200);
+  assert.notEqual(fullRes.headers['content-type'], 'image/heic');
+  assert.equal(fullRes.headers['content-type'], 'image/png');
+});

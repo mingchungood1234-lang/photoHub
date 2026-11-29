@@ -102,7 +102,8 @@
   //   L1: Bounded RAM LRU ObjectURL cache (instant synchronous hits on re-renders)
   //   L2: Persistent Browser Cache Storage API (instant 1-3ms hits across reloads, zero server traffic)
   const MAX_THUMB_CACHE = 800;
-  const THUMB_DISK_CACHE_NAME = 'photohub-thumbs-v1';
+  const THUMB_DISK_CACHE_NAME = 'photohub-thumbs-v2';
+  const LEGACY_THUMB_DISK_CACHE_NAME = 'photohub-thumbs-v1';
   const MAX_THUMB_DISK_ENTRIES = 2500;
   const thumbUrlCache = new Map(); // hash -> objectURL
   const thumbInFlight = new Map(); // hash -> Promise<string|null>
@@ -1476,11 +1477,17 @@
     return `${window.location.origin}/__photohub_thumb__/${getThumbSessionScope()}/${encodeURIComponent(hash)}?size=thumb`;
   }
 
+  function isNonBrowserImageContentType(contentType) {
+    return /image\/(heic|heif|x-adobe-dng|tiff)/i.test(String(contentType || ''));
+  }
+
   function openThumbDiskCache() {
     if (typeof window === 'undefined' || !('caches' in window)) {
       return Promise.resolve(null);
     }
     if (!thumbDiskCachePromise) {
+      // Flush legacy v1 cache once so any previously cached unreadable raw image/heic blobs are immediately cleared
+      window.caches.delete(LEGACY_THUMB_DISK_CACHE_NAME).catch(() => {});
       thumbDiskCachePromise = window.caches
         .open(THUMB_DISK_CACHE_NAME)
         .catch(() => null);
@@ -1492,8 +1499,13 @@
     try {
       const cache = await openThumbDiskCache();
       if (!cache) return null;
-      const res = await cache.match(getThumbDiskCacheRequest(hash));
+      const reqUrl = getThumbDiskCacheRequest(hash);
+      const res = await cache.match(reqUrl);
       if (!res || !res.ok) return null;
+      if (isNonBrowserImageContentType(res.headers.get('content-type'))) {
+        cache.delete(reqUrl).catch(() => {});
+        return null;
+      }
       const blob = await res.blob();
       if (!blob || blob.size === 0) return null;
       const objUrl = URL.createObjectURL(blob);
@@ -1632,9 +1644,14 @@
         };
         img.onerror = () => {
           const hash = tile.dataset.hash;
-          if (hash && thumbUrlCache.get(hash) === url) {
-            thumbUrlCache.delete(hash);
-            URL.revokeObjectURL(url);
+          if (hash) {
+            if (thumbUrlCache.get(hash) === url) {
+              thumbUrlCache.delete(hash);
+              URL.revokeObjectURL(url);
+            }
+            openThumbDiskCache()
+              .then((c) => c && c.delete(getThumbDiskCacheRequest(hash)))
+              .catch(() => {});
           }
           showTileFallback(tile, tile.dataset.video === '1');
         };
@@ -1687,10 +1704,14 @@
           ...(controller ? { signal: controller.signal } : {}),
         });
         if (!res.ok) return null;
-        const cloneForDisk = res.clone();
+        const contentType = res.headers.get('content-type') || '';
+        const isRawNonBrowser = isNonBrowserImageContentType(contentType);
+        const cloneForDisk = isRawNonBrowser ? null : res.clone();
         const blob = await res.blob();
         if (!blob || blob.size === 0) return null;
-        writeThumbToDiskCache(hash, cloneForDisk);
+        if (cloneForDisk) {
+          writeThumbToDiskCache(hash, cloneForDisk);
+        }
         const objUrl = URL.createObjectURL(blob);
         rememberThumbUrl(hash, objUrl);
         return objUrl;
@@ -1709,13 +1730,9 @@
     return p;
   }
 
-  function queueThumbnailLoad(tile, hash, isVid, needsProxy) {
+  function queueThumbnailLoad(tile, hash, isVid) {
     if (thumbUrlCache.has(hash)) {
       applyThumbToTile(tile, thumbUrlCache.get(hash));
-      return;
-    }
-    if (isVid && needsProxy) {
-      showTileFallback(tile, true);
       return;
     }
     if (thumbInFlight.has(hash)) {
@@ -4001,6 +4018,19 @@
           spinner.classList.add('hidden');
           img.classList.remove('hidden');
         };
+        img.onerror = () => {
+          if (lbPreviewCache.get(photo.hash) === objUrl) {
+            lbPreviewCache.delete(photo.hash);
+            URL.revokeObjectURL(objUrl);
+          }
+          spinner.classList.add('hidden');
+          if (cachedGridThumb) {
+            img.src = cachedGridThumb;
+            img.classList.remove('hidden');
+          } else {
+            showToast('Preview format not supported by this browser — tap Original to download.', 'amber');
+          }
+        };
       }
       preloadAdjacentLightboxItems(state.lightboxIndex);
     } catch {
@@ -4875,13 +4905,15 @@
         switchView('gallery');
       }
       loadGallery(false);
-      // Gentle refresh shortly after so auto-generated server proxies appear cleanly
-      setTimeout(() => {
-        if (state.session && !state.isLoadingPhotos) {
-          state.photosEtag = null;
-          loadGallery(false);
-        }
-      }, 2800);
+      // Gentle follow-up refreshes so newly generated server/GPU proxies appear automatically
+      for (const delayMs of [2800, 7500]) {
+        setTimeout(() => {
+          if (state.session && !state.isLoadingPhotos) {
+            state.photosEtag = null;
+            loadGallery(false, { silent: true });
+          }
+        }, delayMs);
+      }
     }
 
     clearTimeout(uploadState.hideTimer);

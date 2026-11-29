@@ -25,7 +25,12 @@ const {
   fetchS3ObjectBuffer,
   streamS3ObjectToResponse,
 } = require('../services/s3Service');
-const { isVideoFilename, generateGridThumbnail } = require('../services/proxyService');
+const {
+  isVideoFilename,
+  isNonBrowserImageFilename,
+  generateGridThumbnail,
+  generateBrowserSafePreview,
+} = require('../services/proxyService');
 const { buildMemories } = require('../services/memoryService');
 const { buildCleanupSuggestions } = require('../services/mediaAnalysisService');
 const {
@@ -567,6 +572,7 @@ function createPhotoController({ config }) {
       for (const dir of baseDirs) {
         await unlinkIfExists(path.join(dir, `${canonicalHash}.webp`)).catch(() => {});
         await unlinkIfExists(path.join(dir, `${canonicalHash}.jpg`)).catch(() => {});
+        await unlinkIfExists(path.join(dir, `${canonicalHash}_preview.jpg`)).catch(() => {});
       }
     }
 
@@ -816,6 +822,54 @@ function createPhotoController({ config }) {
         const record = lookupResult.record;
         const masterHash = lookupResult.masterHash;
         const isVideo = isVideoFilename(record.originalName || record.relativePath || '');
+        const thumbsDir = getThumbCacheDir(folderName, storageDir);
+
+        const tryServeBrowserSafePreview = async ({ sourcePath = null, loadSourceBuffer = null }) => {
+          const cachedPreviewPath = path.join(thumbsDir, `${masterHash}_preview.jpg`);
+          try {
+            const [prevStat, prevBuf] = await Promise.all([
+              fsp.stat(cachedPreviewPath),
+              fsp.readFile(cachedPreviewPath),
+            ]);
+            if (prevBuf && prevBuf.length > 0) {
+              sendSmallCachedBufferFast(req, res, {
+                buffer: prevBuf,
+                mtimeMs: prevStat.mtimeMs,
+                contentType: 'image/jpeg',
+                variant: 'proxy-jpeg',
+                masterHash,
+                cacheStatus: 'hit',
+              });
+              return true;
+            }
+          } catch {
+            // cache miss -> convert below
+          }
+
+          const sourceBuffer =
+            typeof loadSourceBuffer === 'function' ? await loadSourceBuffer() : null;
+          if (!sourcePath && !(Buffer.isBuffer(sourceBuffer) && sourceBuffer.length > 0)) {
+            return false;
+          }
+          const generated = await generateBrowserSafePreview({
+            sourcePath,
+            sourceBuffer,
+            thumbsDir,
+            masterHash,
+          });
+          if (generated && generated.buffer && generated.buffer.length > 0) {
+            sendSmallCachedBufferFast(req, res, {
+              buffer: generated.buffer,
+              mtimeMs: Date.now(),
+              contentType: generated.contentType || 'image/jpeg',
+              variant: 'proxy-jpeg',
+              masterHash,
+              cacheStatus: 'generated',
+            });
+            return true;
+          }
+          return false;
+        };
 
         const rawSize = String(req.query.size || '').trim().toLowerCase();
         const rawW = Number(req.query.w || 0);
@@ -827,7 +881,6 @@ function createPhotoController({ config }) {
           const useWebp = acceptHeader.includes('image/webp');
           const ext = useWebp ? 'webp' : 'jpg';
           const suffix = targetPx === 360 ? '' : `_${targetPx}`;
-          const thumbsDir = getThumbCacheDir(folderName, storageDir);
           const cachedThumbPath = path.join(thumbsDir, `${masterHash}${suffix}.${ext}`);
 
           // Fast path: serve existing micro-thumbnail directly from local SSD (0 master/FUSE syscalls!)
@@ -851,29 +904,32 @@ function createPhotoController({ config }) {
             // cache miss -> generate below
           }
 
-          // Pick fastest existing source (prefer existing JPEG proxy over huge 48MP master)
+          // Pick fastest existing source (prefer existing proxy over huge 48MP master; also support un-proxied videos via ffmpeg!)
           let sourcePath = null;
           let sourceBuffer = null;
+          let usedProxy = false;
           if (record.proxyRelativePath && record.proxyStorageType !== 's3') {
             const candidateProxy = path.join(storageDir, record.proxyRelativePath);
             if (await fileExistsAsync(candidateProxy)) {
               sourcePath = candidateProxy;
+              usedProxy = true;
             }
           }
-          if (!sourcePath && !isVideo && record.storageType !== 's3' && record.relativePath) {
+          if (!sourcePath && record.storageType !== 's3' && record.relativePath) {
             const candidateMaster = path.join(storageDir, record.relativePath);
             if (await fileExistsAsync(candidateMaster)) {
               sourcePath = candidateMaster;
             }
           }
           if (!sourcePath && isS3Configured(config.s3)) {
-            const s3Key =
-              record.proxyRelativePath && record.proxyStorageType === 's3'
-                ? record.proxyRelativePath
-                : !isVideo && record.storageType === 's3' && record.relativePath
-                  ? record.relativePath
-                  : null;
+            const proxyInS3 = Boolean(record.proxyRelativePath && record.proxyStorageType === 's3');
+            const s3Key = proxyInS3
+              ? record.proxyRelativePath
+              : !isVideo && record.storageType === 's3' && record.relativePath
+                ? record.relativePath
+                : null;
             if (s3Key) {
+              usedProxy = proxyInS3;
               sourceBuffer = await fetchS3ObjectBuffer({
                 s3Config: config.s3,
                 objectKey: s3Key,
@@ -882,33 +938,94 @@ function createPhotoController({ config }) {
             }
           }
 
+          let generated = null;
           if (sourcePath || sourceBuffer) {
-            const generated = await generateGridThumbnail({
+            generated = await generateGridThumbnail({
               sourcePath,
               sourceBuffer,
               thumbsDir,
               masterHash,
               width: targetPx,
               format: useWebp ? 'webp' : 'jpeg',
+              isVideo: Boolean(isVideo && !usedProxy),
             });
-            if (generated && generated.buffer && generated.buffer.length > 0) {
-              return sendSmallCachedBufferFast(req, res, {
-                buffer: generated.buffer,
-                mtimeMs: Date.now(),
-                contentType: generated.contentType,
-                variant: useWebp ? 'thumb-webp' : 'thumb-jpeg',
+          }
+
+          // Fallback: if a `.heic` proxy couldn't be decoded (e.g. host without libheif) and the master is a
+          // browser/sharp-decodable image (e.g. `.PNG`/`.JPG`), retry grid thumbnail generation from the master!
+          if (!generated && usedProxy && !isVideo && record.relativePath) {
+            let fallbackMasterPath = null;
+            let fallbackMasterBuffer = null;
+            if (record.storageType !== 's3') {
+              const candidateMaster = path.join(storageDir, record.relativePath);
+              if (candidateMaster !== sourcePath && (await fileExistsAsync(candidateMaster))) {
+                fallbackMasterPath = candidateMaster;
+              }
+            } else if (isS3Configured(config.s3)) {
+              fallbackMasterBuffer = await fetchS3ObjectBuffer({
+                s3Config: config.s3,
+                objectKey: record.relativePath,
+                maxBytes: 25 * 1024 * 1024,
+              }).catch(() => null);
+            }
+            if (fallbackMasterPath || fallbackMasterBuffer) {
+              generated = await generateGridThumbnail({
+                sourcePath: fallbackMasterPath,
+                sourceBuffer: fallbackMasterBuffer,
+                thumbsDir,
                 masterHash,
-                cacheStatus: 'generated',
-                varyAccept: true,
+                width: targetPx,
+                format: useWebp ? 'webp' : 'jpeg',
+                isVideo: false,
               });
             }
+          }
+
+          if (generated && generated.buffer && generated.buffer.length > 0) {
+            return sendSmallCachedBufferFast(req, res, {
+              buffer: generated.buffer,
+              mtimeMs: Date.now(),
+              contentType: generated.contentType,
+              variant: generated.contentType === 'image/webp' ? 'thumb-webp' : 'thumb-jpeg',
+              masterHash,
+              cacheStatus: 'generated',
+              varyAccept: true,
+            });
           }
         }
 
         // Full preview (Lightbox) or fallback when micro-thumb couldn't be generated
         if (record.proxyRelativePath) {
+          const proxyIsNonBrowser = isNonBrowserImageFilename(record.proxyRelativePath);
+          const masterIsBrowserNativeImage =
+            !isVideo &&
+            Boolean(record.relativePath) &&
+            !isNonBrowserImageFilename(record.originalName || record.relativePath);
+
           if (record.proxyStorageType === 's3') {
-            if (
+            if (proxyIsNonBrowser && isS3Configured(config.s3)) {
+              const servedConverted = await tryServeBrowserSafePreview({
+                loadSourceBuffer: () =>
+                  fetchS3ObjectBuffer({
+                    s3Config: config.s3,
+                    objectKey: record.proxyRelativePath,
+                    maxBytes: 25 * 1024 * 1024,
+                  }).catch(() => null),
+              });
+              if (servedConverted) return undefined;
+              if (masterIsBrowserNativeImage) {
+                // Fall through to browser-native master (e.g. PNG/JPEG) instead of serving unreadable image/heic
+              } else if (
+                await serveS3Object(req, res, {
+                  objectKey: record.proxyRelativePath,
+                  variant: 'proxy',
+                  masterHash,
+                  contentType: inferMediaContentType(record.proxyRelativePath),
+                })
+              ) {
+                return undefined;
+              }
+            } else if (
               await serveS3Object(req, res, {
                 objectKey: record.proxyRelativePath,
                 variant: 'proxy',
@@ -923,11 +1040,23 @@ function createPhotoController({ config }) {
             try {
               const proxyStat = await fsp.stat(proxyPath);
               if (proxyStat.isFile()) {
-                return await streamImmutableFileFast(req, res, proxyPath, {
-                  stat: proxyStat,
-                  variant: 'proxy',
-                  masterHash,
-                });
+                if (proxyIsNonBrowser) {
+                  const servedConverted = await tryServeBrowserSafePreview({ sourcePath: proxyPath });
+                  if (servedConverted) return undefined;
+                  if (!masterIsBrowserNativeImage) {
+                    return await streamImmutableFileFast(req, res, proxyPath, {
+                      stat: proxyStat,
+                      variant: 'proxy',
+                      masterHash,
+                    });
+                  }
+                } else {
+                  return await streamImmutableFileFast(req, res, proxyPath, {
+                    stat: proxyStat,
+                    variant: 'proxy',
+                    masterHash,
+                  });
+                }
               }
             } catch {
               // fall through to master check
@@ -943,7 +1072,19 @@ function createPhotoController({ config }) {
           });
         }
 
+        const masterIsNonBrowser = isNonBrowserImageFilename(record.originalName || record.relativePath);
         if (record.storageType === 's3') {
+          if (masterIsNonBrowser && isS3Configured(config.s3)) {
+            const servedConverted = await tryServeBrowserSafePreview({
+              loadSourceBuffer: () =>
+                fetchS3ObjectBuffer({
+                  s3Config: config.s3,
+                  objectKey: record.relativePath,
+                  maxBytes: 25 * 1024 * 1024,
+                }).catch(() => null),
+            });
+            if (servedConverted) return undefined;
+          }
           if (
             await serveS3Object(req, res, {
               objectKey: record.relativePath,
@@ -964,6 +1105,10 @@ function createPhotoController({ config }) {
               success: false,
               error: 'Photo file not found on disk',
             });
+          }
+          if (masterIsNonBrowser) {
+            const servedConverted = await tryServeBrowserSafePreview({ sourcePath: fullPath });
+            if (servedConverted) return undefined;
           }
           return await streamImmutableFileFast(req, res, fullPath, {
             stat: masterStat,

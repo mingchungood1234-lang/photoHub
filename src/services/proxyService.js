@@ -11,6 +11,7 @@
 
 const fs = require('fs');
 const fsp = require('fs/promises');
+const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { execFile } = require('child_process');
@@ -28,11 +29,15 @@ try {
 }
 
 const VIDEO_EXTENSIONS = new Set(['.mov', '.mp4', '.m4v', '.3gp', '.avi']);
+const HEIC_EXTENSIONS = new Set(['.heic', '.heif', '.avif']);
+const NON_BROWSER_IMAGE_EXTENSIONS = new Set(['.heic', '.heif', '.dng', '.tif', '.tiff']);
 
 let cachedFfmpegAvailable = null;
 let cachedNvencAvailable = null;
+let cachedHeifConvertAvailable = null;
 let ffmpegProbePromise = null;
 let nvencProbePromise = null;
+let heifConvertProbePromise = null;
 let transcodeSettings = {
   hwaccel: 'auto', // 'auto' | 'nvenc' | 'cpu'
   nvencPreset: 'p4',
@@ -72,6 +77,7 @@ function getEffectiveFfmpegConcurrency() {
 
 const sharpGate = createConcurrencyGate(2);
 const thumbGate = createConcurrencyGate(4);
+const heifGate = createConcurrencyGate(3);
 const ffmpegGate = createConcurrencyGate(() => getEffectiveFfmpegConcurrency());
 const thumbInFlight = new Map(); // cachePath -> Promise<Buffer|null>
 
@@ -96,6 +102,100 @@ function configureProxyService(videoTranscode = {}) {
 
 function isVideoFilename(name = '') {
   return VIDEO_EXTENSIONS.has(path.extname(String(name)).toLowerCase());
+}
+
+function isHeicFilename(name = '') {
+  return HEIC_EXTENSIONS.has(path.extname(String(name)).toLowerCase());
+}
+
+function isNonBrowserImageFilename(name = '') {
+  return NON_BROWSER_IMAGE_EXTENSIONS.has(path.extname(String(name)).toLowerCase());
+}
+
+async function hasHeifConvert() {
+  if (cachedHeifConvertAvailable !== null) {
+    return cachedHeifConvertAvailable;
+  }
+  if (!heifConvertProbePromise) {
+    heifConvertProbePromise = new Promise((resolve) => {
+      execFile('heif-convert', ['--version'], { timeout: 3000 }, (err) => {
+        cachedHeifConvertAvailable = !err;
+        heifConvertProbePromise = null;
+        resolve(cachedHeifConvertAvailable);
+      });
+    });
+  }
+  return heifConvertProbePromise;
+}
+
+/**
+ * Decodes an iPhone `.HEIC` / `.HEIF` image (including tiled 48MP grids and EXIF rotation)
+ * to a clean JPEG Buffer using `heif-convert` (libheif). Uses an isolated temp directory so
+ * multi-image/depth auxiliary outputs never leak files.
+ */
+async function convertHeicFileToJpegBuffer(sourcePath, qualityPercent = 88) {
+  if (!sourcePath || !(await hasHeifConvert())) return null;
+  const q = Math.min(96, Math.max(40, Math.round(Number(qualityPercent) || 88)));
+  const workDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'photohub-heic-'));
+  const targetOut = path.join(workDir, 'out.jpg');
+  try {
+    await heifGate(
+      () =>
+        new Promise((resolve, reject) => {
+          execFile(
+            'heif-convert',
+            ['-q', String(q), sourcePath, targetOut],
+            { timeout: 30000, maxBuffer: 2 * 1024 * 1024 },
+            (err, _stdout, stderr) => {
+              if (err) {
+                reject(new Error(`heif-convert failed: ${stderr ? String(stderr).slice(-200) : err.message}`));
+                return;
+              }
+              resolve();
+            }
+          );
+        })
+    );
+
+    const candidates = [
+      targetOut,
+      path.join(workDir, 'out-1.jpg'),
+      path.join(workDir, 'out-0.jpg'),
+    ];
+    for (const c of candidates) {
+      if (fs.existsSync(c)) {
+        const buf = await fsp.readFile(c);
+        if (buf && buf.length > 0) return buf;
+      }
+    }
+    const files = (await fsp.readdir(workDir)).filter(
+      (f) => /\.jpe?g$/i.test(f) && !/depth|aux|alpha|gain/i.test(f)
+    );
+    files.sort();
+    for (const f of files) {
+      const buf = await fsp.readFile(path.join(workDir, f));
+      if (buf && buf.length > 0) return buf;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    await fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function convertHeicBufferToJpegBuffer(buffer, qualityPercent = 88) {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0 || !(await hasHeifConvert())) {
+    return null;
+  }
+  const workDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'photohub-heic-buf-'));
+  const inPath = path.join(workDir, 'in.heic');
+  try {
+    await fsp.writeFile(inPath, buffer);
+    return await convertHeicFileToJpegBuffer(inPath, qualityPercent);
+  } finally {
+    await fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 async function hasFfmpeg() {
@@ -158,17 +258,19 @@ async function hasNvenc() {
 }
 
 async function getCapabilities() {
-  const ffmpeg = await hasFfmpeg();
+  const [ffmpeg, heifConvert] = await Promise.all([hasFfmpeg(), hasHeifConvert()]);
   const nvenc = ffmpeg ? await hasNvenc() : false;
   return {
     sharp: Boolean(sharpModule),
     ffmpeg,
     nvenc,
+    heifConvert,
+    heicSupported: Boolean(heifConvert),
     videoEncoder: nvenc ? 'h264_nvenc' : ffmpeg ? 'libx264' : null,
     hwaccelMode: transcodeSettings.hwaccel,
     nvencPreset: transcodeSettings.nvencPreset,
     ffmpegConcurrency: getEffectiveFfmpegConcurrency(),
-    available: Boolean(sharpModule) || ffmpeg,
+    available: Boolean(sharpModule) || ffmpeg || heifConvert,
   };
 }
 
@@ -430,7 +532,8 @@ async function generateServerSideProxy({
     }
   }
 
-  // Image proxy: try sharp first (fast libvips), then fallback to ffmpeg if sharp cannot decode container
+  // Image proxy: try sharp first (fast libvips), then libheif (`heif-convert`) for iPhone HEIC/HEIF,
+  // then fallback to ffmpeg if sharp/libheif cannot decode container.
   const imgName = `${normMaster}.jpg`;
   const imgPath = path.join(proxiesDir, imgName);
   const imgTmp = `${imgPath}.tmp.jpg`;
@@ -439,7 +542,19 @@ async function generateServerSideProxy({
   try {
     imgBuf = await generateImageProxyWithSharp(sourcePath, maxPx, qualityPercent);
   } catch (sharpErr) {
-    if (await hasFfmpeg()) {
+    if (await hasHeifConvert()) {
+      const decodedHeic = await convertHeicFileToJpegBuffer(sourcePath, qualityPercent);
+      if (decodedHeic && decodedHeic.length > 0) {
+        if (sharpModule) {
+          imgBuf = await generateImageProxyWithSharp(decodedHeic, maxPx, qualityPercent).catch(
+            () => decodedHeic
+          );
+        } else {
+          imgBuf = decodedHeic;
+        }
+      }
+    }
+    if (!imgBuf && (await hasFfmpeg())) {
       const targetW = maxPx > 0 ? maxPx : 1440;
       try {
         await runFfmpeg([
@@ -455,7 +570,7 @@ async function generateServerSideProxy({
         await fsp.unlink(imgTmp).catch(() => {});
         throw makeFallbackError(ffErr.message || sharpErr.message);
       }
-    } else {
+    } else if (!imgBuf) {
       throw makeFallbackError(sharpErr.message);
     }
   }
@@ -487,10 +602,11 @@ async function generateGridThumbnail({
   masterHash,
   width = 360,
   format = 'webp',
+  isVideo = false,
 }) {
   const input =
     Buffer.isBuffer(sourceBuffer) && sourceBuffer.length > 0 ? sourceBuffer : sourcePath;
-  if (!sharpModule || !input || !thumbsDir || !masterHash) return null;
+  if (!input || !thumbsDir || !masterHash) return null;
 
   const normHash = String(masterHash).trim().toLowerCase().replace(/[^a-f0-9]/g, '');
   if (!normHash) return null;
@@ -504,47 +620,76 @@ async function generateGridThumbnail({
     return thumbInFlight.get(outPath);
   }
 
+  const resizeWithSharp = async (sharpInput) => {
+    if (!sharpModule) return null;
+    return thumbGate(() => {
+      const pipeline = sharpModule(sharpInput)
+        .rotate()
+        .resize({
+          width: targetPx,
+          height: targetPx,
+          fit: 'inside',
+          withoutEnlargement: true,
+        });
+      return useWebp
+        ? pipeline.webp({ quality: 74, effort: 3 }).toBuffer()
+        : pipeline.jpeg({ quality: 76, mozjpeg: true }).toBuffer();
+    });
+  };
+
   const task = (async () => {
     const ffTmpJpg = `${outPath}.${process.pid}.${Date.now()}.ff.jpg`;
     try {
       await fsp.mkdir(thumbsDir, { recursive: true });
       let buf = null;
-      try {
-        buf = await thumbGate(() => {
-          const pipeline = sharpModule(input)
-            .rotate()
-            .resize({
-              width: targetPx,
-              height: targetPx,
-              fit: 'inside',
-              withoutEnlargement: true,
-            });
-          return useWebp
-            ? pipeline.webp({ quality: 74, effort: 3 }).toBuffer()
-            : pipeline.jpeg({ quality: 76, mozjpeg: true }).toBuffer();
-        });
-      } catch {
-        // Fallback to ffmpeg when prebuilt sharp cannot decode HEIC/HEIF/DNG/TIFF containers
-        if (sourcePath && typeof sourcePath === 'string' && (await hasFfmpeg())) {
-          await runFfmpeg(
-            [
-              '-y',
-              '-i', sourcePath,
-              '-frames:v', '1',
-              '-vf', `scale='min(${targetPx},iw)':-2`,
-              '-q:v', '4',
-              ffTmpJpg,
-            ],
-            20000
+
+      if (!isVideo && sharpModule) {
+        try {
+          buf = await resizeWithSharp(input);
+        } catch {
+          buf = null;
+        }
+      }
+
+      // 2. Native libheif (`heif-convert`) fallback for iPhone .HEIC/.HEIF proxies & masters (both local & S3!)
+      if (!buf && !isVideo && (await hasHeifConvert())) {
+        const decodedJpeg = Buffer.isBuffer(sourceBuffer) && sourceBuffer.length > 0
+          ? await convertHeicBufferToJpegBuffer(sourceBuffer, 86)
+          : sourcePath
+            ? await convertHeicFileToJpegBuffer(sourcePath, 86)
+            : null;
+        if (decodedJpeg && decodedJpeg.length > 0) {
+          buf = (await resizeWithSharp(decodedJpeg).catch(() => null)) || decodedJpeg;
+        }
+      }
+
+      // 3. FFmpeg fallback for un-proxied videos and non-HEIC containers (TIFF/BMP/etc.)
+      if (!buf && sourcePath && typeof sourcePath === 'string' && (await hasFfmpeg())) {
+        const tryExtractFrame = async (seekSec) => {
+          const args = ['-y'];
+          if (seekSec) args.push('-ss', seekSec);
+          args.push(
+            '-i', sourcePath,
+            '-frames:v', '1',
+            '-vf', `scale='min(${targetPx},iw)':-2`,
+            '-q:v', '4',
+            ffTmpJpg
           );
-          if (fs.existsSync(ffTmpJpg)) {
-            buf = useWebp
-              ? await thumbGate(() => sharpModule(ffTmpJpg).webp({ quality: 74, effort: 3 }).toBuffer()).catch(() => fsp.readFile(ffTmpJpg))
-              : await fsp.readFile(ffTmpJpg);
+          await runFfmpeg(args, 20000);
+        };
+        try {
+          await tryExtractFrame(isVideo ? '00:00:00.5' : null);
+        } catch {
+          if (isVideo) {
+            await tryExtractFrame(null).catch(() => {});
           }
         }
-      } finally {
-        await fsp.unlink(ffTmpJpg).catch(() => {});
+        if (fs.existsSync(ffTmpJpg)) {
+          buf =
+            (useWebp && sharpModule
+              ? await thumbGate(() => sharpModule(ffTmpJpg).webp({ quality: 74, effort: 3 }).toBuffer()).catch(() => null)
+              : null) || (await fsp.readFile(ffTmpJpg));
+        }
       }
 
       if (!buf || buf.length === 0) return null;
@@ -562,6 +707,105 @@ async function generateGridThumbnail({
     } catch {
       return null;
     } finally {
+      await fsp.unlink(ffTmpJpg).catch(() => {});
+      thumbInFlight.delete(outPath);
+    }
+  })();
+
+  thumbInFlight.set(outPath, task);
+  return task;
+}
+
+/**
+ * Converts a non-browser-native image (e.g. iPhone `.HEIC`/`.HEIF` proxy or `.DNG`/`.TIFF` master)
+ * into a cached high-resolution JPEG (`<hash>_preview.jpg`) so Lightbox previews display cleanly
+ * in Chrome, Edge, Firefox, and Safari.
+ */
+async function generateBrowserSafePreview({
+  sourcePath = null,
+  sourceBuffer = null,
+  thumbsDir,
+  masterHash,
+  maxPixelSize = 1920,
+  quality = 86,
+}) {
+  const input =
+    Buffer.isBuffer(sourceBuffer) && sourceBuffer.length > 0 ? sourceBuffer : sourcePath;
+  if (!input || !thumbsDir || !masterHash) return null;
+
+  const normHash = String(masterHash).trim().toLowerCase().replace(/[^a-f0-9]/g, '');
+  if (!normHash) return null;
+  const outPath = path.join(thumbsDir, `${normHash}_preview.jpg`);
+
+  if (thumbInFlight.has(outPath)) {
+    return thumbInFlight.get(outPath);
+  }
+
+  const task = (async () => {
+    const ffTmpJpg = `${outPath}.${process.pid}.${Date.now()}.ff.jpg`;
+    try {
+      await fsp.mkdir(thumbsDir, { recursive: true });
+      let buf = null;
+
+      if (await hasHeifConvert()) {
+        const decoded = Buffer.isBuffer(sourceBuffer) && sourceBuffer.length > 0
+          ? await convertHeicBufferToJpegBuffer(sourceBuffer, quality)
+          : sourcePath
+            ? await convertHeicFileToJpegBuffer(sourcePath, quality)
+            : null;
+        if (decoded && decoded.length > 0) {
+          buf = sharpModule
+            ? await sharpGate(() =>
+                sharpModule(decoded)
+                  .rotate()
+                  .resize({ width: maxPixelSize, height: maxPixelSize, fit: 'inside', withoutEnlargement: true })
+                  .jpeg({ quality, mozjpeg: true })
+                  .toBuffer()
+              ).catch(() => decoded)
+            : decoded;
+        }
+      }
+
+      if (!buf && sharpModule) {
+        buf = await sharpGate(() =>
+          sharpModule(input)
+            .rotate()
+            .resize({ width: maxPixelSize, height: maxPixelSize, fit: 'inside', withoutEnlargement: true })
+            .jpeg({ quality, mozjpeg: true })
+            .toBuffer()
+        ).catch(() => null);
+      }
+
+      if (!buf && sourcePath && typeof sourcePath === 'string' && (await hasFfmpeg())) {
+        await runFfmpeg(
+          [
+            '-y',
+            '-i', sourcePath,
+            '-frames:v', '1',
+            '-vf', `scale='min(${maxPixelSize},iw)':-2`,
+            '-q:v', '3',
+            ffTmpJpg,
+          ],
+          30000
+        ).catch(() => {});
+        if (fs.existsSync(ffTmpJpg)) {
+          buf = await fsp.readFile(ffTmpJpg);
+        }
+      }
+
+      if (!buf || buf.length === 0) return null;
+      const tmpPath = `${outPath}.${process.pid}.${Date.now()}.tmp`;
+      try {
+        await fsp.writeFile(tmpPath, buf);
+        await fsp.rename(tmpPath, outPath);
+      } catch {
+        await fsp.unlink(tmpPath).catch(() => {});
+      }
+      return { buffer: buf, outPath, contentType: 'image/jpeg' };
+    } catch {
+      return null;
+    } finally {
+      await fsp.unlink(ffTmpJpg).catch(() => {});
       thumbInFlight.delete(outPath);
     }
   })();
@@ -572,11 +816,17 @@ async function generateGridThumbnail({
 
 module.exports = {
   isVideoFilename,
+  isHeicFilename,
+  isNonBrowserImageFilename,
   configureProxyService,
   hasFfmpeg,
   hasNvenc,
+  hasHeifConvert,
+  convertHeicFileToJpegBuffer,
+  convertHeicBufferToJpegBuffer,
   getCapabilities,
   buildVideoEncodeArgs,
   generateServerSideProxy,
   generateGridThumbnail,
+  generateBrowserSafePreview,
 };

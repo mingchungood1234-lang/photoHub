@@ -24,6 +24,7 @@ function createHealthController({ config, contextService, nodeAllocationService 
         s3Enabled: isS3Configured(config.s3),
         videoEncoder: caps ? caps.videoEncoder : null,
         nvencEnabled: Boolean(caps && caps.nvenc),
+        heicSupported: Boolean(caps && caps.heicSupported),
       });
     },
 

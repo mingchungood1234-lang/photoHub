@@ -1,10 +1,10 @@
-const CACHE_NAME = 'photohub-shell-v14';
+const CACHE_NAME = 'photohub-shell-v15';
 const SHELL_ASSETS = [
   '/',
   '/gallery',
   '/web/icon.png',
-  '/web/styles.css?v=14',
-  '/web/app.js?v=14',
+  '/web/styles.css?v=15',
+  '/web/app.js?v=15',
   '/manifest.webmanifest',
 ];
 

@@ -49,24 +49,25 @@
 ## 4. Server-Side & Hardware-Accelerated Video Proxy Pipeline (NVIDIA NVENC)
 
 - **How it works:**
-  - **Image proxies (`sharp` / `ffmpeg`):** Auto-generated on upload via background `ProxyQueueService` or on demand via `POST /api/proxy/generate`, plus mobile-uploaded proxies via `POST /api/proxy/register` and `POST /api/proxy/:masterHash/video`.
+  - **Image proxies (`sharp` / `libheif` `heif-convert` / `ffmpeg`):** Auto-generated on upload via background `ProxyQueueService` or on demand via `POST /api/proxy/generate`, plus mobile-uploaded proxies via `POST /api/proxy/register` and `POST /api/proxy/:masterHash/video`. Incoming iOS `proxyFormat: "heic"` base64 proxies are automatically converted to universal `.jpg` via `heif-convert` when available (while preserving iOS's original `proxyHash` for dedup).
   - **NVIDIA NVENC hardware transcoding (`VIDEO_HWACCEL=auto|nvenc|cpu`):**
     - Runs a cached 1-frame `256x256` `h264_nvenc` probe once at startup so GPU storage nodes (e.g. RTX 2060 Turing) encode with `-c:v h264_nvenc -preset p4 -rc vbr -cq <24|28|31> -b:v 0 -pix_fmt yuv420p -movflags +faststart` at up to `FFMPEG_CONCURRENCY=3` parallel jobs, while CPU-only VPS nodes automatically stay on `libx264` (`1` job).
     - Keeps decode/rotation/10-bit HDR scaling reliable on CPU and automatically falls back per file to `libx264` if an unusual mobile clip fails NVENC.
-  - **Windows Docker Desktop (WSL 2) & Linux GPU support:** [Dockerfile.gpu](Dockerfile.gpu) (`node:22-bookworm-slim` glibc + `ffmpeg` + `NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`) and [docker-gpu.yml](docker-gpu.yml) sit alongside the tiny Alpine VPS [Dockerfile](Dockerfile) / [docker-compose.yml](docker-compose.yml).
-- **Key files:** [src/services/proxyService.js](src/services/proxyService.js), [src/services/proxyQueueService.js](src/services/proxyQueueService.js), [src/controllers/proxyController.js](src/controllers/proxyController.js), [Dockerfile.gpu](Dockerfile.gpu), [docker-gpu.yml](docker-gpu.yml).
+  - **Windows Docker Desktop (WSL 2) & Linux GPU support:** [Dockerfile.gpu](Dockerfile.gpu) (`node:22-bookworm-slim` glibc + `ffmpeg` + `libheif-examples` (`heif-convert`) + `NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`) and [docker-gpu.yml](docker-gpu.yml) sit alongside the Alpine VPS [Dockerfile](Dockerfile) (`ffmpeg` + `libheif-tools`) / [docker-compose.yml](docker-compose.yml). `/api/health` exposes `heicSupported`, `nvencEnabled`, and `videoEncoder`.
+- **Key files:** [src/services/proxyService.js](src/services/proxyService.js), [src/services/proxyQueueService.js](src/services/proxyQueueService.js), [src/controllers/proxyController.js](src/controllers/proxyController.js), [src/controllers/healthController.js](src/controllers/healthController.js), [Dockerfile.gpu](Dockerfile.gpu), [docker-gpu.yml](docker-gpu.yml).
 
 ---
 
 ## 5. Fast Webpage Proxy Photo Fetching & Multi-Tier Caching
 
 - **How it works:**
-  - **Server 360px micro-thumbnails (`GET /api/photo/:hash/preview?size=thumb`):** Generates tiny WebP (or JPEG fallback) 360px grid thumbnails (~10–25 KB) from local or S3 proxies/masters (with `ffmpeg` fallback for HEIC/HEIF/DNG/TIFF files that `sharp` cannot decode) and caches them on fast local SSD (`DATA_DIR/thumb-cache/<user>/`) with `ETag 304` and automatic cleanup on photo delete.
+  - **Server 360px micro-thumbnails (`GET /api/photo/:hash/preview?size=thumb`):** Generates tiny WebP (or JPEG fallback) 360px grid thumbnails (~10–25 KB) from local or S3 proxies/masters using a `sharp` → native `libheif` (`heif-convert`) → `ffmpeg` cascade (including instant 1-frame poster extraction for newly uploaded un-proxied videos and automatic master fallback if a `.heic` proxy cannot decode) and caches them on fast local SSD (`DATA_DIR/thumb-cache/<user>/`) with `ETag 304` and automatic cleanup on photo delete.
+  - **Browser-safe full Lightbox previews (`GET /api/photo/:hash/preview`):** Automatically converts non-browser-native `.heic`/`.heif`/`.dng`/`.tif` proxies and masters via `heif-convert` + `sharp` into cached 1920px `<hash>_preview.jpg` files on SSD so every desktop & mobile browser (Chrome, Edge, Firefox, Safari) displays them natively.
   - **Browser 2-tier cache + LIFO visible-first queue:**
-    - L1 in-memory LRU (`800` ObjectURLs) for instant zero-shimmer re-renders, with `img.onerror` fallback recovery so broken/unreadable blobs never leave tiles blank.
-    - L2 persistent Browser Cache Storage (`photohub-thumbs-v1`, up to `2500` entries) for 1–3 ms reload hits with zero server traffic.
-    - `IntersectionObserver` + LIFO viewport-first queue (`MAX_CONCURRENT_THUMBS=10`) with `AbortController` cancellation of scrolled-past tiles.
-  - **Progressive Lightbox:** Displays the cached 360px thumbnail immediately while streaming the full-resolution proxy/master and preloading adjacent items (`±1`, `±2`).
+    - L1 in-memory LRU (`800` ObjectURLs) for instant zero-shimmer re-renders, with `img.onerror` recovery and eviction so broken/unreadable blobs never leave tiles blank.
+    - L2 persistent Browser Cache Storage (`photohub-thumbs-v2`, up to `2500` entries; automatically purges legacy `v1` and never caches non-browser MIME types like `image/heic`) for 1–3 ms reload hits with zero server traffic.
+    - `IntersectionObserver` + LIFO viewport-first queue (`MAX_CONCURRENT_THUMBS=10`) with `AbortController` cancellation of scrolled-past tiles and automatic follow-up refreshes (`2.8s` & `7.5s`) after web uploads.
+  - **Progressive Lightbox:** Displays the cached 360px thumbnail immediately while streaming the browser-safe full preview and preloading adjacent items (`±1`, `±2`).
 - **Key files:** [src/controllers/photoController.js](src/controllers/photoController.js), [src/services/proxyService.js](src/services/proxyService.js), [src/views/web/app.js](src/views/web/app.js).
 
 ---
@@ -122,6 +123,7 @@
 
 ## Changelog
 
+- **2026-11-29:** Fixed HEIC/HEIF conversion on Windows GPU Docker (`Dockerfile.gpu` with `libheif-examples`) & Alpine VPS Docker (`Dockerfile` with `libheif-tools`): added native `heif-convert` pipeline for 360px WebP/JPEG grid thumbnails, cached 1920px browser-safe Lightbox previews (`<hash>_preview.jpg`) for existing `.heic`/`.heif`/`.dng`/`.tif` proxies & masters, automatic `.heic` → `.jpg` conversion on `POST /api/proxy/register`, 1-frame `ffmpeg` poster thumbnails for newly uploaded videos, `heicSupported` on `/api/health`, `photohub-thumbs-v2` cache upgrade (auto-purging legacy `v1` and skipping caching of raw `image/heic` blobs), follow-up post-upload gallery refreshes (`2.8s` & `7.5s`), and PWA shell `v15`.
 - **2026-11-29:** Fixed live per-user storage-node routing after node switches: `/api/auth/resolve` (`GET` & `POST`) now returns `isLocalNode` + `refreshedToken` and syncs `users.json`; Gateway `/api/web-node/*` resolves the user's current allocated node live (including custom `USER_NODE_MAP` URLs) instead of serving stale VPS local-disk media from an old JWT; webpage syncs allocated node on boot & Refresh, flushes old node caches on switch, adds `img.onerror` tile recovery, adds `ffmpeg` HEIC thumbnail fallback, and bumps PWA shell cache to `v14`.
 - **2026-11-29:** Added direct-to-allocated-storage-node fetching in the web gallery with fast CORS probe, `Access-Control-Max-Age: 86400`, `DIRECT_NODE_MEDIA` / `CORS_ALLOWED_ORIGINS` env config, and automatic live failover back to the VPS Gateway `/api/web-node/*` proxy. Created living `FEATURES.md`.
 - **2026-11-28:** Added NVIDIA NVENC (`h264_nvenc`) hardware video proxy transcoding with automatic CPU `libx264` fallback, dynamic concurrency, and Windows Docker Desktop (WSL 2) [Dockerfile.gpu](Dockerfile.gpu) + [docker-gpu.yml](docker-gpu.yml).

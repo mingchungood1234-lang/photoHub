@@ -16,6 +16,8 @@ const crypto = require('crypto');
 const {
   getCapabilities: getProxyCapabilities,
   generateServerSideProxy,
+  hasHeifConvert,
+  convertHeicBufferToJpegBuffer,
 } = require('../services/proxyService');
 const {
   isS3Configured,
@@ -115,10 +117,20 @@ function createProxyController({ config }) {
             });
           }
           if (proxyBuf.length > 0) {
-            const ext =
+            let finalBuf = proxyBuf;
+            let ext =
               String(proxyFormat || '').toLowerCase() === 'heic'
                 ? '.heic'
                 : '.jpg';
+            // Auto-convert iPhone `.heic` proxies to universal `.jpg` on registration so every browser
+            // (Chrome/Edge/Firefox/Safari) renders previews natively while preserving iOS's original `proxyHash` for dedup.
+            if (ext === '.heic' && (await hasHeifConvert())) {
+              const convertedJpg = await convertHeicBufferToJpegBuffer(proxyBuf, 86).catch(() => null);
+              if (convertedJpg && convertedJpg.length > 0) {
+                finalBuf = convertedJpg;
+                ext = '.jpg';
+              }
+            }
             if (storeInS3) {
               const objectKey = buildS3ProxyKey({
                 folderName,
@@ -129,20 +141,20 @@ function createProxyController({ config }) {
               await putS3Buffer({
                 s3Config: config.s3,
                 objectKey,
-                buffer: proxyBuf,
+                buffer: finalBuf,
                 contentType: ext === '.heic' ? 'image/heic' : 'image/jpeg',
               });
               proxyMeta.proxyRelativePath = objectKey;
               proxyMeta.proxyStorageType = 's3';
-              proxyMeta.proxySize = proxyBuf.length;
+              proxyMeta.proxySize = finalBuf.length;
             } else {
               await fs.promises.mkdir(proxiesDir, { recursive: true });
               const proxyFileName = `${normMaster}${ext}`;
               const proxyFullPath = resolveSafeChildPath(proxiesDir, proxyFileName);
-              await fs.promises.writeFile(proxyFullPath, proxyBuf);
+              await fs.promises.writeFile(proxyFullPath, finalBuf);
               proxyMeta.proxyRelativePath = `.proxies/${proxyFileName}`;
               proxyMeta.proxyStorageType = 'disk';
-              proxyMeta.proxySize = proxyBuf.length;
+              proxyMeta.proxySize = finalBuf.length;
             }
           }
         }

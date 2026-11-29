@@ -1,6 +1,6 @@
 FROM node:22-alpine
 
-RUN apk add --no-cache ffmpeg
+RUN apk add --no-cache ffmpeg libheif-tools
 
 WORKDIR /app
 
