@@ -90,7 +90,7 @@ jobs:
             exit "$BUILD_RC"
           fi
 
-      - name: Verify Info.plist privacy keys are in the built app
+      - name: Verify Info.plist privacy keys and Share Extension are in the built app
         run: |
           PLIST=build/DerivedData/Build/Products/Release-iphoneos/PhotoHubCompressor.app/Info.plist
           plutil -p "$PLIST"
@@ -100,7 +100,13 @@ jobs:
               exit 1
             fi
           done
-          echo "All required Info.plist keys present."
+          EXT_PLIST=build/DerivedData/Build/Products/Release-iphoneos/PhotoHubCompressor.app/PlugIns/PhotoHubShareExtension.appex/Info.plist
+          if [ ! -f "$EXT_PLIST" ]; then
+            echo "::error::Missing embedded PhotoHubShareExtension.appex inside PhotoHubCompressor.app/PlugIns"
+            exit 1
+          fi
+          plutil -p "$EXT_PLIST"
+          echo "All required Info.plist keys and PhotoHubShareExtension.appex present."
 
       - name: Package unsigned IPA for sideloading
         run: |

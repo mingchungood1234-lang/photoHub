@@ -59,11 +59,17 @@
 			<array>
 				<string>public.image</string>
 				<string>public.movie</string>
+				<string>public.audiovisual-content</string>
+				<string>public.mpeg-4</string>
+				<string>com.apple.quicktime-movie</string>
+				<string>public.heic</string>
+				<string>public.raw-image</string>
+				<string>com.adobe.raw-image</string>
 			</array>
 		</dict>
 	</array>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
-	<false/>
+	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>photoHub needs local network access to upload photos to your self-hosted server on your Wi-Fi network.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>

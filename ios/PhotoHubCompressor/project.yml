@@ -56,7 +56,16 @@ targets:
             LSItemContentTypes:
               - public.image
               - public.movie
-        LSSupportsOpeningDocumentsInPlace: false
+              - public.audiovisual-content
+              - public.mpeg-4
+              - com.apple.quicktime-movie
+              - public.heic
+              - public.raw-image
+              - com.adobe.raw-image
+        LSSupportsOpeningDocumentsInPlace: true
+    dependencies:
+      - target: PhotoHubShareExtension
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.photohub.compressor
@@ -70,3 +79,29 @@ targets:
           - "$(inherited)"
           - "-weak_framework"
           - "AppIntents"
+
+  PhotoHubShareExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - PhotoHubShareExtension
+    info:
+      path: PhotoHubShareExtension/Info.plist
+      properties:
+        CFBundleDisplayName: photoHub
+        CFBundleShortVersionString: "1.1"
+        CFBundleVersion: "2"
+        NSExtension:
+          NSExtensionAttributes:
+            NSExtensionActivationRule: 'SUBQUERY(extensionItems, $extensionItem, SUBQUERY($extensionItem.attachments, $attachment, ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.image" OR ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.movie" OR ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.audiovisual-content" OR ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "com.apple.live-photo" OR ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.file-url").@count > 0).@count > 0'
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: ShareViewController
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.photohub.compressor.ShareExtension
+        SWIFT_VERSION: "5.9"
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "1,2"
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"

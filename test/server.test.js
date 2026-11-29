@@ -4925,3 +4925,62 @@ test('51) HEIC/HEIF conversion capability, Docker libheif packages, browser-safe
   assert.notEqual(fullRes.headers['content-type'], 'image/heic');
   assert.equal(fullRes.headers['content-type'], 'image/png');
 });
+
+test('52) iOS zero-App-Group Share Extension, mixed-media activation rule, handoff parser, and large-file download fallback are configured cleanly', async () => {
+  const projectYml = await fsp.readFile(
+    path.join(__dirname, '..', 'ios', 'PhotoHubCompressor', 'project.yml'),
+    'utf8'
+  );
+  const extInfoPlist = await fsp.readFile(
+    path.join(__dirname, '..', 'ios', 'PhotoHubCompressor', 'PhotoHubShareExtension', 'Info.plist'),
+    'utf8'
+  );
+  const shareVcSwift = await fsp.readFile(
+    path.join(__dirname, '..', 'ios', 'PhotoHubCompressor', 'PhotoHubShareExtension', 'ShareViewController.swift'),
+    'utf8'
+  );
+  const compatSwift = await fsp.readFile(
+    path.join(__dirname, '..', 'ios', 'PhotoHubCompressor', 'PhotoHubCompressor', 'Views', 'CompatibilityViews.swift'),
+    'utf8'
+  );
+  const libSwift = await fsp.readFile(
+    path.join(__dirname, '..', 'ios', 'PhotoHubCompressor', 'PhotoHubCompressor', 'Services', 'PhotoLibraryService.swift'),
+    'utf8'
+  );
+  const apiSwift = await fsp.readFile(
+    path.join(__dirname, '..', 'ios', 'PhotoHubCompressor', 'PhotoHubCompressor', 'Services', 'PhotoHubAPIClient.swift'),
+    'utf8'
+  );
+  const iosWorkflow = await fsp.readFile(
+    path.join(__dirname, '..', '.github', 'workflows', 'ios-build.yml'),
+    'utf8'
+  );
+
+  // 1. project.yml embeds PhotoHubShareExtension with zero App Groups entitlement & broad media types
+  assert.ok(projectYml.includes('PhotoHubShareExtension:'), 'project.yml should define PhotoHubShareExtension target');
+  assert.ok(projectYml.includes('type: app-extension'), 'PhotoHubShareExtension should be an app-extension');
+  assert.ok(projectYml.includes('target: PhotoHubShareExtension'), 'Main app should embed PhotoHubShareExtension');
+  assert.ok(projectYml.includes('LSSupportsOpeningDocumentsInPlace: true'), 'Main app should allow in-place large video opening');
+  assert.ok(projectYml.includes('public.audiovisual-content'), 'Main app should declare audiovisual-content UTI');
+  assert.ok(!projectYml.includes('application-groups'), 'Must stay zero-App-Group for Free Apple Dev Accounts');
+
+  // 2. Share Extension Info.plist activates for photos, large videos, Live Photos, RAW/DNG, and mixed batches
+  assert.ok(extInfoPlist.includes('com.apple.share-services'));
+  assert.ok(extInfoPlist.includes('<string>ShareViewController</string>'));
+  assert.ok(extInfoPlist.includes('UTI-CONFORMS-TO &quot;public.movie&quot;') || extInfoPlist.includes('UTI-CONFORMS-TO "public.movie"'));
+  assert.ok(extInfoPlist.includes('public.image') && extInfoPlist.includes('com.apple.live-photo'));
+
+  // 3. ShareViewController stays extension-API-safe (no direct UIApplication reference in code) and uses iOS 18+ selector + streaming SHA-256
+  const shareVcCodeOnly = shareVcSwift.replace(/\/\/[^\n]*/g, '');
+  assert.ok(shareVcSwift.includes('@objc(ShareViewController)'));
+  assert.ok(shareVcSwift.includes('openURL:options:completionHandler:'));
+  assert.ok(!/\bUIApplication\b/.test(shareVcCodeOnly), 'Must not directly reference UIApplication under APPLICATION_EXTENSION_API_ONLY=YES');
+  assert.ok(shareVcSwift.includes('computeStreamingSHA256'));
+  assert.ok(shareVcSwift.includes('scanEmbeddedProxyMarker'));
+
+  // 4. Main app decodes v=2 items handoff, resolves proxyHash in step 1, and falls back from parallel ranges on network errors
+  assert.ok(compatSwift.includes('parseShareExtensionItemsParam'));
+  assert.ok(libSwift.includes('LocalProxyTracker.shared.masterHash(forProxySha256: hint)'));
+  assert.ok(apiSwift.includes('catch let apiErr as APIClientError'));
+  assert.ok(iosWorkflow.includes('PhotoHubShareExtension.appex'));
+});

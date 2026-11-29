@@ -2015,17 +2015,43 @@ enum OriginalMediaResolver {
         cachedPhotos: [ServerPhoto],
         client: PhotoHubAPIClient
     ) async throws -> (masterHash: String, originalName: String?, expectedSizeBytes: Int64?)? {
-        // 1. Explicit masterHash / prefix query parameter
+        // 1. Explicit masterHash / proxyHash / prefix query parameter (from Share Extension, Shortcuts, or URL scheme)
         if let hint = input.masterHashHint?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
             .filter({ $0.isHexDigit }),
            hint.count >= 8 {
             if hint.count == 64 {
-                let match = cachedPhotos.first(where: { $0.hash.lowercased() == hint })
-                return (hint, match?.originalName ?? input.filenameHint, match?.size)
-            }
-            if let match = try await matchPrefix(hint, cachedPhotos: cachedPhotos, client: client) {
+                if let knownMaster = LocalProxyTracker.shared.masterHash(forProxySha256: hint) {
+                    let match = cachedPhotos.first(where: { $0.hash.lowercased() == knownMaster.lowercased() })
+                    return (knownMaster, match?.originalName ?? input.filenameHint, match?.size)
+                }
+                if let cachedByHash = cachedPhotos.first(where: {
+                    $0.hash.lowercased() == hint || ($0.proxyHash?.lowercased() == hint)
+                }) {
+                    return (cachedByHash.hash, cachedByHash.originalName, cachedByHash.size)
+                }
+                let check = try await client.checkHash(hint)
+                if check.exists {
+                    let resolved = check.masterHash ?? hint
+                    let cachedMatch = cachedPhotos.first(where: { $0.hash.lowercased() == resolved.lowercased() })
+                    var resolvedName = check.originalName ?? cachedMatch?.originalName
+                    var resolvedSize = check.size ?? cachedMatch?.size
+                    if resolvedName == nil || resolvedName?.isEmpty == true || resolvedSize == nil {
+                        if let prefixMatch = try? await matchPrefix(String(resolved.prefix(16)), cachedPhotos: cachedPhotos, client: client) {
+                            if resolvedName == nil || resolvedName?.isEmpty == true {
+                                resolvedName = prefixMatch.originalName
+                            }
+                            if resolvedSize == nil {
+                                resolvedSize = prefixMatch.size
+                            }
+                        }
+                    }
+                    return (resolved, resolvedName ?? input.filenameHint, resolvedSize)
+                }
+                // If iOS re-encoded the shared file so the SHA-256 didn't match, fall through cleanly
+                // to filename prefix / embedded tag / Apple Photos metadata matching below!
+            } else if let match = try await matchPrefix(hint, cachedPhotos: cachedPhotos, client: client) {
                 return (match.hash, match.originalName, match.size)
             }
         }

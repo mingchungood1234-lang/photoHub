@@ -1615,7 +1615,28 @@ final class PhotoHubAPIClient {
                 expectedSizeBytes: expectedSizeBytes,
                 onProgress: onProgress
             )
-        } catch SegmentedDownloadFallback.unsupported {
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let apiErr as APIClientError {
+            if case .httpError(let code, _) = apiErr, (code == 401 || code == 403 || code == 404) {
+                throw apiErr
+            }
+            try Task.checkCancellation()
+            return try await downloadToDirectory(
+                path: path,
+                destinationDir: destinationDir,
+                preferredFilename: preferredFilename,
+                fallbackFilename: inferredFallback,
+                expectedSizeBytes: expectedSizeBytes,
+                onProgress: onProgress
+            )
+        } catch {
+            if (error as? URLError)?.code == .cancelled {
+                throw error
+            }
+            // Fall back cleanly to a single HTTP stream when parallel 206 Range segments
+            // are unsupported, reset, or throttled by a reverse proxy / tunnel / home upload.
+            try Task.checkCancellation()
             return try await downloadToDirectory(
                 path: path,
                 destinationDir: destinationDir,

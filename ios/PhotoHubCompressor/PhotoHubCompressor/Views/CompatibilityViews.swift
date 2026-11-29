@@ -684,6 +684,15 @@ final class IncomingShareCoordinator: ObservableObject {
         guard host == "share-original" else { return }
 
         let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        if let encodedItems = comps?.queryItems?.first(where: { $0.name == "items" })?.value?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !encodedItems.isEmpty,
+           let parsedBatch = Self.parseShareExtensionItemsParam(encodedItems),
+           !parsedBatch.isEmpty {
+            enqueueInputs(parsedBatch)
+            return
+        }
+
         let hashParam = comps?.queryItems?.first(where: { $0.name == "hash" })?.value?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let nameParam = comps?.queryItems?.first(where: { $0.name == "name" })?.value?
@@ -920,6 +929,55 @@ final class IncomingShareCoordinator: ObservableObject {
                     )
                 )
             }
+        }
+        return inputs.isEmpty ? nil : inputs
+    }
+
+    private struct ShareExtensionURLItem: Decodable {
+        let h: String?
+        let n: String?
+        let v: Bool?
+        let d: Double?
+    }
+
+    private static func parseShareExtensionItemsParam(_ rawBase64Url: String) -> [OriginalShareInput]? {
+        var b64 = rawBase64Url
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = b64.count % 4
+        if remainder > 0 {
+            b64 += String(repeating: "=", count: 4 - remainder)
+        }
+        guard let data = Data(base64Encoded: b64),
+              let decoded = try? JSONDecoder().decode([ShareExtensionURLItem].self, from: data),
+              !decoded.isEmpty else {
+            return nil
+        }
+
+        let videoExts: Set<String> = ["mp4", "mov", "m4v", "3gp", "avi", "mkv", "webm"]
+        var inputs: [OriginalShareInput] = []
+        for item in decoded {
+            let trimmedName = item.n?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let baseName = (trimmedName?.isEmpty == false)
+                ? URL(fileURLWithPath: trimmedName!).lastPathComponent
+                : nil
+            let trimmedHash = item.h?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let namePrefix = baseName.flatMap { ProxyGenerator.extractMasterHashPrefix(fromProxyFilename: $0) }
+            let hashHint = (trimmedHash?.isEmpty == false ? trimmedHash : nil) ?? namePrefix
+            let ext = URL(fileURLWithPath: baseName ?? "").pathExtension.lowercased()
+            let isVideo = (item.v == true) || videoExts.contains(ext)
+            let creationDate = item.d.flatMap { $0 > 946_684_800 ? Date(timeIntervalSince1970: $0) : nil }
+            guard hashHint != nil || baseName != nil else { continue }
+            inputs.append(
+                OriginalShareInput(
+                    assetId: nil,
+                    fileURL: nil,
+                    filenameHint: baseName,
+                    masterHashHint: hashHint,
+                    isVideo: isVideo,
+                    creationDateHint: creationDate
+                )
+            )
         }
         return inputs.isEmpty ? nil : inputs
     }
