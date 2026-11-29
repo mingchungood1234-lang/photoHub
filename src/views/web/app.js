@@ -818,11 +818,97 @@
     if (notify) showToast('Signed out.');
   }
 
+  async function refreshAssignedStorageNode() {
+    if (!state.session || !state.session.token) return { ok: false, unauthorized: false };
+    try {
+      // Always ask the Gateway for the user's CURRENT allocated storage node (honors updated USER_NODE_MAP / STORAGE_NODES)
+      const res = await fetch(`${window.location.origin}/api/auth/resolve`, {
+        method: 'GET',
+        headers: authHeaders(),
+      });
+      if (res.status === 401) {
+        return { ok: false, unauthorized: true };
+      }
+      if (!res.ok) {
+        return { ok: false, unauthorized: false };
+      }
+      const data = await res.json().catch(() => null);
+      if (!data || !data.success) {
+        return { ok: false, unauthorized: false };
+      }
+
+      const prevNodeId = state.session.nodeId || 'primary';
+      const prevServerUrl = String(state.session.serverUrl || '').replace(/\/+$/, '');
+      const prevIsLocal = state.session.isLocalNode !== false;
+
+      const nextNodeId = data.nodeId || prevNodeId;
+      const nextServerUrl = String(data.serverUrl || prevServerUrl || window.location.origin).replace(/\/+$/, '');
+      const nextIsLocal =
+        typeof data.isLocalNode === 'boolean'
+          ? data.isLocalNode
+          : nextServerUrl === window.location.origin;
+
+      const nodeChanged =
+        prevNodeId !== nextNodeId ||
+        prevServerUrl !== nextServerUrl ||
+        prevIsLocal !== nextIsLocal;
+
+      saveSession({
+        ...state.session,
+        token: data.refreshedToken || state.session.token,
+        nodeId: nextNodeId,
+        serverUrl: nextServerUrl,
+        isLocalNode: nextIsLocal,
+        useGatewayProxy: !nextIsLocal,
+      });
+
+      if (nodeChanged) {
+        // Flush cached media/ETags from the previous node so the gallery immediately loads the newly allocated node
+        state.directNodeActive = false;
+        state.directNodeUrl = null;
+        state.photosEtag = null;
+        state.photos = [];
+        state.protectedPhotos = [];
+        state.favoritePhotos = [];
+        state.trashPhotos = [];
+        clearThumbCache({ clearDisk: true });
+        clearLbPreviewCache();
+      }
+      return { ok: true, unauthorized: false, nodeChanged };
+    } catch {
+      return { ok: false, unauthorized: false };
+    }
+  }
+
+  function updateServerNodeIndicator() {
+    const labelEl = $('navServerLabel');
+    const pillEl = $('navServerPill');
+    if (!labelEl || !pillEl || !state.session) return;
+    const nodeId = state.session.nodeId || 'primary';
+    if (isRemoteAssignedSession(state.session)) {
+      const modeLabel = state.directNodeActive ? 'direct' : 'relay';
+      labelEl.textContent = `${nodeId} (${modeLabel})`;
+      pillEl.title = state.directNodeActive
+        ? `Connected directly to allocated storage node ${nodeId} (${state.directNodeUrl})`
+        : `Connected to allocated storage node ${nodeId} via VPS gateway`;
+    } else {
+      labelEl.textContent = 'Online';
+      pillEl.title = `Connected to ${nodeId}`;
+    }
+  }
+
   async function verifySession() {
     if (!state.session) return { ok: false, unauthorized: false };
     try {
-      // If assigned to a remote storage node, test direct 1-hop HTTPS/CORS connectivity first
-      // so thumbnails, proxies, videos & uploads stream straight from the allocated node.
+      // 1. Always resolve the user's CURRENT allocated storage node from the Gateway first
+      //    (prevents stale localStorage sessions from reading old VPS local disk after a node switch!)
+      const nodeSync = await refreshAssignedStorageNode();
+      if (nodeSync && nodeSync.unauthorized) {
+        return { ok: false, unauthorized: true, error: 'Session expired' };
+      }
+
+      // 2. If assigned to a remote storage node, test direct 1-hop HTTPS/CORS connectivity first
+      //    so thumbnails, proxies, videos & uploads stream straight from the allocated node.
       const directProbe = await probeDirectStorageNode();
       if (directProbe && directProbe.unauthorized) {
         return { ok: false, unauthorized: true, error: 'Session expired' };
@@ -830,6 +916,7 @@
       if (directProbe && directProbe.ok && directProbe.whoami) {
         state.whoami = directProbe.whoami;
         updateAuthUI();
+        updateServerNodeIndicator();
         return { ok: true, unauthorized: false };
       }
 
@@ -845,6 +932,7 @@
       const data = await res.json();
       state.whoami = data;
       updateAuthUI();
+      updateServerNodeIndicator();
       return { ok: true, unauthorized: false };
     } catch (err) {
       return {
@@ -858,6 +946,11 @@
   // ==================== GALLERY DATA & TIMELINE ====================
   async function loadGallery(forceSync = false, { silent = false } = {}) {
     if (!state.session || state.isLoadingPhotos) return false;
+    if (forceSync) {
+      await refreshAssignedStorageNode();
+      await probeDirectStorageNode();
+      updateServerNodeIndicator();
+    }
     state.isLoadingPhotos = true;
     const refreshSvg = $('refreshGalleryBtn')?.querySelector('.refresh-svg');
     if (!silent && refreshSvg) refreshSvg.classList.add('is-spinning');
@@ -1536,6 +1629,14 @@
         img.onload = () => {
           img.classList.add('is-loaded');
           if (shimmer) shimmer.remove();
+        };
+        img.onerror = () => {
+          const hash = tile.dataset.hash;
+          if (hash && thumbUrlCache.get(hash) === url) {
+            thumbUrlCache.delete(hash);
+            URL.revokeObjectURL(url);
+          }
+          showTileFallback(tile, tile.dataset.video === '1');
         };
       }
     }

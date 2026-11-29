@@ -22,6 +22,11 @@ async function startTestServer(extraOverrides = {}) {
     googleClientId: '',
     googleClientSecret: '',
     requireAuth: false,
+    nodeId: '',
+    publicUrl: '',
+    publicWebUrl: '',
+    storageNodes: '',
+    userNodeMap: '',
     ...extraOverrides,
   });
 
@@ -4519,13 +4524,17 @@ test('48. NVIDIA NVENC transcode config, FFmpeg arg builder, capabilities teleme
   assert.equal(health.nvencEnabled, false);
   assert.ok('videoEncoder' in health);
 
-  // 4. Verify Windows/WSL2-ready Dockerfile.gpu and docker-compose.gpu.yml exist with NVIDIA glibc setup
+  // 4. Verify Windows/WSL2-ready Dockerfile.gpu and docker-gpu.yml (or docker-compose.gpu.yml) exist with NVIDIA glibc setup
   const dockerfileGpu = await fsp.readFile(path.resolve(__dirname, '..', 'Dockerfile.gpu'), 'utf8');
   assert.ok(dockerfileGpu.includes('node:22-bookworm-slim'), 'Dockerfile.gpu must use glibc Debian base for NVIDIA libraries');
   assert.ok(dockerfileGpu.includes('NVIDIA_DRIVER_CAPABILITIES=compute,video,utility'));
   assert.ok(dockerfileGpu.includes('ffmpeg'));
 
-  const composeGpu = await fsp.readFile(path.resolve(__dirname, '..', 'docker-compose.gpu.yml'), 'utf8');
+  const gpuComposePath = await fsp
+    .access(path.resolve(__dirname, '..', 'docker-gpu.yml'))
+    .then(() => path.resolve(__dirname, '..', 'docker-gpu.yml'))
+    .catch(() => path.resolve(__dirname, '..', 'docker-compose.gpu.yml'));
+  const composeGpu = await fsp.readFile(gpuComposePath, 'utf8');
   assert.ok(composeGpu.includes('dockerfile: Dockerfile.gpu'));
   assert.ok(composeGpu.includes('driver: nvidia'));
   assert.ok(composeGpu.includes('NVIDIA_DRIVER_CAPABILITIES=compute,video,utility'));
@@ -4612,4 +4621,199 @@ test('49. Direct allocated storage-node media config, CORS preflight caching, an
 
   const featuresDoc = await fsp.readFile(path.resolve(__dirname, '..', 'FEATURES.md'), 'utf8');
   assert.ok(featuresDoc.includes('Direct Allocated Storage-Node Fetching'));
+});
+
+test('50. Changing a user storage node routes webpage & /api/web-node/* live to the newly allocated node instead of serving stale VPS local drive media', async (t) => {
+  const { signToken, verifyToken } = require('../src/models/userModel');
+  const sharedSecret = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+  const tmpGpu = await fsp.mkdtemp(path.join(os.tmpdir(), 'photohub-gpu-node-'));
+  const tmpGw = await fsp.mkdtemp(path.join(os.tmpdir(), 'photohub-vps-gw-'));
+  const tmpCustomGw = await fsp.mkdtemp(path.join(os.tmpdir(), 'photohub-custom-gw-'));
+
+  const gpuApp = await createApp({
+    port: 0,
+    storageDir: path.join(tmpGpu, 'uploads'),
+    dataDir: path.join(tmpGpu, 'data'),
+    authSessionSecret: sharedSecret,
+    requireAuth: true,
+    nodeId: 'gpu1',
+    rateLimitEnabled: false,
+  });
+  const gpuServer = await new Promise((resolve) => {
+    const s = gpuApp.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const gpuBaseUrl = `http://127.0.0.1:${gpuServer.address().port}`;
+
+  const gwApp = await createApp({
+    port: 0,
+    storageDir: path.join(tmpGw, 'uploads'),
+    dataDir: path.join(tmpGw, 'data'),
+    authSessionSecret: sharedSecret,
+    requireAuth: true,
+    nodeId: 'vps1',
+    publicUrl: '',
+    publicWebUrl: '',
+    storageNodes: `gpu1=${gpuBaseUrl}`,
+    userNodeMap: 'alice@example.com=gpu1',
+    rateLimitEnabled: false,
+  });
+  const gwServer = await new Promise((resolve) => {
+    const s = gwApp.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const gwBaseUrl = `http://127.0.0.1:${gwServer.address().port}`;
+
+  // Second gateway using ONLY a custom URL in USER_NODE_MAP (STORAGE_NODES intentionally empty)
+  const customGwApp = await createApp({
+    port: 0,
+    storageDir: path.join(tmpCustomGw, 'uploads'),
+    dataDir: path.join(tmpCustomGw, 'data'),
+    authSessionSecret: sharedSecret,
+    requireAuth: true,
+    nodeId: '',
+    publicUrl: '',
+    publicWebUrl: '',
+    storageNodes: '',
+    userNodeMap: `bob@example.com=${gpuBaseUrl}`,
+    rateLimitEnabled: false,
+  });
+  const customGwServer = await new Promise((resolve) => {
+    const s = customGwApp.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const customGwBaseUrl = `http://127.0.0.1:${customGwServer.address().port}`;
+
+  t.after(async () => {
+    await new Promise((r) => gpuServer.close(r));
+    await new Promise((r) => gwServer.close(r));
+    await new Promise((r) => customGwServer.close(r));
+    await fsp.rm(tmpGpu, { recursive: true, force: true });
+    await fsp.rm(tmpGw, { recursive: true, force: true });
+    await fsp.rm(tmpCustomGw, { recursive: true, force: true });
+  });
+
+  // Mint an OLD 30-day JWT with stale nodeId='primary' (logged in before switching to gpu1)
+  const staleAliceJwt = signToken(
+    {
+      typ: 'session',
+      sub: 'sub-alice-switch',
+      email: 'alice@example.com',
+      name: 'Alice',
+      folderName: 'alice_folder',
+      nodeId: 'primary',
+    },
+    sharedSecret,
+    3600
+  );
+
+  // Put an OLD photo on VPS local drive and a NEW phone photo on the gpu1 storage node
+  const sharp = require('sharp');
+  const oldVpsPhoto = await sharp({
+    create: { width: 320, height: 240, channels: 3, background: { r: 100, g: 100, b: 100 } },
+  }).jpeg().toBuffer();
+  const newGpuPhoto = await sharp({
+    create: { width: 640, height: 480, channels: 3, background: { r: 240, g: 110, b: 40 } },
+  }).jpeg().toBuffer();
+  const newGpuSha = crypto.createHash('sha256').update(newGpuPhoto).digest('hex');
+
+  const upOldOnVps = await fetch(`${gwBaseUrl}/api/upload`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${staleAliceJwt}`,
+      'Content-Type': 'image/jpeg',
+      'X-File-Name': 'OLD_VPS_LOCAL.JPG',
+      'X-Skip-Auto-Proxy': '1',
+    },
+    body: oldVpsPhoto,
+  });
+  assert.equal(upOldOnVps.status, 200);
+
+  const upNewOnGpu = await fetch(`${gpuBaseUrl}/api/upload`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${staleAliceJwt}`,
+      'Content-Type': 'image/jpeg',
+      'X-File-Name': 'NEW_PHONE_ON_GPU.JPG',
+      'X-File-Sha256': newGpuSha,
+      'X-Skip-Auto-Proxy': '1',
+    },
+    body: newGpuPhoto,
+  });
+  assert.equal(upNewOnGpu.status, 200);
+
+  // 1. /api/auth/resolve discovers Alice's new gpu1 node, reports isLocalNode: false, and issues a refreshedToken
+  const resolveRes = await fetch(`${gwBaseUrl}/api/auth/resolve`, {
+    headers: { Authorization: `Bearer ${staleAliceJwt}` },
+  });
+  assert.equal(resolveRes.status, 200);
+  const resolved = await resolveRes.json();
+  assert.equal(resolved.nodeId, 'gpu1');
+  assert.equal(resolved.serverUrl, gpuBaseUrl);
+  assert.equal(resolved.isLocalNode, false);
+  assert.ok(resolved.refreshedToken, 'Should return refreshedToken when nodeId changed');
+  const refreshedPayload = verifyToken(resolved.refreshedToken, sharedSecret);
+  assert.equal(refreshedPayload.nodeId, 'gpu1');
+
+  // 2. Even with the OLD stale JWT (nodeId='primary'), Gateway /api/web-node/photos routes LIVE to gpu1 (NOT VPS local drive!)
+  const webPhotosRes = await fetch(`${gwBaseUrl}/api/web-node/photos`, {
+    headers: { Authorization: `Bearer ${staleAliceJwt}` },
+  });
+  assert.equal(webPhotosRes.status, 200);
+  const webPhotos = await webPhotosRes.json();
+  assert.equal(webPhotos.total, 1);
+  assert.equal(webPhotos.photos[0].originalName, 'NEW_PHONE_ON_GPU.JPG');
+  assert.equal(webPhotos.photos[0].hash, newGpuSha);
+
+  // 3. Thumbnail fetch via /api/web-node/photo/:hash/preview?size=thumb streams cleanly from gpu1
+  const webThumbRes = await fetch(`${gwBaseUrl}/api/web-node/photo/${newGpuSha}/preview?size=thumb`, {
+    headers: { Authorization: `Bearer ${staleAliceJwt}`, Accept: 'image/webp,image/*,*/*' },
+  });
+  assert.equal(webThumbRes.status, 200);
+  assert.ok((await webThumbRes.arrayBuffer()).byteLength > 50);
+
+  // 4. Custom URL in USER_NODE_MAP (even with STORAGE_NODES empty) routes to the custom node, NOT VPS local drive
+  const bobJwt = signToken(
+    {
+      typ: 'session',
+      sub: 'sub-bob-custom',
+      email: 'bob@example.com',
+      name: 'Bob',
+      folderName: 'bob_folder',
+      nodeId: 'primary',
+    },
+    sharedSecret,
+    3600
+  );
+  const bobPhoto = await sharp({
+    create: { width: 300, height: 200, channels: 3, background: { r: 20, g: 180, b: 120 } },
+  }).jpeg().toBuffer();
+  assert.equal(
+    (
+      await fetch(`${gpuBaseUrl}/api/upload`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${bobJwt}`,
+          'Content-Type': 'image/jpeg',
+          'X-File-Name': 'BOB_CUSTOM_NODE.JPG',
+          'X-Skip-Auto-Proxy': '1',
+        },
+        body: bobPhoto,
+      })
+    ).status,
+    200
+  );
+
+  const bobResolve = await (
+    await fetch(`${customGwBaseUrl}/api/auth/resolve`, {
+      headers: { Authorization: `Bearer ${bobJwt}` },
+    })
+  ).json();
+  assert.equal(bobResolve.isLocalNode, false);
+  assert.equal(bobResolve.serverUrl, gpuBaseUrl);
+
+  const bobPhotos = await (
+    await fetch(`${customGwBaseUrl}/api/web-node/photos`, {
+      headers: { Authorization: `Bearer ${bobJwt}` },
+    })
+  ).json();
+  assert.equal(bobPhotos.total, 1);
+  assert.equal(bobPhotos.photos[0].originalName, 'BOB_CUSTOM_NODE.JPG');
 });

@@ -24,6 +24,8 @@ const { getConfig } = require('./config/env');
 const {
   resolveSessionSecret,
   verifyToken,
+  selectNodeForUser,
+  isAssignedNodeLocal,
   UserDirectory,
   OneTimeExchangeStore,
 } = require('./models/userModel');
@@ -378,7 +380,7 @@ async function createApp(configOverrides = {}) {
   // Same-origin Gateway proxy for web gallery users assigned to a remote STORAGE_NODE
   // (eliminates CORS, HTTPS->HTTP mixed-content blocks, and private LAN/Tailscale node reachability issues).
   const WEB_PROXY_ALLOWED_PATH_RE =
-    /^\/(whoami|storage|photos(?:\/(?:delete|protect-original|trash|trash\/restore|trash\/empty|download-zip|memories|map|cleanup-suggestions))?|photo\/[^/]+(?:\/(?:preview|video-proxy|protect-original|favorite))?|albums(?:\/[^/]+(?:\/photos(?:\/remove)?)?)?|shares(?:\/[^/]+)?|upload(?:\/chunked\/(?:init|[^/]+(?:\/(?:complete|part\/\d+))?))?|check(?:\/[^/]+)?)$/;
+    /^\/(whoami|storage|photos(?:\/(?:delete|protect-original|trash|trash\/restore|trash\/empty|download-zip|memories|map|cleanup-suggestions))?|photo\/[^/]+(?:\/(?:preview|video-proxy|protect-original|favorite))?|proxy\/generate|albums(?:\/[^/]+(?:\/photos(?:\/remove)?)?)?|shares(?:\/[^/]+)?|upload(?:\/chunked\/(?:init|[^/]+(?:\/(?:complete|part\/\d+))?))?|check(?:\/[^/]+)?)$/;
   app.use(async (req, res, next) => {
     if (!req.path.startsWith('/api/web-node/')) return next();
     const subPath = req.path.slice('/api/web-node'.length);
@@ -397,17 +399,35 @@ async function createApp(configOverrides = {}) {
       });
     }
 
-    const nodes = Array.isArray(config.storageNodes) ? config.storageNodes : [];
-    const targetNode = nodes.find((n) => n && n.id === payload.nodeId) || null;
-    const localNodeId = contextService.resolveEffectiveLocalNodeId(
-      null,
-      contextService.resolveRequestBaseUrl(req)
-    );
-    const isLocalTarget =
-      !targetNode ||
-      !payload.nodeId ||
-      payload.nodeId === 'primary' ||
-      (Boolean(localNodeId) && targetNode.id === localNodeId);
+    // Resolve the user's CURRENT allocated node live (honors updated USER_NODE_MAP / STORAGE_NODES
+    // and custom node URLs even if the user's 30-day JWT was minted before the node changed!).
+    const reqBaseUrl = contextService.resolveRequestBaseUrl(req);
+    const localNodeId = contextService.resolveEffectiveLocalNodeId(null, reqBaseUrl);
+    const existingUser =
+      (payload.sub && userDirectory.getBySub(payload.sub)) ||
+      (payload.email && userDirectory.getByEmail(payload.email)) ||
+      null;
+    const resolved =
+      payload.email || payload.sub
+        ? selectNodeForUser({
+            sub: payload.sub || existingUser?.sub,
+            email: payload.email || existingUser?.email,
+            publicBaseUrl: reqBaseUrl,
+            config,
+            existingNodeId: existingUser?.nodeId || payload.nodeId,
+          })
+        : { nodeId: payload.nodeId || 'primary', serverUrl: reqBaseUrl };
+
+    const targetNode = {
+      id: resolved.nodeId || 'primary',
+      url: resolved.serverUrl || reqBaseUrl,
+    };
+    const isLocalTarget = isAssignedNodeLocal({
+      nodeId: targetNode.id,
+      serverUrl: targetNode.url,
+      localNodeId,
+      publicBaseUrl: reqBaseUrl,
+    });
 
     if (isLocalTarget) {
       // Rewrite cleanly to local `/api/*` so local routes serve it directly with zero extra hop

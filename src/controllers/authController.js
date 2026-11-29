@@ -23,6 +23,7 @@ const {
   verifyToken,
   isAllowedAppRedirectUri,
   selectNodeForUser,
+  isAssignedNodeLocal,
 } = require('../models/userModel');
 const { isS3Configured, isPrimaryS3Backend } = require('../services/s3Service');
 
@@ -227,18 +228,17 @@ function createAuthController({
           config.sessionTtlSeconds
         );
 
-        const nodes = Array.isArray(config.storageNodes) ? config.storageNodes : [];
         const localNodeId = contextService.resolveEffectiveLocalNodeId(
           null,
           statePayload.baseUrl
         );
         const assignedUrl = user.assignedUrl || statePayload.baseUrl;
-        const isLocalNode =
-          nodes.length === 0 ||
-          !user.nodeId ||
-          user.nodeId === 'primary' ||
-          (Boolean(localNodeId) && user.nodeId === localNodeId) ||
-          assignedUrl === statePayload.baseUrl;
+        const isLocalNode = isAssignedNodeLocal({
+          nodeId: user.nodeId,
+          serverUrl: assignedUrl,
+          localNodeId,
+          publicBaseUrl: statePayload.baseUrl,
+        });
 
         const oneTimeCode = exchangeStore.issue({
           codeChallenge: statePayload.codeChallenge,
@@ -283,24 +283,63 @@ function createAuthController({
       });
     },
 
-    resolveNode(req, res) {
+    async resolveNode(req, res) {
       const baseUrl = contextService.resolveRequestBaseUrl(req);
       const { folderName, email, name, sub, nodeId } = req.userContext;
-      const existingUser = sub ? userDirectory.getBySub(sub) : null;
-      const resolved = email
-        ? selectNodeForUser({
+      const existingUser =
+        (sub && userDirectory.getBySub(sub)) ||
+        (email && userDirectory.getByEmail(email)) ||
+        null;
+      const resolved =
+        email || sub
+          ? selectNodeForUser({
+              sub: sub || existingUser?.sub,
+              email: email || existingUser?.email,
+              publicBaseUrl: baseUrl,
+              config,
+              existingNodeId: existingUser?.nodeId || nodeId,
+            })
+          : { nodeId: nodeId || 'primary', serverUrl: baseUrl };
+
+      const assignedUrl = resolved.serverUrl || baseUrl;
+      const localNodeId = contextService.resolveEffectiveLocalNodeId(null, baseUrl);
+      const isLocalNode = isAssignedNodeLocal({
+        nodeId: resolved.nodeId,
+        serverUrl: assignedUrl,
+        localNodeId,
+        publicBaseUrl: baseUrl,
+      });
+
+      // Keep users.json in sync when an admin updates USER_NODE_MAP or STORAGE_NODES
+      if (existingUser && (existingUser.nodeId !== resolved.nodeId || existingUser.assignedUrl !== assignedUrl)) {
+        await userDirectory
+          .updateAssignedNode(existingUser.sub, { nodeId: resolved.nodeId, assignedUrl })
+          .catch(() => {});
+      }
+
+      // If the user's allocated node changed since this JWT was minted, issue an updated session token
+      let refreshedToken = null;
+      if (req.userContext.authType === 'google_session' && resolved.nodeId !== nodeId) {
+        refreshedToken = signToken(
+          {
+            typ: 'session',
             sub: sub || existingUser?.sub,
-            email,
-            publicBaseUrl: baseUrl,
-            config,
-            existingNodeId: existingUser?.nodeId || nodeId,
-          })
-        : { nodeId: nodeId || 'primary', serverUrl: baseUrl };
+            email: email || existingUser?.email,
+            name: name || existingUser?.name,
+            folderName: folderName ?? existingUser?.folderName ?? '__ROOT__',
+            nodeId: resolved.nodeId,
+          },
+          sessionSecret,
+          config.sessionTtlSeconds
+        );
+      }
 
       return res.json({
         success: true,
-        serverUrl: resolved.serverUrl || baseUrl,
+        serverUrl: assignedUrl,
         nodeId: resolved.nodeId,
+        isLocalNode,
+        ...(refreshedToken ? { refreshedToken } : {}),
         user: {
           email: email || null,
           name: name || null,

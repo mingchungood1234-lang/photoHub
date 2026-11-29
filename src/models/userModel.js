@@ -237,6 +237,39 @@ function selectNodeForUser({ sub, email, publicBaseUrl, config, existingNodeId, 
   return { nodeId: nodes[0].id, serverUrl: nodes[0].url };
 }
 
+function sameHttpOrigin(urlA, urlB) {
+  if (!urlA || !urlB) return false;
+  try {
+    const a = new URL(String(urlA));
+    const b = new URL(String(urlB));
+    const pa = a.port || (a.protocol === 'https:' ? '443' : '80');
+    const pb = b.port || (b.protocol === 'https:' ? '443' : '80');
+    return (
+      a.protocol === b.protocol &&
+      a.hostname.toLowerCase() === b.hostname.toLowerCase() &&
+      pa === pb
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Determines whether a resolved `{ nodeId, serverUrl }` points to this same server instance
+ * or to a remote storage node (handles `STORAGE_NODES` IDs as well as custom `USER_NODE_MAP` URLs).
+ */
+function isAssignedNodeLocal({ nodeId, serverUrl, localNodeId = null, publicBaseUrl = '' }) {
+  const cleanUrl = String(serverUrl || '').trim().replace(/\/+$/, '');
+  const cleanBase = String(publicBaseUrl || '').trim().replace(/\/+$/, '');
+  if (!cleanUrl) return true;
+  if (cleanBase && sameHttpOrigin(cleanUrl, cleanBase)) return true;
+  if (localNodeId && nodeId && nodeId === localNodeId) return true;
+  if (!nodeId || nodeId === 'primary') {
+    return !cleanBase || sameHttpOrigin(cleanUrl, cleanBase);
+  }
+  return false;
+}
+
 function resolveQuotaBytes({ email, folderName, apiKey }, config) {
   const quotaMap = config.userQuotaMap;
   if (quotaMap instanceof Map && quotaMap.size > 0) {
@@ -321,6 +354,22 @@ class UserDirectory {
       record.quotaBytesOverride = cleanBytes;
       record.quotaBytes = cleanBytes;
     }
+    this.usersBySub.set(record.sub, record);
+    await this.persist();
+    return record;
+  }
+
+  async updateAssignedNode(subOrEmail, { nodeId, assignedUrl }) {
+    const key = String(subOrEmail || '').trim();
+    const record = this.getBySub(key) || this.getByEmail(key);
+    if (!record) return null;
+    const nextNodeId = nodeId || record.nodeId || 'primary';
+    const nextUrl = assignedUrl ? String(assignedUrl).replace(/\/+$/, '') : record.assignedUrl || '';
+    if (record.nodeId === nextNodeId && record.assignedUrl === nextUrl) {
+      return record;
+    }
+    record.nodeId = nextNodeId;
+    record.assignedUrl = nextUrl;
     this.usersBySub.set(record.sub, record);
     await this.persist();
     return record;
@@ -425,6 +474,8 @@ module.exports = {
   isAllowedAppRedirectUri,
   sanitizeGoogleFolderName,
   selectNodeForUser,
+  sameHttpOrigin,
+  isAssignedNodeLocal,
   resolveQuotaBytes,
   resolveConfiguredUserFolder,
   UserDirectory,

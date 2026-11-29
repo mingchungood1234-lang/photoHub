@@ -505,31 +505,60 @@ async function generateGridThumbnail({
   }
 
   const task = (async () => {
+    const ffTmpJpg = `${outPath}.${process.pid}.${Date.now()}.ff.jpg`;
     try {
       await fsp.mkdir(thumbsDir, { recursive: true });
-      const buf = await thumbGate(() => {
-        const pipeline = sharpModule(input)
-          .rotate()
-          .resize({
-            width: targetPx,
-            height: targetPx,
-            fit: 'inside',
-            withoutEnlargement: true,
-          });
-        return useWebp
-          ? pipeline.webp({ quality: 74, effort: 3 }).toBuffer()
-          : pipeline.jpeg({ quality: 76, mozjpeg: true }).toBuffer();
-      });
+      let buf = null;
+      try {
+        buf = await thumbGate(() => {
+          const pipeline = sharpModule(input)
+            .rotate()
+            .resize({
+              width: targetPx,
+              height: targetPx,
+              fit: 'inside',
+              withoutEnlargement: true,
+            });
+          return useWebp
+            ? pipeline.webp({ quality: 74, effort: 3 }).toBuffer()
+            : pipeline.jpeg({ quality: 76, mozjpeg: true }).toBuffer();
+        });
+      } catch {
+        // Fallback to ffmpeg when prebuilt sharp cannot decode HEIC/HEIF/DNG/TIFF containers
+        if (sourcePath && typeof sourcePath === 'string' && (await hasFfmpeg())) {
+          await runFfmpeg(
+            [
+              '-y',
+              '-i', sourcePath,
+              '-frames:v', '1',
+              '-vf', `scale='min(${targetPx},iw)':-2`,
+              '-q:v', '4',
+              ffTmpJpg,
+            ],
+            20000
+          );
+          if (fs.existsSync(ffTmpJpg)) {
+            buf = useWebp
+              ? await thumbGate(() => sharpModule(ffTmpJpg).webp({ quality: 74, effort: 3 }).toBuffer()).catch(() => fsp.readFile(ffTmpJpg))
+              : await fsp.readFile(ffTmpJpg);
+          }
+        }
+      } finally {
+        await fsp.unlink(ffTmpJpg).catch(() => {});
+      }
 
       if (!buf || buf.length === 0) return null;
-      const tmpPath = `${outPath}.${process.pid}.${Date.now()}.tmp`;
+      const isWebpOut = buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP';
+      const resolvedContentType = isWebpOut ? 'image/webp' : 'image/jpeg';
+      const finalOutPath = isWebpOut ? outPath : path.join(thumbsDir, `${normHash}${suffix}.jpg`);
+      const tmpPath = `${finalOutPath}.${process.pid}.${Date.now()}.tmp`;
       try {
         await fsp.writeFile(tmpPath, buf);
-        await fsp.rename(tmpPath, outPath);
+        await fsp.rename(tmpPath, finalOutPath);
       } catch {
         await fsp.unlink(tmpPath).catch(() => {});
       }
-      return { buffer: buf, outPath, contentType: useWebp ? 'image/webp' : 'image/jpeg' };
+      return { buffer: buf, outPath: finalOutPath, contentType: resolvedContentType };
     } catch {
       return null;
     } finally {

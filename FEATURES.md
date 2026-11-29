@@ -21,6 +21,10 @@
 
 - **How it works:**
   - **Gateway VPS + Storage Nodes (`STORAGE_NODES`, `NODE_ALLOCATION_MODE`, `USER_NODE_MAP`):** A central VPS handles Google OAuth PKCE login and assigns each user to a storage node (`ordered` spillover or consistent `hash`), signing a stateless HMAC Bearer session token shared via `AUTH_SESSION_SECRET`.
+  - **Live Per-User Node Sync (No Stale Local-Disk Fallback):**
+    - On every web boot and explicit gallery Refresh, the webpage calls `GET /api/auth/resolve` on the Gateway to sync the user's **current** allocated storage node (honoring `USER_NODE_MAP`, `STORAGE_NODES`, and custom node URLs even if the user changed nodes after signing in).
+    - If the user's allocated node changed, the Gateway updates `users.json`, issues a `refreshedToken` with the new `nodeId`, and the webpage automatically clears old cached thumbnails/ETags and reloads from the new node (displaying `<nodeId> (direct|relay)` in the navbar status pill).
+    - The Gateway `/api/web-node/*` proxy also resolves the user's current node live on every request (instead of trusting only the stale `nodeId` inside an older 30-day JWT), so users never accidentally see old VPS local-disk media after switching nodes.
   - **Smart Direct Node Fetching (`DIRECT_NODE_MEDIA=true`):** On web login/load, the browser checks if its allocated `session.serverUrl` is protocol-compatible (`https://` for an HTTPS page, or `http://` on LAN) and runs a fast 2-second CORS `/api/whoami` probe:
     - **Reachable directly:** Grid thumbnails (`?size=thumb`), Lightbox previews, video proxies, original downloads, and uploads flow **directly (1 hop)** between Browser and the allocated Storage Node (saving VPS relay bandwidth and cutting latency; CORS preflights are cached for 24h via `Access-Control-Max-Age: 86400`).
     - **Unreachable / HTTP-only / Private Tailscale node / Mid-session drop:** Automatically falls back (including transparent live failover in `apiFetch` and XHR retries) to the VPS Gateway's same-origin `/api/web-node/*` proxy with zero user errors.
@@ -49,17 +53,17 @@
   - **NVIDIA NVENC hardware transcoding (`VIDEO_HWACCEL=auto|nvenc|cpu`):**
     - Runs a cached 1-frame `256x256` `h264_nvenc` probe once at startup so GPU storage nodes (e.g. RTX 2060 Turing) encode with `-c:v h264_nvenc -preset p4 -rc vbr -cq <24|28|31> -b:v 0 -pix_fmt yuv420p -movflags +faststart` at up to `FFMPEG_CONCURRENCY=3` parallel jobs, while CPU-only VPS nodes automatically stay on `libx264` (`1` job).
     - Keeps decode/rotation/10-bit HDR scaling reliable on CPU and automatically falls back per file to `libx264` if an unusual mobile clip fails NVENC.
-  - **Windows Docker Desktop (WSL 2) & Linux GPU support:** [Dockerfile.gpu](Dockerfile.gpu) (`node:22-bookworm-slim` glibc + `ffmpeg` + `NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`) and [docker-compose.gpu.yml](docker-compose.gpu.yml) sit alongside the tiny Alpine VPS [Dockerfile](Dockerfile) / [docker-compose.yml](docker-compose.yml).
-- **Key files:** [src/services/proxyService.js](src/services/proxyService.js), [src/services/proxyQueueService.js](src/services/proxyQueueService.js), [src/controllers/proxyController.js](src/controllers/proxyController.js), [Dockerfile.gpu](Dockerfile.gpu), [docker-compose.gpu.yml](docker-compose.gpu.yml).
+  - **Windows Docker Desktop (WSL 2) & Linux GPU support:** [Dockerfile.gpu](Dockerfile.gpu) (`node:22-bookworm-slim` glibc + `ffmpeg` + `NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`) and [docker-gpu.yml](docker-gpu.yml) sit alongside the tiny Alpine VPS [Dockerfile](Dockerfile) / [docker-compose.yml](docker-compose.yml).
+- **Key files:** [src/services/proxyService.js](src/services/proxyService.js), [src/services/proxyQueueService.js](src/services/proxyQueueService.js), [src/controllers/proxyController.js](src/controllers/proxyController.js), [Dockerfile.gpu](Dockerfile.gpu), [docker-gpu.yml](docker-gpu.yml).
 
 ---
 
 ## 5. Fast Webpage Proxy Photo Fetching & Multi-Tier Caching
 
 - **How it works:**
-  - **Server 360px micro-thumbnails (`GET /api/photo/:hash/preview?size=thumb`):** Generates tiny WebP (or JPEG fallback) 360px grid thumbnails (~10–25 KB) from local or S3 proxies/masters and caches them on fast local SSD (`DATA_DIR/thumb-cache/<user>/`) with `ETag 304` and automatic cleanup on photo delete.
+  - **Server 360px micro-thumbnails (`GET /api/photo/:hash/preview?size=thumb`):** Generates tiny WebP (or JPEG fallback) 360px grid thumbnails (~10–25 KB) from local or S3 proxies/masters (with `ffmpeg` fallback for HEIC/HEIF/DNG/TIFF files that `sharp` cannot decode) and caches them on fast local SSD (`DATA_DIR/thumb-cache/<user>/`) with `ETag 304` and automatic cleanup on photo delete.
   - **Browser 2-tier cache + LIFO visible-first queue:**
-    - L1 in-memory LRU (`800` ObjectURLs) for instant zero-shimmer re-renders.
+    - L1 in-memory LRU (`800` ObjectURLs) for instant zero-shimmer re-renders, with `img.onerror` fallback recovery so broken/unreadable blobs never leave tiles blank.
     - L2 persistent Browser Cache Storage (`photohub-thumbs-v1`, up to `2500` entries) for 1–3 ms reload hits with zero server traffic.
     - `IntersectionObserver` + LIFO viewport-first queue (`MAX_CONCURRENT_THUMBS=10`) with `AbortController` cancellation of scrolled-past tiles.
   - **Progressive Lightbox:** Displays the cached 360px thumbnail immediately while streaming the full-resolution proxy/master and preloading adjacent items (`±1`, `±2`).
@@ -118,8 +122,9 @@
 
 ## Changelog
 
+- **2026-11-29:** Fixed live per-user storage-node routing after node switches: `/api/auth/resolve` (`GET` & `POST`) now returns `isLocalNode` + `refreshedToken` and syncs `users.json`; Gateway `/api/web-node/*` resolves the user's current allocated node live (including custom `USER_NODE_MAP` URLs) instead of serving stale VPS local-disk media from an old JWT; webpage syncs allocated node on boot & Refresh, flushes old node caches on switch, adds `img.onerror` tile recovery, adds `ffmpeg` HEIC thumbnail fallback, and bumps PWA shell cache to `v14`.
 - **2026-11-29:** Added direct-to-allocated-storage-node fetching in the web gallery with fast CORS probe, `Access-Control-Max-Age: 86400`, `DIRECT_NODE_MEDIA` / `CORS_ALLOWED_ORIGINS` env config, and automatic live failover back to the VPS Gateway `/api/web-node/*` proxy. Created living `FEATURES.md`.
-- **2026-11-28:** Added NVIDIA NVENC (`h264_nvenc`) hardware video proxy transcoding with automatic CPU `libx264` fallback, dynamic concurrency, and Windows Docker Desktop (WSL 2) [Dockerfile.gpu](Dockerfile.gpu) + [docker-compose.gpu.yml](docker-compose.gpu.yml).
+- **2026-11-28:** Added NVIDIA NVENC (`h264_nvenc`) hardware video proxy transcoding with automatic CPU `libx264` fallback, dynamic concurrency, and Windows Docker Desktop (WSL 2) [Dockerfile.gpu](Dockerfile.gpu) + [docker-gpu.yml](docker-gpu.yml).
 - **2026-11-28:** Made rate limiting bulk-upload friendly (per-user verified buckets, 6,000 req/min media bucket, unblocked `chunked/init` & queued `proxy/generate`, automatic web uploader `429 Retry-After` pause/retry).
 - **2026-11-28:** Implemented dual storage backend (`STORAGE_BACKEND=disk|s3`) with full MEGA S4 / S3 support for originals, image proxies, and video proxies, S3 Multipart Upload, and local SSD 360px thumbnail caching.
 - **2026-11-28:** Implemented backend security hardening, fast webpage 360px WebP/JPEG thumbnail pipeline, custom album category text input, interactive multi-format GPS Photo Map, cross-device Protected/Category sync, and Memories removal from webpage.

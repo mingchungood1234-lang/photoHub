@@ -14,6 +14,8 @@ function createAccountRoutes({ authController, accountController }) {
   const router = express.Router();
 
   router.post('/auth/resolve', authController.resolveNode);
+  router.get('/auth/resolve', authController.resolveNode);
+  router.get('/auth/resolve-node', authController.resolveNode);
   router.get('/storage', accountController.getStorage);
   router.get('/whoami', accountController.getWhoAmI);
 
