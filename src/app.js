@@ -329,6 +329,9 @@ async function createApp(configOverrides = {}) {
   };
   tryAddOrigin(config.publicUrl);
   tryAddOrigin(config.publicWebUrl);
+  for (const rawOrigin of config.corsAllowedOrigins || []) {
+    tryAddOrigin(rawOrigin);
+  }
   for (const node of config.storageNodes || []) {
     tryAddOrigin(node && node.url);
   }
@@ -358,12 +361,13 @@ async function createApp(configOverrides = {}) {
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Authorization,Content-Type,X-API-Key,If-None-Match,X-File-Name,X-File-Sha256,X-File-Hash,X-Created-At,X-Photo-Date,X-Verify-Checksum,X-Share-Passcode,X-Upload-Source,X-Skip-Auto-Proxy,X-Chunk-Sha256,X-Gps-Lat,X-Gps-Lng,X-Location-Label'
+        'Authorization,Content-Type,Accept,Range,Cache-Control,X-API-Key,If-None-Match,X-File-Name,X-File-Sha256,X-File-Hash,X-Created-At,X-Photo-Date,X-Verify-Checksum,X-Share-Passcode,X-Upload-Source,X-Skip-Auto-Proxy,X-Chunk-Sha256,X-Gps-Lat,X-Gps-Lng,X-Location-Label'
       );
       res.setHeader(
         'Access-Control-Expose-Headers',
-        'ETag,X-Photo-Variant,X-Master-Sha256,Content-Disposition,Retry-After'
+        'ETag,X-Photo-Variant,X-Master-Sha256,X-Thumb-Cache,Content-Disposition,Content-Range,Accept-Ranges,Content-Length,Retry-After'
       );
+      res.setHeader('Access-Control-Max-Age', '86400');
       if (req.method === 'OPTIONS') {
         return res.status(204).end();
       }

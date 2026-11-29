@@ -81,6 +81,7 @@ function createAuthController({
         hasStorageNodes: config.storageNodes.length > 0,
         nodeCount: config.storageNodes.length || 1,
         nodeAllocationMode: config.nodeAllocationMode || 'ordered',
+        directNodeMedia: config.directNodeMedia !== false,
       });
     },
 

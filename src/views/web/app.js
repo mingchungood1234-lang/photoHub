@@ -13,8 +13,11 @@
   const state = {
     serverConfig: {
       googleEnabled: false,
+      directNodeMedia: true,
     },
     session: null, // { token, serverUrl, authMode, user }
+    directNodeActive: false,
+    directNodeUrl: null,
     whoami: null,
     activeView: 'landing', // 'landing' | 'gallery'
     photos: [],
@@ -375,19 +378,84 @@
     }
   }
 
-  function apiUrlFor(path) {
-    // Always call same-origin (`window.location.origin`) to avoid CORS & HTTPS->HTTP mixed-content blocks.
-    // When assigned to a remote storage node, route through Gateway's authenticated `/api/web-node/*` proxy.
-    const needsProxy = Boolean(
-      state.session &&
-        (state.session.useGatewayProxy === true ||
-          (state.session.isLocalNode === false) ||
-          (state.session.useGatewayProxy === undefined &&
-            state.session.nodeId &&
-            state.session.nodeId !== 'primary'))
+  function isRemoteAssignedSession(session = state.session) {
+    return Boolean(
+      session &&
+        (session.useGatewayProxy === true ||
+          session.isLocalNode === false ||
+          (session.useGatewayProxy === undefined &&
+            session.nodeId &&
+            session.nodeId !== 'primary'))
     );
+  }
+
+  function canUseDirectNodeUrl(rawUrl) {
+    if (!rawUrl || state.serverConfig.directNodeMedia === false) return null;
+    try {
+      const parsed = new URL(String(rawUrl));
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+      if (parsed.origin === window.location.origin) return null;
+      // Prevent browser Mixed Content blocks when webpage is served over HTTPS and storage node is HTTP-only
+      if (window.location.protocol === 'https:' && parsed.protocol !== 'https:') {
+        return null;
+      }
+      return parsed.origin;
+    } catch {
+      return null;
+    }
+  }
+
+  async function probeDirectStorageNode() {
+    state.directNodeActive = false;
+    state.directNodeUrl = null;
+    if (!state.session || !state.session.token || !isRemoteAssignedSession(state.session)) {
+      return null;
+    }
+    const candidateOrigin = canUseDirectNodeUrl(state.session.serverUrl);
+    if (!candidateOrigin) return null;
+
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 2000) : null;
+    try {
+      const res = await fetch(`${candidateOrigin}/api/whoami`, {
+        method: 'GET',
+        mode: 'cors',
+        headers: authHeaders(),
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (timer) clearTimeout(timer);
+      if (res.status === 401) {
+        return { ok: false, unauthorized: true };
+      }
+      if (!res.ok) return null;
+      const data = await res.json().catch(() => null);
+      if (!data || !data.success) return null;
+      state.directNodeActive = true;
+      state.directNodeUrl = candidateOrigin;
+      return { ok: true, unauthorized: false, whoami: data };
+    } catch {
+      if (timer) clearTimeout(timer);
+      state.directNodeActive = false;
+      state.directNodeUrl = null;
+      return null;
+    }
+  }
+
+  function apiUrlFor(path, { forceGateway = false } = {}) {
+    // Prefer direct 1-hop fetching to the allocated HTTPS storage node when verified reachable via CORS.
+    // Automatically falls back to the VPS Gateway's `/api/web-node/*` proxy for HTTP-only / private / unreachable nodes.
+    const needsRemoteRouting = isRemoteAssignedSession(state.session);
+    if (
+      !forceGateway &&
+      needsRemoteRouting &&
+      state.directNodeActive &&
+      state.directNodeUrl &&
+      path.startsWith('/api/')
+    ) {
+      return `${state.directNodeUrl}${path}`;
+    }
     const resolvedPath =
-      needsProxy && path.startsWith('/api/')
+      needsRemoteRouting && path.startsWith('/api/')
         ? `/api/web-node/${path.slice(5)}`
         : path;
     return `${window.location.origin}${resolvedPath}`;
@@ -403,11 +471,29 @@
   }
 
   async function apiFetch(path, options = {}) {
+    const usedDirect = Boolean(
+      state.directNodeActive && state.directNodeUrl && isRemoteAssignedSession(state.session) && path.startsWith('/api/')
+    );
     const url = apiUrlFor(path);
-    const res = await fetch(url, {
-      ...options,
-      headers: authHeaders(options.headers || {}),
-    });
+    let res;
+    try {
+      res = await fetch(url, {
+        ...options,
+        headers: authHeaders(options.headers || {}),
+      });
+    } catch (err) {
+      // Live runtime failover: if direct storage-node connection drops or hits CORS, fall back to VPS Gateway seamlessly
+      if (usedDirect && (!err || err.name !== 'AbortError')) {
+        state.directNodeActive = false;
+        state.directNodeUrl = null;
+        res = await fetch(apiUrlFor(path, { forceGateway: true }), {
+          ...options,
+          headers: authHeaders(options.headers || {}),
+        });
+      } else {
+        throw err;
+      }
+    }
     if (res.status === 401 && state.session) {
       signOut(false);
       showToast('Session expired — please sign in again.', 'rose');
@@ -691,6 +777,8 @@
 
   function signOut(notify = true) {
     saveSession(null);
+    state.directNodeActive = false;
+    state.directNodeUrl = null;
     state.whoami = null;
     state.photos = [];
     state.protectedPhotos = [];
@@ -733,6 +821,18 @@
   async function verifySession() {
     if (!state.session) return { ok: false, unauthorized: false };
     try {
+      // If assigned to a remote storage node, test direct 1-hop HTTPS/CORS connectivity first
+      // so thumbnails, proxies, videos & uploads stream straight from the allocated node.
+      const directProbe = await probeDirectStorageNode();
+      if (directProbe && directProbe.unauthorized) {
+        return { ok: false, unauthorized: true, error: 'Session expired' };
+      }
+      if (directProbe && directProbe.ok && directProbe.whoami) {
+        state.whoami = directProbe.whoami;
+        updateAuthUI();
+        return { ok: true, unauthorized: false };
+      }
+
       const res = await apiFetch('/api/whoami');
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
@@ -4277,6 +4377,10 @@
       };
       xhr.onerror = () => {
         cleanup();
+        if (state.directNodeActive) {
+          state.directNodeActive = false;
+          state.directNodeUrl = null;
+        }
         reject(new Error('Network error during upload'));
       };
       xhr.onabort = () => {
@@ -4420,6 +4524,10 @@
         };
         xhr.onerror = () => {
           cleanup();
+          if (state.directNodeActive) {
+            state.directNodeActive = false;
+            state.directNodeUrl = null;
+          }
           reject(new Error(`Network error on chunk ${idx}`));
         };
         xhr.onabort = () => {
@@ -5461,6 +5569,7 @@
         const cfg = await cfgRes.json();
         state.serverConfig = {
           googleEnabled: Boolean(cfg.googleEnabled),
+          directNodeMedia: cfg.directNodeMedia !== false,
         };
         const pill = $('navServerPill');
         pill.classList.add('is-online');

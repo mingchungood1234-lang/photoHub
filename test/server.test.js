@@ -4531,3 +4531,85 @@ test('48. NVIDIA NVENC transcode config, FFmpeg arg builder, capabilities teleme
   assert.ok(composeGpu.includes('NVIDIA_DRIVER_CAPABILITIES=compute,video,utility'));
   assert.ok(composeGpu.includes('VIDEO_HWACCEL'));
 });
+
+test('49. Direct allocated storage-node media config, CORS preflight caching, and cross-origin thumbnail fetch work cleanly', async (t) => {
+  const ctx = await startTestServer({
+    publicUrl: 'https://gpu1.example.com',
+    corsAllowedOrigins: 'https://web.example.com,https://photos.example.com',
+    directNodeMedia: true,
+    userKeys: 'alice_direct:alice',
+    rateLimitEnabled: false,
+  });
+  t.after(() => ctx.cleanup());
+
+  // 1. /api/auth/config advertises directNodeMedia: true (and supports opting out with false)
+  const cfg = await (await ctx.request('/api/auth/config')).json();
+  assert.equal(cfg.directNodeMedia, true);
+
+  const ctxDisabled = await startTestServer({ directNodeMedia: false });
+  t.after(() => ctxDisabled.cleanup());
+  const cfgOff = await (await ctxDisabled.request('/api/auth/config')).json();
+  assert.equal(cfgOff.directNodeMedia, false);
+
+  // 2. Allowed webpage origin gets 204 preflight with 24h Access-Control-Max-Age & exposed headers
+  const preflightOk = await ctx.request('/api/photo/abc/preview?size=thumb', {
+    method: 'OPTIONS',
+    headers: {
+      Origin: 'https://web.example.com',
+      'Access-Control-Request-Method': 'GET',
+      'Access-Control-Request-Headers': 'Authorization,Accept',
+    },
+  });
+  assert.equal(preflightOk.status, 204);
+  assert.equal(preflightOk.headers['access-control-allow-origin'], 'https://web.example.com');
+  assert.equal(preflightOk.headers['access-control-max-age'], '86400');
+  assert.ok(String(preflightOk.headers['access-control-expose-headers'] || '').includes('X-Thumb-Cache'));
+  assert.ok(String(preflightOk.headers['access-control-expose-headers'] || '').includes('Retry-After'));
+
+  // Untrusted origin does NOT receive Access-Control-Allow-Origin
+  const untrusted = await ctx.request('/api/auth/config', {
+    headers: { Origin: 'https://evil.example.org' },
+  });
+  assert.equal(untrusted.headers['access-control-allow-origin'], undefined);
+
+  // 3. Cross-origin thumbnail fetch directly from the storage node succeeds with CORS headers
+  const sharp = require('sharp');
+  const jpg = await sharp({
+    create: { width: 640, height: 480, channels: 3, background: { r: 80, g: 160, b: 220 } },
+  })
+    .jpeg({ quality: 84 })
+    .toBuffer();
+  const sha = crypto.createHash('sha256').update(jpg).digest('hex');
+  const up = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: {
+      'X-API-Key': 'alice_direct',
+      'Content-Type': 'image/jpeg',
+      'X-File-Name': 'DIRECT_NODE.JPG',
+      'X-File-Sha256': sha,
+      'X-Skip-Auto-Proxy': '1',
+    },
+    body: jpg,
+  });
+  assert.equal(up.status, 200);
+
+  const directThumb = await ctx.request(`/api/photo/${sha}/preview?size=thumb`, {
+    headers: {
+      'X-API-Key': 'alice_direct',
+      Origin: 'https://photos.example.com',
+      Accept: 'image/webp,image/*,*/*',
+    },
+  });
+  assert.equal(directThumb.status, 200);
+  assert.equal(directThumb.headers['access-control-allow-origin'], 'https://photos.example.com');
+  assert.equal(directThumb.headers['x-thumb-cache'], 'generated');
+
+  // 4. Web app implements probe, Mixed Content guard, and live gateway fallback; FEATURES.md exists
+  const webJs = await fsp.readFile(path.resolve(__dirname, '..', 'src', 'views', 'web', 'app.js'), 'utf8');
+  assert.ok(webJs.includes('probeDirectStorageNode'));
+  assert.ok(webJs.includes('canUseDirectNodeUrl'));
+  assert.ok(webJs.includes('forceGateway: true'));
+
+  const featuresDoc = await fsp.readFile(path.resolve(__dirname, '..', 'FEATURES.md'), 'utf8');
+  assert.ok(featuresDoc.includes('Direct Allocated Storage-Node Fetching'));
+});

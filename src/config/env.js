@@ -244,6 +244,18 @@ function getConfig(overrides = {}) {
     publicWebUrl: String(overrides.publicWebUrl ?? process.env.PUBLIC_WEB_URL ?? '')
       .trim()
       .replace(/\/+$/, ''),
+    // Allow browsers on the web gallery to fetch thumbnails/media directly from their allocated HTTPS storage node
+    // (automatically falls back to the VPS Gateway `/api/web-node/*` proxy if unreachable or HTTP-only).
+    directNodeMedia:
+      String(overrides.directNodeMedia ?? process.env.DIRECT_NODE_MEDIA ?? 'true')
+        .trim()
+        .toLowerCase() !== 'false',
+    corsAllowedOrigins: String(
+      overrides.corsAllowedOrigins ?? process.env.CORS_ALLOWED_ORIGINS ?? ''
+    )
+      .split(',')
+      .map((s) => s.trim().replace(/\/+$/, ''))
+      .filter(Boolean),
     storageDir,
     dataDir,
     hashIndexFile: path.join(dataDir, 'hash-index.json'),
