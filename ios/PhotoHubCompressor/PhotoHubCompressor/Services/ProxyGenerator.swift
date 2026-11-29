@@ -54,13 +54,13 @@ enum ProxyGenerator {
         return hex
     }
 
-    /// Parses `PHOTOHUB_PROXY_<16hex>` (case-insensitive) from a local or iCloud-synced PHAssetResource filename.
+    /// Parses `PHOTOHUB_PROXY_<16hex>` (case-insensitive) anywhere in a local, iCloud, or prefixed filename.
     static func extractMasterHashPrefix(fromProxyFilename filename: String) -> String? {
         let baseName = URL(fileURLWithPath: filename).deletingPathExtension().lastPathComponent
-        let upper = baseName.uppercased()
-        guard upper.hasPrefix(proxyFilenamePrefix) else { return nil }
-        let suffixStart = baseName.index(baseName.startIndex, offsetBy: proxyFilenamePrefix.count)
-        let suffix = String(baseName[suffixStart...])
+        guard let range = baseName.range(of: proxyFilenamePrefix, options: [.caseInsensitive]) else {
+            return nil
+        }
+        let suffix = String(baseName[range.upperBound...])
         let hex = extractLowercaseHexPrefix(from: suffix, maxLength: 16)
         return hex.count >= 8 ? hex : nil
     }

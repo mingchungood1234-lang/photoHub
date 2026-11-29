@@ -334,8 +334,16 @@ final class AppSettings: ObservableObject {
         nodeId: String?,
         folderName: String?,
         email: String?,
-        name: String?
+        name: String?,
+        refreshedToken: String? = nil
     ) {
+        if let refreshedToken {
+            let cleanToken = refreshedToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanToken.isEmpty && cleanToken != authToken {
+                KeychainStore.set(cleanToken, forKey: SessionKeys.authToken)
+                authToken = cleanToken
+            }
+        }
         let cleanServer = serverUrl
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))

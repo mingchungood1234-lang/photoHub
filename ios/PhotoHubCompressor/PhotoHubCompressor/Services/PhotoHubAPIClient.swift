@@ -54,6 +54,7 @@ struct AuthResolveResponse: Decodable {
     let success: Bool
     let serverUrl: String
     let nodeId: String?
+    let refreshedToken: String?
     let user: AuthResolveUser?
 }
 

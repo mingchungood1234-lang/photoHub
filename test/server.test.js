@@ -4970,17 +4970,39 @@ test('52) iOS zero-App-Group Share Extension, mixed-media activation rule, hando
   assert.ok(extInfoPlist.includes('UTI-CONFORMS-TO &quot;public.movie&quot;') || extInfoPlist.includes('UTI-CONFORMS-TO "public.movie"'));
   assert.ok(extInfoPlist.includes('public.image') && extInfoPlist.includes('com.apple.live-photo'));
 
-  // 3. ShareViewController stays extension-API-safe (no direct UIApplication reference in code) and uses iOS 18+ selector + streaming SHA-256
-  const shareVcCodeOnly = shareVcSwift.replace(/\/\/[^\n]*/g, '');
+  // 3. ShareViewController stays extension-API-safe (no direct UIApplication reference in code) and extracts true EXIF/QuickTime metadata + streaming SHA-256
+  const shareVcCodeOnly = shareVcSwift.replace(/^\s*\/\/.*$/gm, '').replace(/"[^"\n]*"/g, '""');
   assert.ok(shareVcSwift.includes('@objc(ShareViewController)'));
   assert.ok(shareVcSwift.includes('openURL:options:completionHandler:'));
+  assert.ok(shareVcSwift.includes('NSClassFromString("UIApplication")'));
   assert.ok(!/\bUIApplication\b/.test(shareVcCodeOnly), 'Must not directly reference UIApplication under APPLICATION_EXTENSION_API_ONLY=YES');
+  assert.ok(!shareVcSwift.includes('UTType.livePhoto'), 'Must use string com.apple.live-photo instead of unavailable UTType.livePhoto');
+  assert.ok(shareVcSwift.includes('inspectImageHeaderMetadata') && shareVcSwift.includes('inspectVideoHeaderMetadata'));
   assert.ok(shareVcSwift.includes('computeStreamingSHA256'));
   assert.ok(shareVcSwift.includes('scanEmbeddedProxyMarker'));
 
-  // 4. Main app decodes v=2 items handoff, resolves proxyHash in step 1, and falls back from parallel ranges on network errors
+  // 4. Main app decodes v=2 fingerprint items, resolves proxyHash + capture fingerprint, syncs node/refreshedToken, avoids double-sheet drops, and provides Share Link
+  const contentSwift = await fsp.readFile(
+    path.join(__dirname, '..', 'ios', 'PhotoHubCompressor', 'PhotoHubCompressor', 'Views', 'ContentView.swift'),
+    'utf8'
+  );
+  const proxyGenSwift = await fsp.readFile(
+    path.join(__dirname, '..', 'ios', 'PhotoHubCompressor', 'PhotoHubCompressor', 'Services', 'ProxyGenerator.swift'),
+    'utf8'
+  );
+  const authSwift = await fsp.readFile(
+    path.join(__dirname, '..', 'ios', 'PhotoHubCompressor', 'PhotoHubCompressor', 'Services', 'GoogleAuthService.swift'),
+    'utf8'
+  );
   assert.ok(compatSwift.includes('parseShareExtensionItemsParam'));
+  assert.ok(compatSwift.includes('NativeActivityPresenter'));
+  assert.ok(compatSwift.includes('OriginalFileActivityItemSource'));
+  assert.ok(compatSwift.includes('shareResolvedAsLink'));
+  assert.ok(contentSwift.includes('handleSheetDismissed'));
+  assert.ok(proxyGenSwift.includes('baseName.range(of: proxyFilenamePrefix'));
   assert.ok(libSwift.includes('LocalProxyTracker.shared.masterHash(forProxySha256: hint)'));
+  assert.ok(libSwift.includes('matchByCaptureFingerprint'));
+  assert.ok(authSwift.includes('refreshGatewayRouteIfStale') && authSwift.includes('resolved.refreshedToken'));
   assert.ok(apiSwift.includes('catch let apiErr as APIClientError'));
   assert.ok(iosWorkflow.includes('PhotoHubShareExtension.appex'));
 });

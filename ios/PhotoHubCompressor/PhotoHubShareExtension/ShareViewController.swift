@@ -1,5 +1,7 @@
+import AVFoundation
 import CryptoKit
 import Foundation
+import ImageIO
 import UIKit
 import UniformTypeIdentifiers
 
@@ -8,22 +10,33 @@ import UniformTypeIdentifiers
 /// and multi-selected batches (up to 25 items) — while staying 100% compatible with Free Apple
 /// Developer Accounts (no App Groups entitlement required).
 ///
-/// Memory safety: iOS kills Share Extensions above ~120 MB RAM. This controller NEVER loads
-/// shared videos or photos into memory:
-///   1. Checks `provider.suggestedName` for `PHOTOHUB_PROXY_<prefix>` first (0 bytes I/O).
-///   2. Otherwise inspects the file on disk via `loadFileRepresentation`:
-///      - Extracts filename + creationDate + `PHOTOHUB_PROXY_<prefix>`.
-///      - Scans only the first 64 KB and last 128 KB for embedded `PhotoHubProxy:<hex>` metadata.
-///      - For files <= 80 MB without an embedded tag, streams SHA-256 in 64 KB chunks (~64 KB RAM).
-///      - For huge > 80 MB originals, skips hashing and passes filename + timestamp immediately.
-///   3. Hands off a compact `photohub://share-original?v=2&items=<base64url>` URL to the main app.
+/// Memory safety & reliability:
+///   - iOS kills Share Extensions above ~120 MB RAM; this controller NEVER decodes or loads
+///     media bytes into RAM.
+///   - Step 1: Checks `provider.suggestedName` for `PHOTOHUB_PROXY_<prefix>` (0 bytes I/O).
+///   - Step 2: Inspects the staged file on disk via `loadFileRepresentation`:
+///       * Images: Reads EXIF/TIFF headers via `ImageIO` (`PhotoHubProxy:<hex>`, true
+///         `DateTimeOriginal` with timezone offset, `PixelWidth` x `PixelHeight`).
+///       * Videos: Reads container metadata via `AVURLAsset` (`PhotoHubProxy:<hex>`, true
+///         QuickTime `creationDate`, `duration`, natural track dimensions) + 256 KB head /
+///         512 KB tail binary scan.
+///       * Never trusts freshly-created temp staging file POSIX `creationDate` (`NOW`) as capture time.
+///       * For files <= 80 MB without an embedded tag, streams SHA-256 in 64 KB chunks (~64 KB RAM).
+///       * Guards multi-GB Apple Photos exports with a 6-second timeout fallback to `suggestedName`.
+///   - Step 3: Hands off a compact `photohub://share-original?v=2&items=<base64url>` URL via
+///     the iOS 18+ `openURL:options:completionHandler:` selector on the real `UIApplication`
+///     responder (zero compile-time `UIApplication` reference under `APPLICATION_EXTENSION_API_ONLY=YES`).
 @objc(ShareViewController)
 final class ShareViewController: UIViewController {
     private struct SharePayloadItem: Encodable {
-        let h: String? // masterHash / proxyHash / 16-char prefix hint
-        let n: String? // filename hint
-        let v: Bool    // isVideo
-        let d: Double? // creationDate unix timestamp (optional)
+        let h: String?  // masterHash / proxyHash / 16-char prefix hint
+        let n: String?  // filename hint
+        let v: Bool     // isVideo
+        let d: Double?  // TRUE EXIF / QuickTime capture unix timestamp (never temp staging NOW)
+        let w: Int?     // pixelWidth
+        let ht: Int?    // pixelHeight
+        let dur: Double? // video duration in seconds
+        let sz: Int64?  // exported file size in bytes
     }
 
     private static let maxItems = 25
@@ -127,8 +140,14 @@ final class ShareViewController: UIViewController {
         }
         openButton.isEnabled = false
         statusLabel.text = "Opening photoHub…"
-        openHostAppURL(url) { [weak self] _ in
-            self?.finishExtension(afterDelay: 0.15)
+        openHostAppURL(url) { [weak self] opened in
+            guard let self else { return }
+            if opened {
+                self.finishExtension(afterDelay: 0.45)
+            } else {
+                self.openButton.isEnabled = true
+                self.statusLabel.text = "Could not switch automatically. Open photoHub directly to continue."
+            }
         }
     }
 
@@ -209,10 +228,11 @@ final class ShareViewController: UIViewController {
         openHostAppURL(url) { [weak self] opened in
             guard let self else { return }
             if opened {
-                self.finishExtension(afterDelay: 0.2)
+                // Keep extension alive briefly so iOS finishes cold-launching photoHub cleanly.
+                self.finishExtension(afterDelay: 0.5)
             } else {
-                // If iOS requires an explicit tap inside the extension UI to jump to the host app,
-                // present a clear one-tap button immediately instead of failing silently.
+                // If iOS requires a direct tap inside the extension UI to open the host app,
+                // present an obvious one-tap button immediately instead of failing silently.
                 self.spinner.stopAnimating()
                 self.spinner.isHidden = true
                 self.statusLabel.text = count > 1
@@ -223,13 +243,17 @@ final class ShareViewController: UIViewController {
         }
     }
 
-    /// Traverses the responder chain to invoke the non-deprecated iOS 18+ `openURL:options:completionHandler:`
-    /// selector without referencing `UIApplication` directly (stays clean under `APPLICATION_EXTENSION_API_ONLY=YES`).
+    /// Traverses the responder chain to locate the runtime application instance and invoke the
+    /// non-deprecated iOS 18+ `openURL:options:completionHandler:` selector safely under
+    /// `APPLICATION_EXTENSION_API_ONLY=YES`.
     private func openHostAppURL(_ url: URL, completion: @escaping (Bool) -> Void) {
         let openSelector = NSSelectorFromString("openURL:options:completionHandler:")
+        let appClass: AnyClass? = NSClassFromString("UIApplication")
         var responder: UIResponder? = self
         while let current = responder {
-            if current.responds(to: openSelector),
+            let isApp = appClass.map { current.isKind(of: $0) } ?? false
+            if isApp,
+               current.responds(to: openSelector),
                let imp = current.method(for: openSelector) {
                 typealias OpenURLFunc = @convention(c) (
                     AnyObject,
@@ -264,8 +288,11 @@ final class ShareViewController: UIViewController {
 
     // MARK: - Provider & File Metadata Helpers
 
+    private static let livePhotoTypeIdentifier = "com.apple.live-photo"
+
     private static func isSupportedProvider(_ provider: NSItemProvider) -> Bool {
         for tid in provider.registeredTypeIdentifiers {
+            if tid == livePhotoTypeIdentifier { return true }
             if let ut = UTType(tid) {
                 if ut.conforms(to: .movie)
                     || ut.conforms(to: .video)
@@ -278,10 +305,16 @@ final class ShareViewController: UIViewController {
         }
         return provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier)
             || provider.hasItemConformingToTypeIdentifier(UTType.image.identifier)
+            || provider.hasItemConformingToTypeIdentifier(livePhotoTypeIdentifier)
             || provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
     }
 
     private static func detectVideo(provider: NSItemProvider, filename: String?) -> Bool {
+        // Live Photos register both image and live-photo types; treat Live Photos as photos, not videos.
+        if provider.hasItemConformingToTypeIdentifier(livePhotoTypeIdentifier)
+            && !provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier) {
+            return false
+        }
         for tid in provider.registeredTypeIdentifiers {
             if let ut = UTType(tid), (ut.conforms(to: .movie) || ut.conforms(to: .video)) {
                 return true
@@ -344,7 +377,7 @@ final class ShareViewController: UIViewController {
         // in `suggestedName`, skip file export completely (works for 10 GB videos in 0 ms!).
         if let suggested, !suggested.isEmpty,
            let prefix = extractMasterHashPrefix(fromProxyFilename: suggested) {
-            completion(SharePayloadItem(h: prefix, n: suggested, v: isVideo, d: nil))
+            completion(SharePayloadItem(h: prefix, n: suggested, v: isVideo, d: nil, w: nil, ht: nil, dur: nil, sz: nil))
             return
         }
 
@@ -361,11 +394,11 @@ final class ShareViewController: UIViewController {
             }
         }
 
-        // Guard against Apple Photos taking too long to export a multi-GB video: fall back to
-        // zero-copy `suggestedName` metadata handoff after 6 seconds so the Share Sheet never stalls.
+        // Guard against Apple Photos stalling while exporting a multi-GB video: fall back to
+        // zero-copy `suggestedName` metadata handoff after 6 seconds so the Share Sheet stays instant.
         if let suggested, !suggested.isEmpty {
             DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 6.0) {
-                finishOnce(SharePayloadItem(h: nil, n: suggested, v: isVideo, d: nil))
+                finishOnce(SharePayloadItem(h: nil, n: suggested, v: isVideo, d: nil, w: nil, ht: nil, dur: nil, sz: nil))
             }
         }
 
@@ -389,10 +422,8 @@ final class ShareViewController: UIViewController {
                     return
                 }
 
-                // Final zero-copy fallback: pass suggestedName alone so the main app can match
-                // against Apple Photos / server metadata even if iOS refused to export a huge file.
                 if let suggested, !suggested.isEmpty {
-                    finishOnce(SharePayloadItem(h: nil, n: suggested, v: isVideo, d: nil))
+                    finishOnce(SharePayloadItem(h: nil, n: suggested, v: isVideo, d: nil, w: nil, ht: nil, dur: nil, sz: nil))
                 } else {
                     finishOnce(nil)
                 }
@@ -406,7 +437,12 @@ final class ShareViewController: UIViewController {
         isVideoHint: Bool
     ) -> SharePayloadItem {
         let urlName = url.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Prefer `suggestedName` when Apple Photos renamed the temp file to a random UUID!
         let effectiveName: String? = {
+            if let suggestedName, !suggestedName.isEmpty,
+               (urlName.isEmpty || looksLikeRandomUUIDFilename(urlName)) {
+                return suggestedName
+            }
             if !urlName.isEmpty { return urlName }
             if let suggestedName, !suggestedName.isEmpty { return suggestedName }
             return nil
@@ -416,30 +452,218 @@ final class ShareViewController: UIViewController {
 
         let resourceValues = try? url.resourceValues(forKeys: [.fileSizeKey, .creationDateKey, .contentModificationDateKey])
         let fileSize = Int64(resourceValues?.fileSize ?? 0)
-        let creationDate = resourceValues?.creationDate ?? resourceValues?.contentModificationDate
-        let dateEpoch = creationDate.map { $0.timeIntervalSince1970 }
+        let sizeHint: Int64? = fileSize > 0 ? fileSize : nil
+
+        // Extract REAL capture date, dimensions, duration, and embedded PhotoHubProxy tag
+        // from EXIF (images) or QuickTime/MP4 headers (videos) without decoding pixels!
+        var embeddedHash: String?
+        var trueCaptureDate: Date?
+        var pixelWidth: Int?
+        var pixelHeight: Int?
+        var durationSeconds: Double?
+
+        if isVideo {
+            let vMeta = inspectVideoHeaderMetadata(url: url)
+            embeddedHash = vMeta.proxyHash
+            trueCaptureDate = vMeta.creationDate
+            pixelWidth = vMeta.width
+            pixelHeight = vMeta.height
+            durationSeconds = vMeta.duration
+        } else {
+            let iMeta = inspectImageHeaderMetadata(url: url)
+            embeddedHash = iMeta.proxyHash
+            trueCaptureDate = iMeta.creationDate
+            pixelWidth = iMeta.width
+            pixelHeight = iMeta.height
+        }
+
+        // Only fall back to filesystem date if it wasn't just created by Apple Photos' temp staging copy.
+        if trueCaptureDate == nil {
+            let fsDate = resourceValues?.creationDate ?? resourceValues?.contentModificationDate
+            if let fsDate, abs(Date().timeIntervalSince(fsDate)) > 180 {
+                trueCaptureDate = fsDate
+            }
+        }
+        let dateEpoch = trueCaptureDate.map { $0.timeIntervalSince1970 }
 
         // 1. Check filename prefix PHOTOHUB_PROXY_<prefix16>
-        for candidate in [effectiveName, suggestedName].compactMap({ $0 }) {
+        for candidate in [effectiveName, urlName, suggestedName].compactMap({ $0 }) {
             if let prefix = extractMasterHashPrefix(fromProxyFilename: candidate) {
-                return SharePayloadItem(h: prefix, n: candidate, v: isVideo, d: dateEpoch)
+                return SharePayloadItem(
+                    h: prefix,
+                    n: candidate,
+                    v: isVideo,
+                    d: dateEpoch,
+                    w: pixelWidth,
+                    ht: pixelHeight,
+                    dur: durationSeconds,
+                    sz: sizeHint
+                )
             }
         }
 
-        // 2. Fast header + tail scan (<= 192 KB total) for embedded `PhotoHubProxy:<hex>` marker
-        if let embedded = scanEmbeddedProxyMarker(url: url, fileSize: fileSize) {
-            return SharePayloadItem(h: embedded, n: effectiveName, v: isVideo, d: dateEpoch)
+        // 2. Embedded metadata tag from ImageIO / AVFoundation OR fast binary head/tail scan
+        if let embeddedHash {
+            return SharePayloadItem(
+                h: embeddedHash,
+                n: effectiveName,
+                v: isVideo,
+                d: dateEpoch,
+                w: pixelWidth,
+                ht: pixelHeight,
+                dur: durationSeconds,
+                sz: sizeHint
+            )
+        }
+        if let scanned = scanEmbeddedProxyMarker(url: url, fileSize: fileSize) {
+            return SharePayloadItem(
+                h: scanned,
+                n: effectiveName,
+                v: isVideo,
+                d: dateEpoch,
+                w: pixelWidth,
+                ht: pixelHeight,
+                dur: durationSeconds,
+                sz: sizeHint
+            )
         }
 
         // 3. Stream SHA-256 in 64 KB chunks for files <= 80 MB (covers all compressed proxies & photos).
         //    Skip hashing huge > 80 MB raw videos so the extension opens the main app instantly.
         if fileSize > 0 && fileSize <= maxStreamHashBytes {
             if let sha = computeStreamingSHA256(url: url) {
-                return SharePayloadItem(h: sha, n: effectiveName, v: isVideo, d: dateEpoch)
+                return SharePayloadItem(
+                    h: sha,
+                    n: effectiveName,
+                    v: isVideo,
+                    d: dateEpoch,
+                    w: pixelWidth,
+                    ht: pixelHeight,
+                    dur: durationSeconds,
+                    sz: sizeHint
+                )
             }
         }
 
-        return SharePayloadItem(h: nil, n: effectiveName, v: isVideo, d: dateEpoch)
+        return SharePayloadItem(
+            h: nil,
+            n: effectiveName,
+            v: isVideo,
+            d: dateEpoch,
+            w: pixelWidth,
+            ht: pixelHeight,
+            dur: durationSeconds,
+            sz: sizeHint
+        )
+    }
+
+    private static func looksLikeRandomUUIDFilename(_ filename: String) -> Bool {
+        let stem = URL(fileURLWithPath: filename).deletingPathExtension().lastPathComponent
+        let cleaned = stem.hasPrefix("trim.") ? String(stem.dropFirst(5)) : stem
+        return UUID(uuidString: cleaned) != nil
+    }
+
+    private static func inspectImageHeaderMetadata(
+        url: URL
+    ) -> (proxyHash: String?, creationDate: Date?, width: Int?, height: Int?) {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+            return (nil, nil, nil, nil)
+        }
+
+        let rawW = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue
+        let rawH = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue
+        let width = (rawW ?? 0) > 0 ? rawW : nil
+        let height = (rawH ?? 0) > 0 ? rawH : nil
+
+        var proxyHash: String?
+        if let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any],
+           let comment = exif[kCGImagePropertyExifUserComment] as? String {
+            proxyHash = parseMarkerHash(from: comment)
+        }
+        if proxyHash == nil,
+           let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any],
+           let desc = tiff[kCGImagePropertyTIFFImageDescription] as? String {
+            proxyHash = parseMarkerHash(from: desc)
+        }
+
+        var creationDate: Date?
+        if let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] {
+            let rawDate = (exif[kCGImagePropertyExifDateTimeOriginal] as? String)
+                ?? (exif[kCGImagePropertyExifDateTimeDigitized] as? String)
+            let rawOffset = (exif[kCGImagePropertyExifOffsetTimeOriginal] as? String)
+                ?? (exif[kCGImagePropertyExifOffsetTimeDigitized] as? String)
+                ?? (exif[kCGImagePropertyExifOffsetTime] as? String)
+            if let rawDate {
+                creationDate = parseExifDate(rawDate, offsetString: rawOffset)
+            }
+        }
+        if creationDate == nil,
+           let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any],
+           let rawDate = tiff[kCGImagePropertyTIFFDateTime] as? String {
+            creationDate = parseExifDate(rawDate, offsetString: nil)
+        }
+
+        return (proxyHash, creationDate, width, height)
+    }
+
+    private static func inspectVideoHeaderMetadata(
+        url: URL
+    ) -> (proxyHash: String?, creationDate: Date?, width: Int?, height: Int?, duration: Double?) {
+        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
+        var proxyHash: String?
+        var allItems: [AVMetadataItem] = asset.commonMetadata
+        for fmt in asset.availableMetadataFormats {
+            allItems.append(contentsOf: asset.metadata(forFormat: fmt))
+        }
+        for item in allItems {
+            if let str = item.stringValue, let parsed = parseMarkerHash(from: str) {
+                proxyHash = parsed
+                break
+            }
+        }
+
+        let creationDate = asset.creationDate?.dateValue
+        let rawSec = CMTimeGetSeconds(asset.duration)
+        let duration: Double? = (rawSec.isFinite && rawSec > 0) ? (rawSec * 100).rounded() / 100 : nil
+
+        var width: Int?
+        var height: Int?
+        if let track = asset.tracks(withMediaType: .video).first {
+            let transformed = track.naturalSize.applying(track.preferredTransform)
+            let w = Int(abs(transformed.width).rounded())
+            let h = Int(abs(transformed.height).rounded())
+            if w > 0 && h > 0 {
+                width = w
+                height = h
+            }
+        }
+        return (proxyHash, creationDate, width, height, duration)
+    }
+
+    private static func parseExifDate(_ raw: String, offsetString: String?) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.calendar = Calendar(identifier: .gregorian)
+        if let offsetString = offsetString?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !offsetString.isEmpty {
+            df.dateFormat = "yyyy:MM:dd HH:mm:ssXXXXX"
+            if let dt = df.date(from: "\(trimmed)\(offsetString)") {
+                return dt
+            }
+        }
+        df.timeZone = TimeZone.current
+        df.dateFormat = "yyyy:MM:dd HH:mm:ss"
+        return df.date(from: trimmed)
+    }
+
+    private static func parseMarkerHash(from raw: String) -> String? {
+        guard let range = raw.range(of: "PhotoHubProxy:", options: [.caseInsensitive]) else { return nil }
+        let remainder = raw[range.upperBound...]
+        let hex = String(remainder.trimmingCharacters(in: .whitespacesAndNewlines).prefix(while: { $0.isHexDigit })).lowercased()
+        return hex.count >= 8 ? String(hex.prefix(64)) : nil
     }
 
     private static func extractMasterHashPrefix(fromProxyFilename filename: String) -> String? {
@@ -449,36 +673,40 @@ final class ShareViewController: UIViewController {
         guard let range = upper.range(of: marker) else { return nil }
         let suffix = base[range.upperBound...]
         let hexPrefix = String(suffix.prefix(while: { $0.isHexDigit })).lowercased()
-        return hexPrefix.count >= 8 ? hexPrefix : nil
+        return hexPrefix.count >= 8 ? String(hexPrefix.prefix(16)) : nil
     }
 
     private static func scanEmbeddedProxyMarker(url: URL, fileSize: Int64) -> String? {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
 
-        let markerBytes = Array("PhotoHubProxy:".utf8)
+        let markerData = Data("PhotoHubProxy:".utf8)
 
         func extractFromData(_ data: Data) -> String? {
-            guard !data.isEmpty, let range = data.range(of: Data(markerBytes)) else { return nil }
+            guard !data.isEmpty, let range = data.range(of: markerData) else { return nil }
             let start = range.upperBound
             let end = min(data.endIndex, start + 64)
             guard start < end else { return nil }
             let slice = data[start..<end]
-            guard let text = String(data: slice, encoding: .ascii) else { return nil }
+            guard let text = String(data: slice, encoding: .ascii)
+                ?? String(data: slice, encoding: .isoLatin1) else {
+                return nil
+            }
             let hex = String(text.prefix(while: { $0.isHexDigit })).lowercased()
             return hex.count >= 8 ? hex : nil
         }
 
-        // Check header (first 64 KB — covers JPEG/HEIC EXIF and faststart MP4 moov/udta)
-        if let head = try? handle.read(upToCount: 65_536), let found = extractFromData(head) {
+        // Check header (first 256 KB — covers JPEG/HEIC EXIF and faststart MP4 moov/udta)
+        if let head = try? handle.read(upToCount: 262_144), let found = extractFromData(head) {
             return found
         }
 
-        // Check tail (last 128 KB — covers non-faststart MP4/MOV moov/udta at end of file)
-        if fileSize > 65_536 {
-            let tailOffset = max(UInt64(0), UInt64(fileSize) - 131_072)
+        // Check tail (last 512 KB — covers non-faststart MP4/MOV moov/udta at end of file)
+        if fileSize > 262_144 {
+            let tailSize: UInt64 = 524_288
+            let tailOffset = fileSize > Int64(tailSize) ? UInt64(fileSize) - tailSize : 0
             if (try? handle.seek(toOffset: tailOffset)) != nil,
-               let tail = try? handle.read(upToCount: 131_072),
+               let tail = try? handle.read(upToCount: Int(tailSize)),
                let found = extractFromData(tail) {
                 return found
             }

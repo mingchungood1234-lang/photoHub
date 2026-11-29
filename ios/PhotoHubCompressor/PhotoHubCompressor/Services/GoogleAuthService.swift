@@ -139,6 +139,16 @@ final class GoogleAuthService: NSObject, ObservableObject, ASWebAuthenticationPr
         }
     }
 
+    private var lastRouteRefreshAt: Date = .distantPast
+
+    func refreshGatewayRouteIfStale(settings: AppSettings, maxAge: TimeInterval = 45) async {
+        guard settings.isSignedIn, settings.gatewayURL != nil else { return }
+        if Date().timeIntervalSince(lastRouteRefreshAt) < maxAge {
+            return
+        }
+        await refreshGatewayRouteAndStorage(settings: settings)
+    }
+
     func refreshGatewayRouteAndStorage(settings: AppSettings) async {
         guard settings.isSignedIn, let gatewayURL = settings.gatewayURL else { return }
         let client = PhotoHubAPIClient(settings: settings)
@@ -149,8 +159,10 @@ final class GoogleAuthService: NSObject, ObservableObject, ASWebAuthenticationPr
                 nodeId: resolved.nodeId,
                 folderName: resolved.user?.folderName,
                 email: resolved.user?.email,
-                name: resolved.user?.name
+                name: resolved.user?.name,
+                refreshedToken: resolved.refreshedToken
             )
+            lastRouteRefreshAt = Date()
             let info = try await PhotoHubAPIClient(settings: settings).whoami()
             settings.applyServerCapabilities(storage: info.storage, s3Enabled: info.s3Enabled)
         } catch APIClientError.httpError(401, _) {

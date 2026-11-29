@@ -1,3 +1,4 @@
+import LinkPresentation
 import Photos
 import PhotosUI
 import SwiftUI
@@ -139,13 +140,143 @@ func pruneStaleTempShareDirs(maxAge: TimeInterval = 3600) {
     }
 }
 
+/// Rich `UIActivityItemSource` wrapper for full-resolution original files so iOS Share Sheet
+/// displays a clean native filename + size header (`LPLinkMetadata`) without loading multi-GB
+/// videos into memory, while passing the exact `file://` URL to AirDrop, Files, Telegram, and Save Video.
+final class OriginalFileActivityItemSource: NSObject, UIActivityItemSource {
+    let fileURL: URL
+    let displayTitle: String
+
+    init(fileURL: URL, displayTitle: String? = nil) {
+        self.fileURL = fileURL
+        let trimmed = displayTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.displayTitle = trimmed.isEmpty ? fileURL.lastPathComponent : trimmed
+        super.init()
+    }
+
+    func activityViewControllerPlaceholderItem(_ activityViewController: UIActivityViewController) -> Any {
+        fileURL
+    }
+
+    func activityViewController(
+        _ activityViewController: UIActivityViewController,
+        itemForActivityType activityType: UIActivity.ActivityType?
+    ) -> Any? {
+        fileURL
+    }
+
+    func activityViewController(
+        _ activityViewController: UIActivityViewController,
+        subjectForActivityType activityType: UIActivity.ActivityType?
+    ) -> String {
+        displayTitle
+    }
+
+    func activityViewControllerLinkMetadata(_ activityViewController: UIActivityViewController) -> LPLinkMetadata? {
+        let meta = LPLinkMetadata()
+        meta.originalURL = fileURL
+        meta.url = fileURL
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+           let size = (attrs[.size] as? NSNumber)?.int64Value, size > 0 {
+            let sizeStr = ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
+            meta.title = "\(displayTitle) (\(sizeStr))"
+        } else {
+            meta.title = displayTitle
+        }
+        return meta
+    }
+}
+
+func wrapShareActivityItems(_ items: [Any]) -> [Any] {
+    items.map { item in
+        if let url = item as? URL, url.isFileURL {
+            return OriginalFileActivityItemSource(fileURL: url)
+        }
+        return item
+    }
+}
+
+/// Presents `UIActivityViewController` directly on the topmost active `UIViewController` so iOS
+/// never drops or stalls the Share Sheet due to nested SwiftUI `.sheet` transition collisions.
+@MainActor
+enum NativeActivityPresenter {
+    static func present(items: [Any], attempt: Int = 0, onComplete: (() -> Void)? = nil) {
+        guard !items.isEmpty else {
+            onComplete?()
+            return
+        }
+        guard let presenter = topMostViewController() else {
+            if attempt < 8 {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    present(items: items, attempt: attempt + 1, onComplete: onComplete)
+                }
+            } else {
+                onComplete?()
+            }
+            return
+        }
+        if presenter is UIActivityViewController {
+            return
+        }
+        if presenter.isBeingPresented || presenter.isBeingDismissed {
+            if attempt < 8 {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    present(items: items, attempt: attempt + 1, onComplete: onComplete)
+                }
+            } else {
+                onComplete?()
+            }
+            return
+        }
+
+        let controller = UIActivityViewController(
+            activityItems: wrapShareActivityItems(items),
+            applicationActivities: nil
+        )
+        if let pop = controller.popoverPresentationController {
+            pop.permittedArrowDirections = []
+            pop.sourceView = presenter.view
+            pop.sourceRect = CGRect(
+                x: presenter.view.bounds.midX,
+                y: presenter.view.bounds.midY,
+                width: 1,
+                height: 1
+            )
+        }
+        controller.completionWithItemsHandler = { _, _, _, _ in
+            DispatchQueue.main.async {
+                onComplete?()
+            }
+        }
+        presenter.present(controller, animated: true)
+    }
+
+    private static func topMostViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let keyWindow = scenes
+            .flatMap(\.windows)
+            .first(where: { $0.isKeyWindow })
+            ?? scenes.first?.windows.first
+        guard var top = keyWindow?.rootViewController else { return nil }
+        while let next = top.presentedViewController {
+            top = next
+        }
+        return top
+    }
+}
+
 /// Native iOS Share Sheet wrapper with delayed temp-file cleanup and iPad popover safety for large videos.
 struct ShareSheet: UIViewControllerRepresentable {
     let activityItems: [Any]
     let onComplete: () -> Void
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        let controller = UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
+        let controller = UIActivityViewController(
+            activityItems: wrapShareActivityItems(activityItems),
+            applicationActivities: nil
+        )
         if let pop = controller.popoverPresentationController {
             pop.permittedArrowDirections = []
             if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
@@ -549,12 +680,14 @@ struct PhotoPickerSheet: UIViewControllerRepresentable {
 
 enum IncomingShareState {
     case needsSignIn
-    case fetching(completed: Int, total: Int, statusText: String)
+    case fetching(completed: Int, total: Int, fraction: Double?, statusText: String)
     case ready(
         resolved: [ResolvedOriginalDownload],
         unresolved: [OriginalShareInput],
         savedMessage: String?,
-        isSavingToPhotos: Bool
+        isSavingToPhotos: Bool,
+        isCreatingShareLink: Bool,
+        shareLinkMessage: String?
     )
     case failed(message: String, unresolved: [OriginalShareInput])
 }
@@ -625,6 +758,7 @@ final class IncomingShareCoordinator: ObservableObject {
             state: .fetching(
                 completed: 0,
                 total: selections.count,
+                fraction: nil,
                 statusText: selections.count > 1
                     ? "Reading \(selections.count) items from Apple Photos..."
                     : "Reading item from Apple Photos..."
@@ -665,6 +799,7 @@ final class IncomingShareCoordinator: ObservableObject {
             state: .fetching(
                 completed: 0,
                 total: inputs.count,
+                fraction: nil,
                 statusText: inputs.count > 1
                     ? "Matching \(inputs.count) compressed items..."
                     : "Matching compressed item..."
@@ -938,6 +1073,10 @@ final class IncomingShareCoordinator: ObservableObject {
         let n: String?
         let v: Bool?
         let d: Double?
+        let w: Int?
+        let ht: Int?
+        let dur: Double?
+        let sz: Int64?
     }
 
     private static func parseShareExtensionItemsParam(_ rawBase64Url: String) -> [OriginalShareInput]? {
@@ -967,7 +1106,7 @@ final class IncomingShareCoordinator: ObservableObject {
             let ext = URL(fileURLWithPath: baseName ?? "").pathExtension.lowercased()
             let isVideo = (item.v == true) || videoExts.contains(ext)
             let creationDate = item.d.flatMap { $0 > 946_684_800 ? Date(timeIntervalSince1970: $0) : nil }
-            guard hashHint != nil || baseName != nil else { continue }
+            guard hashHint != nil || baseName != nil || creationDate != nil else { continue }
             inputs.append(
                 OriginalShareInput(
                     assetId: nil,
@@ -975,7 +1114,11 @@ final class IncomingShareCoordinator: ObservableObject {
                     filenameHint: baseName,
                     masterHashHint: hashHint,
                     isVideo: isVideo,
-                    creationDateHint: creationDate
+                    creationDateHint: creationDate,
+                    pixelWidth: item.w,
+                    pixelHeight: item.ht,
+                    durationSeconds: item.dur,
+                    fileSizeBytes: item.sz
                 )
             )
         }
@@ -1142,7 +1285,7 @@ final class IncomingShareCoordinator: ObservableObject {
                         let label = totalSel > 1
                             ? "Reading \(idx + 1) of \(totalSel) from Apple Photos..."
                             : (sel.isVideo ? "Preparing video from Apple Photos..." : "Reading photo from Apple Photos...")
-                        s.state = .fetching(completed: idx, total: totalSel, statusText: label)
+                        s.state = .fetching(completed: idx, total: totalSel, fraction: nil, statusText: label)
                         self.activeSession = s
                     }
 
@@ -1204,21 +1347,38 @@ final class IncomingShareCoordinator: ObservableObject {
                 }
             }
 
+            // On cold launch from Apple Photos Share Sheet, sync the user's CURRENT allocated
+            // storage node first so downloads never hit an outdated node after a node switch.
+            if settings.isSignedIn && settings.gatewayURL != nil {
+                await GoogleAuthService.shared.refreshGatewayRouteIfStale(settings: settings)
+                if Task.isCancelled { return }
+                if !settings.isSignedIn {
+                    await MainActor.run {
+                        guard var latest = self.activeSession, latest.id == sessionId else { return }
+                        self.processingSessionId = nil
+                        self.activeTask = nil
+                        latest.state = .needsSignIn
+                        self.activeSession = latest
+                    }
+                    return
+                }
+            }
+
             let initialMatchText = resolvedInputs.count > 1
-                ? "Matching \(resolvedInputs.count) compressed items..."
-                : "Matching compressed item..."
+                ? "Matching \(resolvedInputs.count) items..."
+                : "Matching original on server..."
             await MainActor.run {
                 guard var s = self.activeSession, s.id == sessionId else { return }
-                s.state = .fetching(completed: 0, total: resolvedInputs.count, statusText: initialMatchText)
+                s.state = .fetching(completed: 0, total: resolvedInputs.count, fraction: nil, statusText: initialMatchText)
                 self.activeSession = s
             }
 
             let outcome = await OriginalMediaResolver.resolveAndFetchBatch(
                 inputs: resolvedInputs,
                 settings: settings
-            ) { [weak self] completed, total, stage in
+            ) { [weak self] completed, total, fraction, stage in
                 guard let self, var s = self.activeSession, s.id == sessionId else { return }
-                s.state = .fetching(completed: completed, total: total, statusText: stage)
+                s.state = .fetching(completed: completed, total: total, fraction: fraction, statusText: stage)
                 self.activeSession = s
             }
 
@@ -1249,12 +1409,21 @@ final class IncomingShareCoordinator: ObservableObject {
                 resolved: outcome.resolved,
                 unresolved: outcome.unresolved,
                 savedMessage: nil,
-                isSavingToPhotos: false
+                isSavingToPhotos: false,
+                isCreatingShareLink: false,
+                shareLinkMessage: nil
             )
             if !latest.didAutoPresentShareSheet {
                 latest.didAutoPresentShareSheet = true
                 self.activeSession = latest
-                self.shareSheetItem = ShareSheetItem(fileURLs: outcome.resolved.map(\.fileURL))
+                let urls = outcome.resolved.map(\.fileURL)
+                // Brief delay lets the overlay sheet finish presenting before launching UIActivityViewController,
+                // avoiding iOS nested-presentation drops when cached originals resolve in < 20ms.
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    guard let self, self.activeSession?.id == sessionId else { return }
+                    NativeActivityPresenter.present(items: urls)
+                }
             } else {
                 self.activeSession = latest
             }
@@ -1268,7 +1437,8 @@ final class IncomingShareCoordinator: ObservableObject {
         current.state = .fetching(
             completed: 0,
             total: total,
-            statusText: total > 1 ? "Matching \(total) compressed items..." : "Matching compressed item..."
+            fraction: nil,
+            statusText: total > 1 ? "Matching \(total) items..." : "Matching original on server..."
         )
         current.didAutoPresentShareSheet = false
         activeSession = current
@@ -1277,18 +1447,18 @@ final class IncomingShareCoordinator: ObservableObject {
 
     func presentResolvedShareSheet() {
         guard let current = activeSession,
-              case .ready(let resolved, _, _, _) = current.state,
+              case .ready(let resolved, _, _, _, _, _) = current.state,
               !resolved.isEmpty else {
             return
         }
-        shareSheetItem = ShareSheetItem(fileURLs: resolved.map(\.fileURL))
+        NativeActivityPresenter.present(items: resolved.map(\.fileURL))
     }
 
     func presentFallbackCopyShareSheet() {
         guard let current = activeSession else { return }
         let fallbackURLs: [URL]
         switch current.state {
-        case .ready(_, let unresolved, _, _):
+        case .ready(_, let unresolved, _, _, _, _):
             fallbackURLs = unresolved.compactMap(\.fileURL)
         case .failed(_, let unresolved):
             fallbackURLs = unresolved.compactMap(\.fileURL)
@@ -1296,12 +1466,77 @@ final class IncomingShareCoordinator: ObservableObject {
             fallbackURLs = []
         }
         guard !fallbackURLs.isEmpty else { return }
-        shareSheetItem = ShareSheetItem(fileURLs: fallbackURLs)
+        NativeActivityPresenter.present(items: fallbackURLs)
+    }
+
+    func shareResolvedAsLink(settings: AppSettings) {
+        guard var current = activeSession,
+              case .ready(let resolved, let unresolved, let savedMessage, let isSaving, let alreadyCreating, _) = current.state,
+              !alreadyCreating,
+              !resolved.isEmpty else {
+            return
+        }
+        current.state = .ready(
+            resolved: resolved,
+            unresolved: unresolved,
+            savedMessage: savedMessage,
+            isSavingToPhotos: isSaving,
+            isCreatingShareLink: true,
+            shareLinkMessage: nil
+        )
+        activeSession = current
+        let sessionId = current.id
+        let title = resolved.count == 1
+            ? resolved[0].originalName
+            : "\(resolved.count) Originals from photoHub"
+        let hashes = resolved.map(\.masterHash)
+
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let client = PhotoHubAPIClient(settings: settings)
+                let link = try await client.createShareLink(
+                    hashes: hashes,
+                    title: title,
+                    expiresInHours: 168,
+                    passcode: ""
+                )
+                guard var latest = self.activeSession, latest.id == sessionId,
+                      case .ready(let r, let u, let sm, let saving, _, _) = latest.state else {
+                    return
+                }
+                latest.state = .ready(
+                    resolved: r,
+                    unresolved: u,
+                    savedMessage: sm,
+                    isSavingToPhotos: saving,
+                    isCreatingShareLink: false,
+                    shareLinkMessage: "7-day full-res link ready!"
+                )
+                self.activeSession = latest
+                let shareItems: [Any] = URL(string: link.url).map { [$0] } ?? [link.url]
+                NativeActivityPresenter.present(items: shareItems)
+            } catch {
+                guard var latest = self.activeSession, latest.id == sessionId,
+                      case .ready(let r, let u, let sm, let saving, _, _) = latest.state else {
+                    return
+                }
+                latest.state = .ready(
+                    resolved: r,
+                    unresolved: u,
+                    savedMessage: sm,
+                    isSavingToPhotos: saving,
+                    isCreatingShareLink: false,
+                    shareLinkMessage: "Could not create link: \(error.localizedDescription)"
+                )
+                self.activeSession = latest
+            }
+        }
     }
 
     func saveResolvedToPhotosAndProtect(settings: AppSettings) {
         guard var current = activeSession,
-              case .ready(let resolved, let unresolved, _, let alreadySaving) = current.state,
+              case .ready(let resolved, let unresolved, _, let alreadySaving, let isCreatingLink, let linkMsg) = current.state,
               !alreadySaving,
               !resolved.isEmpty else {
             return
@@ -1310,7 +1545,9 @@ final class IncomingShareCoordinator: ObservableObject {
             resolved: resolved,
             unresolved: unresolved,
             savedMessage: nil,
-            isSavingToPhotos: true
+            isSavingToPhotos: true,
+            isCreatingShareLink: isCreatingLink,
+            shareLinkMessage: linkMsg
         )
         activeSession = current
         let sessionId = current.id
@@ -1319,11 +1556,17 @@ final class IncomingShareCoordinator: ObservableObject {
             let authorized = await PhotoLibraryService.requestWriteAuthorizationAsync()
             guard let self, var s = self.activeSession, s.id == sessionId else { return }
             guard authorized else {
+                let (creatingLink, existingLinkMsg): (Bool, String?) = {
+                    if case .ready(_, _, _, _, let c, let m) = s.state { return (c, m) }
+                    return (false, nil)
+                }()
                 s.state = .ready(
                     resolved: resolved,
                     unresolved: unresolved,
                     savedMessage: "Photos permission is required to save originals.",
-                    isSavingToPhotos: false
+                    isSavingToPhotos: false,
+                    isCreatingShareLink: creatingLink,
+                    shareLinkMessage: existingLinkMsg
                 )
                 self.activeSession = s
                 return
@@ -1360,6 +1603,10 @@ final class IncomingShareCoordinator: ObservableObject {
             }
 
             guard var latest = self.activeSession, latest.id == sessionId else { return }
+            let (creatingLink, existingLinkMsg): (Bool, String?) = {
+                if case .ready(_, _, _, _, let c, let m) = latest.state { return (c, m) }
+                return (false, nil)
+            }()
             let message = savedCount > 0
                 ? "Saved \(savedCount) original(s) to Photos & protected them from re-compression."
                 : "Save failed: \(firstError ?? "Unknown error")"
@@ -1367,10 +1614,22 @@ final class IncomingShareCoordinator: ObservableObject {
                 resolved: resolved,
                 unresolved: unresolved,
                 savedMessage: message,
-                isSavingToPhotos: false
+                isSavingToPhotos: false,
+                isCreatingShareLink: creatingLink,
+                shareLinkMessage: existingLinkMsg
             )
             self.activeSession = latest
             NotificationCenter.default.post(name: .localProxyStoreDidChange, object: nil)
+        }
+    }
+
+    func handleSheetDismissed() {
+        // Only clean up when SwiftUI actually closed the sheet (avoid wiping a newly replaced session).
+        if activeSession == nil {
+            activeTask?.cancel()
+            activeTask = nil
+            processingSessionId = nil
+            shareSheetItem = nil
         }
     }
 
@@ -1385,7 +1644,7 @@ final class IncomingShareCoordinator: ObservableObject {
 
     private func cleanupActiveResources() {
         guard let current = activeSession else { return }
-        if case .ready(let resolved, _, _, _) = current.state {
+        if case .ready(let resolved, _, _, _, _, _) = current.state {
             scheduleTempShareCleanup(resolved.map(\.fileURL))
         }
         cleanupIncomingDirs(current.cleanupDirs)
@@ -1435,8 +1694,8 @@ struct ShareOriginalOverlaySheet: View {
                             .frame(maxWidth: .infinity)
                         }
 
-                    case .fetching(let completed, let total, let statusText):
-                        VStack(spacing: 10) {
+                    case .fetching(let completed, let total, let fraction, let statusText):
+                        VStack(spacing: 12) {
                             if total > 1 {
                                 WarmStatPill(icon: "arrow.down.circle", text: "\(min(completed + 1, total)) / \(total)", tint: PhotoHubPalette.orange)
                             }
@@ -1444,8 +1703,15 @@ struct ShareOriginalOverlaySheet: View {
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundColor(PhotoHubPalette.ink)
                                 .multilineTextAlignment(.center)
-                            ProgressView()
-                                .tint(PhotoHubPalette.orange)
+                            if let fraction {
+                                ProgressView(value: min(1.0, max(0.0, fraction)))
+                                    .progressViewStyle(.linear)
+                                    .tint(PhotoHubPalette.orange)
+                                    .padding(.horizontal, 8)
+                            } else {
+                                ProgressView()
+                                    .tint(PhotoHubPalette.orange)
+                            }
                             Button("Cancel") {
                                 coordinator.dismiss()
                             }
@@ -1454,12 +1720,13 @@ struct ShareOriginalOverlaySheet: View {
                         }
                         .frame(maxWidth: .infinity)
 
-                    case .ready(let resolved, let unresolved, let savedMessage, let isSavingToPhotos):
+                    case .ready(let resolved, let unresolved, let savedMessage, let isSavingToPhotos, let isCreatingShareLink, let shareLinkMessage):
                         let totalBytes = resolved.reduce(into: Int64(0)) { $0 += $1.sizeBytes }
                         let sizeText = ByteCountFormatter.string(fromByteCount: max(0, totalBytes), countStyle: .file)
                         let summaryTitle = resolved.count == 1
                             ? resolved[0].originalName
                             : "\(resolved.count) Originals"
+                        let isLargePayload = totalBytes >= 50 * 1024 * 1024
 
                         VStack(spacing: 12) {
                             HStack(spacing: 10) {
@@ -1488,21 +1755,45 @@ struct ShareOriginalOverlaySheet: View {
                                 Text(savedMessage)
                                     .font(.caption.weight(.medium))
                                     .foregroundColor(PhotoHubPalette.mint)
+                                    .multilineTextAlignment(.center)
+                            }
+
+                            if let shareLinkMessage {
+                                Text(shareLinkMessage)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundColor(PhotoHubPalette.orange)
+                                    .multilineTextAlignment(.center)
                             }
 
                             Button {
                                 coordinator.presentResolvedShareSheet()
                             } label: {
                                 Label(
-                                    resolved.count == 1 ? "Share Original" : "Share \(resolved.count)",
+                                    resolved.count == 1 ? "Share Original" : "Share \(resolved.count) Originals",
                                     systemImage: "square.and.arrow.up"
                                 )
                                 .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(PhotoHubPrimaryButtonStyle())
-                            .disabled(isSavingToPhotos)
+                            .disabled(isSavingToPhotos || isCreatingShareLink)
 
                             HStack(spacing: 10) {
+                                Button {
+                                    coordinator.shareResolvedAsLink(settings: settings)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        if isCreatingShareLink {
+                                            ProgressView().tint(PhotoHubPalette.deepOrange)
+                                        } else {
+                                            Image(systemName: "link")
+                                        }
+                                        Text("Share Link")
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(PhotoHubSoftButtonStyle())
+                                .disabled(isSavingToPhotos || isCreatingShareLink)
+
                                 Button {
                                     coordinator.saveResolvedToPhotosAndProtect(settings: settings)
                                 } label: {
@@ -1517,12 +1808,15 @@ struct ShareOriginalOverlaySheet: View {
                                     .frame(maxWidth: .infinity)
                                 }
                                 .buttonStyle(PhotoHubSoftButtonStyle())
-                                .disabled(isSavingToPhotos)
+                                .disabled(isSavingToPhotos || isCreatingShareLink)
+                            }
 
-                                Button("Done") {
-                                    coordinator.dismiss()
-                                }
-                                .buttonStyle(PhotoHubSoftButtonStyle())
+                            if isLargePayload {
+                                Text("Tip: WhatsApp & WeChat reject or compress large files (\(sizeText)). Tap Share Link to send the untouched full-res original.")
+                                    .font(.caption2)
+                                    .foregroundColor(PhotoHubPalette.muted)
+                                    .multilineTextAlignment(.center)
+                                    .padding(.top, 2)
                             }
                         }
 
@@ -1582,11 +1876,6 @@ struct ShareOriginalOverlaySheet: View {
         }
         .onChange(of: session.id) { newId in
             coordinator.processIfNeeded(sessionId: newId, settings: settings)
-        }
-        .sheet(item: $coordinator.shareSheetItem) { item in
-            ShareSheet(activityItems: item.fileURLs) {
-                coordinator.shareSheetItem = nil
-            }
         }
     }
 }

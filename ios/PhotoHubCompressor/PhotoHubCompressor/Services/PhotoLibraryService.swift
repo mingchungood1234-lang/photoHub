@@ -1565,6 +1565,10 @@ struct OriginalShareInput: Sendable {
     let masterHashHint: String?
     let isVideo: Bool
     let creationDateHint: Date?
+    let pixelWidth: Int?
+    let pixelHeight: Int?
+    let durationSeconds: Double?
+    let fileSizeBytes: Int64?
 
     init(
         assetId: String?,
@@ -1572,7 +1576,11 @@ struct OriginalShareInput: Sendable {
         filenameHint: String?,
         masterHashHint: String?,
         isVideo: Bool,
-        creationDateHint: Date? = nil
+        creationDateHint: Date? = nil,
+        pixelWidth: Int? = nil,
+        pixelHeight: Int? = nil,
+        durationSeconds: Double? = nil,
+        fileSizeBytes: Int64? = nil
     ) {
         self.assetId = assetId
         self.fileURL = fileURL
@@ -1580,6 +1588,10 @@ struct OriginalShareInput: Sendable {
         self.masterHashHint = masterHashHint
         self.isVideo = isVideo
         self.creationDateHint = creationDateHint
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.durationSeconds = durationSeconds
+        self.fileSizeBytes = fileSizeBytes
     }
 
     var displayName: String {
@@ -1986,26 +1998,36 @@ final class OriginalDownloadCache: @unchecked Sendable {
 private actor BatchShareStatusTracker {
     private var completedCount: Int = 0
     private let totalCount: Int
-    private let onProgress: @MainActor (_ completed: Int, _ total: Int, _ stage: String) -> Void
+    private let onProgress: @MainActor (_ completed: Int, _ total: Int, _ fraction: Double?, _ stage: String) -> Void
 
     init(
         totalCount: Int,
-        onProgress: @MainActor @escaping (_ completed: Int, _ total: Int, _ stage: String) -> Void
+        onProgress: @MainActor @escaping (_ completed: Int, _ total: Int, _ fraction: Double?, _ stage: String) -> Void
     ) {
         self.totalCount = totalCount
         self.onProgress = onProgress
     }
 
-    func emitByteProgress(_ stage: String) async {
-        await onProgress(completedCount, totalCount, stage)
+    func emitByteProgress(_ stage: String, itemFraction: Double? = nil) async {
+        let overall: Double?
+        if totalCount > 0, let itemFraction {
+            let clamped = min(1.0, max(0.0, itemFraction))
+            overall = min(1.0, (Double(completedCount) + clamped) / Double(totalCount))
+        } else if totalCount > 0 && completedCount > 0 {
+            overall = min(1.0, Double(completedCount) / Double(totalCount))
+        } else {
+            overall = nil
+        }
+        await onProgress(completedCount, totalCount, overall, stage)
     }
 
     func recordItemCompleted() async {
         completedCount += 1
+        let overall = totalCount > 0 ? min(1.0, Double(completedCount) / Double(totalCount)) : 1.0
         let stage = totalCount > 1
             ? "Prepared \(completedCount) of \(totalCount) item(s)..."
             : "Finishing original..."
-        await onProgress(completedCount, totalCount, stage)
+        await onProgress(completedCount, totalCount, overall, stage)
     }
 }
 
@@ -2146,6 +2168,127 @@ enum OriginalMediaResolver {
             }
         }
 
+        // 7. Capture-fingerprint matching (EXIF/QuickTime capture timestamp + video duration + pixel dimensions):
+        // handles Apple Photos Share Sheet exports where iOS renamed the staged file to a random UUID
+        // AND stripped/re-encoded EXIF/MP4 metadata!
+        if input.creationDateHint != nil || input.durationSeconds != nil || input.fileSizeBytes != nil {
+            if let matchedByFingerprint = await matchByCaptureFingerprint(
+                input: input,
+                cachedPhotos: cachedPhotos,
+                client: client
+            ) {
+                return matchedByFingerprint
+            }
+        }
+
+        return nil
+    }
+
+    private static func matchByCaptureFingerprint(
+        input: OriginalShareInput,
+        cachedPhotos: [ServerPhoto],
+        client: PhotoHubAPIClient
+    ) async -> (masterHash: String, originalName: String?, expectedSizeBytes: Int64?)? {
+        guard let targetDate = input.creationDateHint else { return nil }
+        let targetMediaType: PHAssetMediaType = input.isVideo ? .video : .image
+
+        // 7a. Search live Apple Photos PHAssets within ±5s of true EXIF/QuickTime capture date
+        let rwAuth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        if rwAuth == .authorized || rwAuth == .limited {
+            let fetchOptions = PHFetchOptions()
+            let start = targetDate.addingTimeInterval(-5) as NSDate
+            let end = targetDate.addingTimeInterval(5) as NSDate
+            fetchOptions.predicate = NSPredicate(
+                format: "mediaType == %d AND creationDate >= %@ AND creationDate <= %@",
+                targetMediaType.rawValue,
+                start,
+                end
+            )
+            let assets = PHAsset.fetchAssets(with: fetchOptions)
+            var bestCandidate: (asset: PHAsset, score: Double)?
+
+            for i in 0..<assets.count {
+                let asset = assets.object(at: i)
+                var score = 0.0
+                if let assetDate = asset.creationDate {
+                    let dt = abs(assetDate.timeIntervalSince(targetDate))
+                    score += max(0.0, 5.0 - dt) * 10.0
+                }
+                if input.isVideo, let dur = input.durationSeconds, dur > 0 {
+                    let durDiff = abs(asset.duration - dur)
+                    if durDiff <= 0.75 {
+                        score += 40.0 - (durDiff * 20.0)
+                    } else if durDiff > 2.0 {
+                        continue
+                    }
+                }
+                if let w = input.pixelWidth, let h = input.pixelHeight, w > 0, h > 0 {
+                    let sameOrient = (asset.pixelWidth == w && asset.pixelHeight == h)
+                    let swapped = (asset.pixelWidth == h && asset.pixelHeight == w)
+                    if sameOrient || swapped {
+                        score += 25.0
+                    }
+                }
+                if bestCandidate == nil || score > bestCandidate!.score {
+                    bestCandidate = (asset, score)
+                }
+            }
+
+            if let asset = bestCandidate?.asset {
+                if let tracked = LocalProxyTracker.shared.anyMasterLookup(forAssetId: asset.localIdentifier) {
+                    let cachedMatch = cachedPhotos.first(where: {
+                        $0.hash.caseInsensitiveCompare(tracked.masterHash) == .orderedSame
+                    })
+                    return (
+                        masterHash: tracked.masterHash,
+                        originalName: tracked.originalName ?? cachedMatch?.originalName,
+                        expectedSizeBytes: cachedMatch?.size
+                    )
+                }
+                let info = PhotoLibraryService.inspectAssetResources(for: asset)
+                if let proxyMatch = info.proxyMatch,
+                   let match = try? await matchPrefix(proxyMatch.prefix, cachedPhotos: cachedPhotos, client: client) {
+                    return (masterHash: match.hash, originalName: match.originalName, expectedSizeBytes: match.size)
+                }
+                if let resName = info.originalFilename, !resName.isEmpty {
+                    if let byName = await matchByFilenameMetadata(
+                        resName,
+                        creationDateHint: asset.creationDate ?? targetDate,
+                        preferVideo: input.isVideo,
+                        cachedPhotos: cachedPhotos,
+                        client: client
+                    ) {
+                        return byName
+                    }
+                }
+            }
+        }
+
+        // 7b. Fallback: match directly against server catalog by true capture timestamp + mediaType
+        func findInServerList(_ list: [ServerPhoto]) -> ServerPhoto? {
+            let candidates = list.compactMap { photo -> (ServerPhoto, TimeInterval)? in
+                guard photo.isVideo == input.isVideo,
+                      let pDate = photo.parsedCreationDate else { return nil }
+                let diff = abs(pDate.timeIntervalSince(targetDate))
+                guard diff <= 5.0 else { return nil }
+                return (photo, diff)
+            }
+            guard !candidates.isEmpty else { return nil }
+            if candidates.count == 1 { return candidates[0].0 }
+            if let sz = input.fileSizeBytes, sz > 0,
+               let exactSize = candidates.first(where: { $0.0.size == sz }) {
+                return exactSize.0
+            }
+            return candidates.min(by: { $0.1 < $1.1 })?.0
+        }
+
+        if let hit = findInServerList(cachedPhotos) {
+            return (masterHash: hit.hash, originalName: hit.originalName, expectedSizeBytes: hit.size)
+        }
+        if let fresh = try? await client.fetchAllServerPhotos(sync: false),
+           let hit = findInServerList(fresh) {
+            return (masterHash: hit.hash, originalName: hit.originalName, expectedSizeBytes: hit.size)
+        }
         return nil
     }
 
@@ -2196,62 +2339,74 @@ enum OriginalMediaResolver {
             return (masterHash: hit.hash, originalName: hit.originalName, expectedSizeBytes: hit.size)
         }
 
-        // 6c. Zero-copy Apple Photos PHAsset metadata lookup (handles renamed/localized proxy assets)
+        // 6c. Zero-copy Apple Photos PHAsset metadata lookup (handles renamed/localized proxy assets).
+        // Try the narrow ±30s date window first, then fall back to recent library scan if EXIF timezone offset differed.
         let rwAuth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         if rwAuth == .authorized || rwAuth == .limited {
-            let fetchOptions = PHFetchOptions()
-            if let creationDateHint {
-                let start = creationDateHint.addingTimeInterval(-30) as NSDate
-                let end = creationDateHint.addingTimeInterval(30) as NSDate
-                fetchOptions.predicate = NSPredicate(
-                    format: "(mediaType == %d OR mediaType == %d) AND creationDate >= %@ AND creationDate <= %@",
-                    PHAssetMediaType.image.rawValue,
-                    PHAssetMediaType.video.rawValue,
-                    start,
-                    end
-                )
-            } else {
-                fetchOptions.predicate = NSPredicate(
-                    format: "mediaType == %d OR mediaType == %d",
-                    PHAssetMediaType.image.rawValue,
-                    PHAssetMediaType.video.rawValue
-                )
-                fetchOptions.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
-                fetchOptions.fetchLimit = 2000
-            }
+            let scanPhotosPass: (Date?) -> (
+                master: (masterHash: String, originalName: String?, expectedSizeBytes: Int64?)?,
+                prefix: String?
+            ) = { dateWindow in
+                let fetchOptions = PHFetchOptions()
+                if let dateWindow {
+                    let start = dateWindow.addingTimeInterval(-30) as NSDate
+                    let end = dateWindow.addingTimeInterval(30) as NSDate
+                    fetchOptions.predicate = NSPredicate(
+                        format: "(mediaType == %d OR mediaType == %d) AND creationDate >= %@ AND creationDate <= %@",
+                        PHAssetMediaType.image.rawValue,
+                        PHAssetMediaType.video.rawValue,
+                        start,
+                        end
+                    )
+                } else {
+                    fetchOptions.predicate = NSPredicate(
+                        format: "mediaType == %d OR mediaType == %d",
+                        PHAssetMediaType.image.rawValue,
+                        PHAssetMediaType.video.rawValue
+                    )
+                    fetchOptions.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+                    fetchOptions.fetchLimit = 2000
+                }
 
-            let assets = PHAsset.fetchAssets(with: fetchOptions)
-            var matchedMaster: (masterHash: String, originalName: String?, expectedSizeBytes: Int64?)?
-            var matchedPrefix: String?
-            for i in 0..<assets.count {
-                if matchedMaster != nil || matchedPrefix != nil { break }
-                autoreleasepool {
-                    let asset = assets.object(at: i)
-                    let info = PhotoLibraryService.inspectAssetResources(for: asset)
-                    guard let resName = info.originalFilename?.lowercased(), !resName.isEmpty else { return }
-                    let resStem = URL(fileURLWithPath: resName).deletingPathExtension().lastPathComponent.lowercased()
-                    let nameMatches = hintHasExt ? (resName == hintName) : (resStem == hintStem)
-                    guard nameMatches else { return }
+                let assets = PHAsset.fetchAssets(with: fetchOptions)
+                var matchedMaster: (masterHash: String, originalName: String?, expectedSizeBytes: Int64?)?
+                var matchedPrefix: String?
+                for i in 0..<assets.count {
+                    if matchedMaster != nil || matchedPrefix != nil { break }
+                    autoreleasepool {
+                        let asset = assets.object(at: i)
+                        let info = PhotoLibraryService.inspectAssetResources(for: asset)
+                        guard let resName = info.originalFilename?.lowercased(), !resName.isEmpty else { return }
+                        let resStem = URL(fileURLWithPath: resName).deletingPathExtension().lastPathComponent.lowercased()
+                        let nameMatches = hintHasExt ? (resName == hintName) : (resStem == hintStem)
+                        guard nameMatches else { return }
 
-                    if let tracked = LocalProxyTracker.shared.anyMasterLookup(forAssetId: asset.localIdentifier) {
-                        let cachedMatch = cachedPhotos.first(where: {
-                            $0.hash.caseInsensitiveCompare(tracked.masterHash) == .orderedSame
-                        })
-                        matchedMaster = (
-                            masterHash: tracked.masterHash,
-                            originalName: tracked.originalName ?? cachedMatch?.originalName ?? info.originalFilename,
-                            expectedSizeBytes: cachedMatch?.size
-                        )
-                    } else if let proxyMatch = info.proxyMatch {
-                        matchedPrefix = proxyMatch.prefix
+                        if let tracked = LocalProxyTracker.shared.anyMasterLookup(forAssetId: asset.localIdentifier) {
+                            let cachedMatch = cachedPhotos.first(where: {
+                                $0.hash.caseInsensitiveCompare(tracked.masterHash) == .orderedSame
+                            })
+                            matchedMaster = (
+                                masterHash: tracked.masterHash,
+                                originalName: tracked.originalName ?? cachedMatch?.originalName ?? info.originalFilename,
+                                expectedSizeBytes: cachedMatch?.size
+                            )
+                        } else if let proxyMatch = info.proxyMatch {
+                            matchedPrefix = proxyMatch.prefix
+                        }
                     }
                 }
+                return (matchedMaster, matchedPrefix)
             }
 
-            if let matchedMaster {
+            var result = scanPhotosPass(creationDateHint)
+            if result.master == nil && result.prefix == nil && creationDateHint != nil {
+                result = scanPhotosPass(nil)
+            }
+
+            if let matchedMaster = result.master {
                 return matchedMaster
             }
-            if let matchedPrefix,
+            if let matchedPrefix = result.prefix,
                let match = try? await matchPrefix(matchedPrefix, cachedPhotos: cachedPhotos, client: client) {
                 return (masterHash: match.hash, originalName: match.originalName, expectedSizeBytes: match.size)
             }
@@ -2303,7 +2458,7 @@ enum OriginalMediaResolver {
     static func resolveAndFetchBatch(
         inputs: [OriginalShareInput],
         settings: AppSettings,
-        onProgress: @MainActor @escaping (_ completed: Int, _ total: Int, _ stage: String) -> Void
+        onProgress: @MainActor @escaping (_ completed: Int, _ total: Int, _ fraction: Double?, _ stage: String) -> Void
     ) async -> (
         resolved: [ResolvedOriginalDownload],
         unresolved: [OriginalShareInput],
@@ -2446,14 +2601,18 @@ enum OriginalMediaResolver {
                     let effectiveTotal = total ?? expectedBytes
                     let downStr = ByteCountFormatter.string(fromByteCount: down, countStyle: .file)
                     let msg: String
+                    let itemFraction: Double?
                     if let effectiveTotal, effectiveTotal > 0 {
                         let totStr = ByteCountFormatter.string(fromByteCount: effectiveTotal, countStyle: .file)
-                        msg = "Downloading \(displayLabel) (\(downStr) / \(totStr))..."
+                        let pct = min(100, Int((Double(down) / Double(effectiveTotal)) * 100))
+                        msg = "Downloading \(displayLabel) · \(downStr) / \(totStr) (\(pct)%)"
+                        itemFraction = Double(down) / Double(effectiveTotal)
                     } else {
                         msg = "Downloading \(displayLabel) (\(downStr))..."
+                        itemFraction = nil
                     }
                     Task {
-                        await statusTracker.emitByteProgress(msg)
+                        await statusTracker.emitByteProgress(msg, itemFraction: itemFraction)
                     }
                 }
             )

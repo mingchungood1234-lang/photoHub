@@ -86,7 +86,7 @@ struct ContentView: View {
             incomingShare.handleIncomingURL(url)
         }
         .sheet(item: $incomingShare.activeSession, onDismiss: {
-            incomingShare.dismiss()
+            incomingShare.handleSheetDismissed()
         }) { session in
             ShareOriginalOverlaySheet(
                 session: session,
