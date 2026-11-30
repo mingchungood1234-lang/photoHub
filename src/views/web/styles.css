@@ -2019,13 +2019,31 @@ button:disabled {
   background: rgba(20, 15, 12, 0.82);
 }
 
-.leaflet-container {
+.leaflet-container,
+.maplibregl-map {
   font-family: inherit;
   background: var(--soft-peach);
 }
 
-[data-theme="dark"] .leaflet-container {
+[data-theme="dark"] .leaflet-container,
+[data-theme="dark"] .maplibregl-map {
   background: #171311;
+}
+
+/* Smooth dark-mode palette for OpenFreeMap vector tiles while keeping photo pins full-color */
+[data-theme="dark"] #openFreeMapCanvas.is-dark-vector .maplibregl-canvas {
+  filter: invert(0.92) hue-rotate(180deg) brightness(0.94) contrast(0.92) saturate(0.88);
+}
+
+.maplibregl-ctrl-group {
+  border-radius: 12px !important;
+  overflow: hidden;
+  border: 1px solid var(--border) !important;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.14) !important;
+}
+
+.maplibregl-marker {
+  cursor: pointer;
 }
 
 .leaflet-div-icon.photo-map-div-icon {

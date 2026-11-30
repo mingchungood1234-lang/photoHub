@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/web/styles.css?v=17" />
+  <link rel="stylesheet" href="/web/styles.css?v=18" />
 </head>
 <body>
   <!-- Animated Sunny Boot Splash Screen -->
@@ -414,28 +414,31 @@
           </div>
           <div class="map-controls">
             <div class="segmented-control segmented-control--sm" id="mapStyleControl" role="tablist" aria-label="Map style">
-              <button type="button" class="seg-btn is-active" data-map-style="street">Street</button>
+              <button type="button" class="seg-btn is-active" data-map-style="street">Liberty</button>
+              <button type="button" class="seg-btn" data-map-style="bright">Bright</button>
+              <button type="button" class="seg-btn" data-map-style="positron">Minimal</button>
               <button type="button" class="seg-btn" data-map-style="satellite">Satellite</button>
-              <button type="button" class="seg-btn" data-map-style="osm">OSM</button>
             </div>
-            <button type="button" class="btn-soft btn-xs hidden" id="mapProviderToggleBtn" title="Switch between Google Maps and Open Map">Open Map</button>
+            <button type="button" class="btn-soft btn-xs hidden" id="mapProviderToggleBtn" title="Switch between Google Maps and OpenFreeMap">OpenFreeMap</button>
             <button type="button" class="btn-soft btn-xs" id="mapRescanBtn" title="Scan existing HEIC, JPEG, MOV &amp; MP4 files for GPS">↻ Scan GPS</button>
             <button type="button" class="btn-soft btn-xs" id="mapFitBoundsBtn" title="Fit all photo locations">Fit All</button>
           </div>
         </div>
         <div class="map-stage" id="photoMapStage">
-          <div id="leafletMapCanvas" class="real-map-canvas"></div>
+          <div id="openFreeMapCanvas" class="real-map-canvas"></div>
+          <div id="leafletMapCanvas" class="real-map-canvas hidden"></div>
           <div id="googleMapCanvas" class="real-map-canvas hidden"></div>
           <div id="mapLoadingOverlay" class="map-loading-overlay hidden">
             <div class="inline-spinner"></div>
-            <span id="mapLoadingText">Loading interactive map…</span>
+            <span id="mapLoadingText">Loading OpenFreeMap…</span>
           </div>
         </div>
         <div id="mapPlacePills" class="map-place-pills"></div>
         <div id="mapSelectedHeader" class="map-selected-head hidden">
           <strong id="mapSelectedTitle">Location</strong>
           <div class="map-selected-actions">
-            <a id="mapOpenGoogleLink" class="btn-soft btn-xs" href="#" target="_blank" rel="noopener noreferrer">Open in Google Maps ↗</a>
+            <a id="mapOpenOsmLink" class="btn-soft btn-xs" href="#" target="_blank" rel="noopener noreferrer">OpenStreetMap ↗</a>
+            <a id="mapOpenGoogleLink" class="btn-soft btn-xs" href="#" target="_blank" rel="noopener noreferrer">Google Maps ↗</a>
             <button type="button" class="btn-soft btn-xs" id="mapClearPlaceBtn">Show All Mapped</button>
           </div>
         </div>
@@ -756,6 +759,6 @@
     </div>
   </footer>
 
-  <script src="/web/app.js?v=17" defer></script>
+  <script src="/web/app.js?v=18" defer></script>
 </body>
 </html>

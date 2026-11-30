@@ -781,6 +781,12 @@ function createPhotoController({ config }) {
           mapConfig: {
             googleMapsApiKey,
             defaultProvider: googleMapsApiKey ? 'google' : 'leaflet',
+            openFreeMap: true,
+            openFreeMapStyles: {
+              street: 'https://tiles.openfreemap.org/styles/liberty',
+              bright: 'https://tiles.openfreemap.org/styles/bright',
+              positron: 'https://tiles.openfreemap.org/styles/positron',
+            },
           },
           clusters,
           photos: geoPhotos.slice(0, 5000),

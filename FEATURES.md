@@ -91,8 +91,8 @@
 - **How it works:**
   - Zero-dependency binary EXIF/GPS parser ([exifGeoService.js](src/services/exifGeoService.js)) extracts coordinates, camera model, and timestamps from **JPEG, HEIC/HEIF/AVIF, MOV/MP4 (`©xyz` / `loci` / ISO 6709), PNG, WebP, and TIFF/DNG**, plus offline reverse-geocoding into place labels.
   - Automatically backfills legacy `hash-index.json` records on demand via `GET /api/photos/map` (or `?rescan=1`).
-  - Interactive Leaflet map (Carto Street / Dark / Esri Satellite / OpenStreetMap) with zoom-aware photo-thumbnail pin clustering, place filter pills, optional native Google Maps SDK (`GOOGLE_MAPS_API_KEY`), and 1-click "Open in Google Maps".
-- **Key files:** [src/services/exifGeoService.js](src/services/exifGeoService.js), [src/controllers/photoController.js](src/controllers/photoController.js), [src/views/web/app.js](src/views/web/app.js).
+  - **OpenFreeMap (`tiles.openfreemap.org`) Vector Map (default, 100% free & zero API keys):** Powered by MapLibre GL JS with smooth 60fps WebGL zooming, 3D buildings, compass/pitch & fullscreen controls, **Liberty**, **Bright**, **Minimal (Positron)**, and **Satellite (Esri)** styles, dark-mode vector adaptation (keeping photo pins full-color), zoom-aware photo-thumbnail pin clustering, place filter pills, 1-click **OpenStreetMap** & **Google Maps** links, automatic **Leaflet** fallback if WebGL is unavailable, and optional Google Maps toggle (`GOOGLE_MAPS_API_KEY`).
+- **Key files:** [src/services/exifGeoService.js](src/services/exifGeoService.js), [src/controllers/photoController.js](src/controllers/photoController.js), [src/views/web/app.js](src/views/web/app.js), [src/views/web/index.html](src/views/web/index.html), [src/views/web/styles.css](src/views/web/styles.css).
 
 ---
 
@@ -140,6 +140,7 @@
 
 ## Changelog
 
+- **2026-11-30:** Upgraded webpage Photo Map to **OpenFreeMap** (`tiles.openfreemap.org`) powered by MapLibre GL JS (free, open-source WebGL vector tiles with zero API keys): added **Liberty**, **Bright**, **Minimal (Positron)**, and **Satellite** styles, dark-mode vector filter (preserving full-color photo thumbnail pins), navigation/pitch/fullscreen controls, 1-click **OpenStreetMap** link, automatic **Leaflet** fallback for non-WebGL browsers, `mapConfig.openFreeMap` metadata, and PWA shell `photohub-shell-v18`.
 - **2026-11-29:** Added `GATEWAY_URL` (`AUTH_GATEWAY_URL`) support so a webpage hosted on a storage node (e.g. Windows GPU host) or standalone web host authenticates against your existing PhotoHub user backend and fetches each user's assigned storage node live (`/api/auth/config`, `/api/auth/exchange`, `/api/auth/resolve`, and `/api/web-node/*` with 30s resolution cache + zero-secret webpage host support), preserves saved `users.json` `assignedUrl` in `selectNodeForUser`, trusts `STORAGE_NODES` / `CORS_ALLOWED_ORIGINS` / RFC 8252 loopback OAuth callbacks, auto-checks node changes on tab focus (60s throttle), and bumps PWA shell cache to `photohub-shell-v17`.
 - **2026-11-29:** Implemented Backend + Webpage improvements:
   - **Backend:** Added 10-bit HDR / Dolby Vision / HLG → SDR Rec.709 `zscale`+`tonemap=hable` video proxy & poster tone-mapping (`probeVideoHdr` + automatic per-file fallback); added background legacy `.heic` → `.jpg` proxy migration & 360px SSD thumbnail pre-warming (`POST /api/admin/migrate-heic-proxies`, preserving iOS `proxyHashes` for dedup); added automated 6h + on-demand **Storage Hygiene** (`src/services/storageHygieneService.js`, `POST /api/admin/cleanup-hygiene`) cleaning stale `.tmp` files, orphan thumb-cache entries, and expired chunked sessions; upgraded `/admin` dashboard with `NVENC`/`HEIC`/`HDR ToneMap` capability badges, `legacyHeicProxyCount`, and 1-click migration & hygiene buttons.

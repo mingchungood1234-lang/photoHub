@@ -8,6 +8,10 @@ const crypto = require('crypto');
 const zlib = require('zlib');
 const { createApp } = require('../src/server');
 
+// Isolate automated tests from host `.env` external gateway routing so tests never call real production servers
+delete process.env.GATEWAY_URL;
+delete process.env.AUTH_GATEWAY_URL;
+
 async function startTestServer(extraOverrides = {}) {
   const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'photohub-test-'));
   const storageDir = path.join(tmpRoot, 'uploads');
@@ -5486,12 +5490,53 @@ test('54) Webpage with GATEWAY_URL fetches each user storage node from the exist
   assert.equal(alicePhotosViaWebOnly.photos.length, 1);
   assert.equal(alicePhotosViaWebOnly.photos[0].originalName, 'ALICE_ON_GPU2.PNG');
 
-  // 6. Verify webpage v17 uses gatewayUrl for Google OAuth start
+  // 6. Verify webpage v17+ uses gatewayUrl for Google OAuth start
   const [webHtml, webSw, webJs] = await Promise.all([
     fsp.readFile(path.join(__dirname, '..', 'src', 'views', 'web', 'index.html'), 'utf8'),
     fsp.readFile(path.join(__dirname, '..', 'src', 'views', 'web', 'sw.js'), 'utf8'),
     fsp.readFile(path.join(__dirname, '..', 'src', 'views', 'web', 'app.js'), 'utf8'),
   ]);
-  assert.ok(webHtml.includes('app.js?v=17') && webSw.includes('photohub-shell-v17'));
+  const jsVer54 = /app\.js\?v=(\d+)/.exec(webHtml);
+  const swVer54 = /photohub-shell-v(\d+)/.exec(webSw);
+  assert.ok(jsVer54 && Number(jsVer54[1]) >= 17 && swVer54 && Number(swVer54[1]) >= 17);
   assert.ok(webJs.includes('const authBase = state.serverConfig.gatewayUrl || window.location.origin'));
+});
+
+test('55) Webpage Photo Map uses OpenFreeMap (MapLibre GL JS vector tiles) with Liberty/Bright/Minimal/Satellite styles and Leaflet fallback', async (t) => {
+  const ctx = await startTestServer({
+    apiKey: 'ofm-test-key',
+    requireAuth: true,
+    rateLimitEnabled: false,
+  });
+  t.after(() => ctx.cleanup());
+
+  const mapRes = await ctx.request('/api/photos/map', {
+    headers: { Authorization: 'Bearer ofm-test-key' },
+  });
+  assert.equal(mapRes.status, 200);
+  const mapBody = await mapRes.json();
+  assert.equal(mapBody.success, true);
+  assert.equal(mapBody.mapConfig.openFreeMap, true);
+  assert.equal(mapBody.mapConfig.openFreeMapStyles.street, 'https://tiles.openfreemap.org/styles/liberty');
+  assert.equal(mapBody.mapConfig.openFreeMapStyles.bright, 'https://tiles.openfreemap.org/styles/bright');
+  assert.equal(mapBody.mapConfig.openFreeMapStyles.positron, 'https://tiles.openfreemap.org/styles/positron');
+
+  const [webHtml, webSw, webCss, webJs] = await Promise.all([
+    fsp.readFile(path.join(__dirname, '..', 'src', 'views', 'web', 'index.html'), 'utf8'),
+    fsp.readFile(path.join(__dirname, '..', 'src', 'views', 'web', 'sw.js'), 'utf8'),
+    fsp.readFile(path.join(__dirname, '..', 'src', 'views', 'web', 'styles.css'), 'utf8'),
+    fsp.readFile(path.join(__dirname, '..', 'src', 'views', 'web', 'app.js'), 'utf8'),
+  ]);
+
+  assert.ok(webHtml.includes('id="openFreeMapCanvas"'));
+  assert.ok(webHtml.includes('id="leafletMapCanvas"'), 'Leaflet fallback canvas should remain present');
+  assert.ok(webHtml.includes('id="mapOpenOsmLink"'));
+  assert.ok(webHtml.includes('data-map-style="bright"') && webHtml.includes('data-map-style="positron"'));
+  assert.ok(webHtml.includes('styles.css?v=18') && webHtml.includes('app.js?v=18'));
+  assert.ok(webSw.includes('photohub-shell-v18'));
+  assert.ok(webCss.includes('.maplibregl-map') && webCss.includes('#openFreeMapCanvas.is-dark-vector'));
+  assert.ok(webJs.includes('https://tiles.openfreemap.org/styles/liberty'));
+  assert.ok(webJs.includes('async function ensureMapLibreLoaded'));
+  assert.ok(webJs.includes('function applyOpenFreeMapStyle'));
+  assert.ok(webJs.includes('function getOpenStreetMapLink'));
 });

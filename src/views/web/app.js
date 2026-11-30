@@ -81,9 +81,9 @@
     mapData: null,
     selectedMapClusterId: null,
     selectedMapFilter: null,
-    mapProvider: 'leaflet', // 'leaflet' | 'google'
+    mapProvider: 'openfreemap', // 'openfreemap' | 'leaflet' | 'google'
     mapProviderUserChosen: false,
-    mapStyle: 'street', // 'street' | 'satellite' | 'osm'
+    mapStyle: 'street', // 'street' (Liberty) | 'bright' | 'positron' | 'satellite' | 'osm'
     mapHasFittedOnce: false,
     cleanupReport: null,
     cleanupTab: 'similar',
@@ -3341,8 +3341,61 @@
     }
   }
 
-  // ==================== PHOTO MAP & LOCATION SEARCH (LEAFLET + OPTIONAL GOOGLE MAPS) ====================
+  // ==================== PHOTO MAP & LOCATION SEARCH (OPENFREEMAP + LEAFLET FALLBACK + OPTIONAL GOOGLE MAPS) ====================
+  const OPENFREEMAP_STYLES = {
+    street: 'https://tiles.openfreemap.org/styles/liberty',
+    bright: 'https://tiles.openfreemap.org/styles/bright',
+    positron: 'https://tiles.openfreemap.org/styles/positron',
+  };
+
+  function buildOpenFreeMapSatelliteStyle() {
+    return {
+      version: 8,
+      sources: {
+        esriImagery: {
+          type: 'raster',
+          tiles: [
+            'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+          ],
+          tileSize: 256,
+          maxzoom: 19,
+          attribution: 'Imagery © Esri',
+        },
+        esriLabels: {
+          type: 'raster',
+          tiles: [
+            'https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',
+          ],
+          tileSize: 256,
+          maxzoom: 19,
+        },
+      },
+      layers: [
+        { id: 'esri-imagery', type: 'raster', source: 'esriImagery' },
+        { id: 'esri-labels', type: 'raster', source: 'esriLabels', paint: { 'raster-opacity': 0.9 } },
+      ],
+    };
+  }
+
+  function resolveOpenFreeMapStyleSpec() {
+    if (state.mapStyle === 'satellite') {
+      return buildOpenFreeMapSatelliteStyle();
+    }
+    const serverStyles = state.mapData?.mapConfig?.openFreeMapStyles || {};
+    if (state.mapStyle === 'bright') {
+      return serverStyles.bright || OPENFREEMAP_STYLES.bright;
+    }
+    if (state.mapStyle === 'positron') {
+      return serverStyles.positron || OPENFREEMAP_STYLES.positron;
+    }
+    return serverStyles.street || OPENFREEMAP_STYLES.street;
+  }
+
   const mapRuntime = {
+    mapLibreLoadPromise: null,
+    openFreeMap: null,
+    openFreeMarkers: [],
+    openFreeStyleKey: null,
     leafletLoadPromise: null,
     leafletMap: null,
     leafletBaseLayer: null,
@@ -3355,6 +3408,12 @@
 
   function getGoogleMapsLink(lat, lng) {
     return `https://www.google.com/maps?q=${encodeURIComponent(`${Number(lat).toFixed(6)},${Number(lng).toFixed(6)}`)}`;
+  }
+
+  function getOpenStreetMapLink(lat, lng) {
+    const la = Number(lat).toFixed(6);
+    const ln = Number(lng).toFixed(6);
+    return `https://www.openstreetmap.org/?mlat=${encodeURIComponent(la)}&mlon=${encodeURIComponent(ln)}#map=15/${la}/${ln}`;
   }
 
   function setMapLoading(visible, message = 'Loading interactive map…') {
@@ -3407,6 +3466,41 @@
       };
       document.head.appendChild(script);
     });
+  }
+
+  async function ensureMapLibreLoaded() {
+    if (window.maplibregl && typeof window.maplibregl.Map === 'function') {
+      return window.maplibregl;
+    }
+    if (mapRuntime.mapLibreLoadPromise) return mapRuntime.mapLibreLoadPromise;
+
+    mapRuntime.mapLibreLoadPromise = (async () => {
+      const cdns = [
+        {
+          css: 'https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css',
+          js: 'https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js',
+        },
+        {
+          css: 'https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.css',
+          js: 'https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js',
+        },
+      ];
+      let lastErr = null;
+      for (const cdn of cdns) {
+        try {
+          await injectCssOnce('photohub-maplibre-css', cdn.css);
+          await injectScriptOnce('photohub-maplibre-js', cdn.js);
+          if (window.maplibregl && typeof window.maplibregl.Map === 'function') {
+            return window.maplibregl;
+          }
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      mapRuntime.mapLibreLoadPromise = null;
+      throw lastErr || new Error('Could not load OpenFreeMap (MapLibre GL)');
+    })();
+    return mapRuntime.mapLibreLoadPromise;
   }
 
   async function ensureLeafletLoaded() {
@@ -3471,6 +3565,16 @@
   }
 
   function clearActiveMapMarkers() {
+    if (Array.isArray(mapRuntime.openFreeMarkers) && mapRuntime.openFreeMarkers.length > 0) {
+      for (const m of mapRuntime.openFreeMarkers) {
+        try {
+          m.remove();
+        } catch {
+          // ignore
+        }
+      }
+      mapRuntime.openFreeMarkers = [];
+    }
     if (mapRuntime.leafletMarkersLayer) {
       mapRuntime.leafletMarkersLayer.clearLayers();
     }
@@ -3484,6 +3588,22 @@
       }
       mapRuntime.googleOverlays = [];
     }
+  }
+
+  function updateOpenFreeMapDarkClass() {
+    const el = $('openFreeMapCanvas');
+    if (!el) return;
+    el.classList.toggle('is-dark-vector', state.mapStyle !== 'satellite');
+  }
+
+  function applyOpenFreeMapStyle() {
+    const map = mapRuntime.openFreeMap;
+    updateOpenFreeMapDarkClass();
+    if (!map) return;
+    const styleKey = state.mapStyle || 'street';
+    if (mapRuntime.openFreeStyleKey === styleKey) return;
+    mapRuntime.openFreeStyleKey = styleKey;
+    map.setStyle(resolveOpenFreeMapStyleSpec());
   }
 
   function applyLeafletBaseLayer() {
@@ -3507,10 +3627,19 @@
         { maxZoom: 19, opacity: 0.9 }
       );
       nextLayer = L.layerGroup([imagery, labels]);
-    } else if (state.mapStyle === 'osm') {
+    } else if (state.mapStyle === 'bright' || state.mapStyle === 'osm') {
       nextLayer = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
         maxZoom: 19,
         attribution: '© OpenStreetMap contributors',
+      });
+    } else if (state.mapStyle === 'positron') {
+      const tileUrl = isDark
+        ? 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png'
+        : 'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png';
+      nextLayer = L.tileLayer(tileUrl, {
+        subdomains: 'abcd',
+        maxZoom: 19,
+        attribution: '© OpenStreetMap · © CARTO',
       });
     } else {
       const tileUrl = isDark
@@ -3532,14 +3661,15 @@
     const typeId =
       state.mapStyle === 'satellite'
         ? 'hybrid'
-        : state.mapStyle === 'osm'
+        : state.mapStyle === 'positron' || state.mapStyle === 'osm'
           ? 'terrain'
           : 'roadmap';
     gmap.setMapTypeId(typeId);
   }
 
   function syncMapTheme() {
-    if (mapRuntime.leafletMap && state.mapStyle === 'street') {
+    updateOpenFreeMapDarkClass();
+    if (mapRuntime.leafletMap && (state.mapStyle === 'street' || state.mapStyle === 'positron')) {
       applyLeafletBaseLayer();
     }
   }
@@ -3681,6 +3811,8 @@
     if (state.mapProvider === 'google' && mapRuntime.googleMap) {
       mapRuntime.googleMap.panTo({ lat, lng });
       mapRuntime.googleMap.setZoom(zoom);
+    } else if (state.mapProvider === 'openfreemap' && mapRuntime.openFreeMap) {
+      mapRuntime.openFreeMap.flyTo({ center: [lng, lat], zoom, duration: 500 });
     } else if (mapRuntime.leafletMap) {
       mapRuntime.leafletMap.flyTo([lat, lng], zoom, { duration: 0.45 });
     }
@@ -3694,6 +3826,8 @@
       if (state.mapProvider === 'google' && mapRuntime.googleMap) {
         mapRuntime.googleMap.setCenter({ lat: 20, lng: 0 });
         mapRuntime.googleMap.setZoom(2);
+      } else if (state.mapProvider === 'openfreemap' && mapRuntime.openFreeMap) {
+        mapRuntime.openFreeMap.jumpTo({ center: [0, 20], zoom: 1.8 });
       } else if (mapRuntime.leafletMap) {
         mapRuntime.leafletMap.setView([20, 0], 2);
       }
@@ -3708,6 +3842,10 @@
       const bounds = new window.google.maps.LatLngBounds();
       for (const p of valid) bounds.extend({ lat: p.gpsLat, lng: p.gpsLng });
       mapRuntime.googleMap.fitBounds(bounds, 56);
+    } else if (state.mapProvider === 'openfreemap' && mapRuntime.openFreeMap && window.maplibregl) {
+      const bounds = new window.maplibregl.LngLatBounds();
+      for (const p of valid) bounds.extend([p.gpsLng, p.gpsLat]);
+      mapRuntime.openFreeMap.fitBounds(bounds, { padding: 56, maxZoom: 15, duration: 480 });
     } else if (mapRuntime.leafletMap && window.L) {
       const bounds = window.L.latLngBounds(valid.map((p) => [p.gpsLat, p.gpsLng]));
       mapRuntime.leafletMap.fitBounds(bounds, { padding: [52, 52], maxZoom: 15 });
@@ -3771,6 +3909,29 @@
       return;
     }
 
+    if (state.mapProvider === 'openfreemap' && mapRuntime.openFreeMap && window.maplibregl) {
+      const zoom = mapRuntime.openFreeMap.getZoom() || 2;
+      const clusters = buildZoomClusters(photos, zoom);
+      for (const c of clusters) {
+        const isActive = Boolean(
+          state.selectedMapFilter && state.selectedMapFilter.id === c.id
+        );
+        const pinNode = createPinDomNode(c, isActive);
+        pinNode.addEventListener('click', (e) => {
+          e.stopPropagation();
+          handleVisualPinClick(c, mapRuntime.openFreeMap.getZoom() || 2);
+        });
+        const marker = new window.maplibregl.Marker({
+          element: pinNode,
+          anchor: 'bottom',
+        })
+          .setLngLat([c.lng, c.lat])
+          .addTo(mapRuntime.openFreeMap);
+        mapRuntime.openFreeMarkers.push(marker);
+      }
+      return;
+    }
+
     if (mapRuntime.leafletMap && mapRuntime.leafletMarkersLayer && window.L) {
       const L = window.L;
       const zoom = mapRuntime.leafletMap.getZoom() || 2;
@@ -3807,12 +3968,24 @@
     header.classList.toggle('hidden', !sel);
     if (!sel) return;
     $('mapSelectedTitle').textContent = `📍 ${sel.label} · ${sel.count} photo(s)`;
+    const osmLink = $('mapOpenOsmLink');
     const gLink = $('mapOpenGoogleLink');
-    if (gLink && typeof sel.lat === 'number' && typeof sel.lng === 'number') {
-      gLink.href = getGoogleMapsLink(sel.lat, sel.lng);
-      gLink.classList.remove('hidden');
-    } else if (gLink) {
-      gLink.classList.add('hidden');
+    const hasCoords = typeof sel.lat === 'number' && typeof sel.lng === 'number';
+    if (osmLink) {
+      if (hasCoords) {
+        osmLink.href = getOpenStreetMapLink(sel.lat, sel.lng);
+        osmLink.classList.remove('hidden');
+      } else {
+        osmLink.classList.add('hidden');
+      }
+    }
+    if (gLink) {
+      if (hasCoords) {
+        gLink.href = getGoogleMapsLink(sel.lat, sel.lng);
+        gLink.classList.remove('hidden');
+      } else {
+        gLink.classList.add('hidden');
+      }
     }
   }
 
@@ -3822,11 +3995,20 @@
     if (toggleBtn) {
       toggleBtn.classList.toggle('hidden', !googleKey);
       toggleBtn.textContent =
-        state.mapProvider === 'google' ? 'Use Open Map' : 'Use Google Maps';
+        state.mapProvider === 'google' ? 'Use OpenFreeMap' : 'Use Google Maps';
     }
-    const osmBtn = document.querySelector('#mapStyleControl [data-map-style="osm"]');
-    if (osmBtn) {
-      osmBtn.textContent = state.mapProvider === 'google' ? 'Terrain' : 'OSM';
+    const streetBtn = document.querySelector('#mapStyleControl [data-map-style="street"]');
+    const brightBtn = document.querySelector('#mapStyleControl [data-map-style="bright"]');
+    const positronBtn = document.querySelector('#mapStyleControl [data-map-style="positron"]');
+    if (streetBtn) {
+      streetBtn.textContent = state.mapProvider === 'openfreemap' ? 'Liberty' : 'Street';
+    }
+    if (brightBtn) {
+      brightBtn.textContent = state.mapProvider === 'openfreemap' ? 'Bright' : 'OSM';
+      brightBtn.classList.toggle('hidden', state.mapProvider === 'google');
+    }
+    if (positronBtn) {
+      positronBtn.textContent = state.mapProvider === 'google' ? 'Terrain' : 'Minimal';
     }
     document.querySelectorAll('#mapStyleControl .seg-btn').forEach((b) => {
       b.classList.toggle('is-active', b.dataset.mapStyle === state.mapStyle);
@@ -3881,25 +4063,31 @@
 
   async function initAndRenderInteractiveMap({ fitBounds = false } = {}) {
     if (state.filterMedia !== 'map') return;
+    const ofmEl = $('openFreeMapCanvas');
     const leafletEl = $('leafletMapCanvas');
     const googleEl = $('googleMapCanvas');
     if (!leafletEl || !googleEl) return;
 
     const googleKey = state.mapData?.mapConfig?.googleMapsApiKey || null;
     if (!state.mapProviderUserChosen) {
-      state.mapProvider = googleKey ? 'google' : 'leaflet';
+      state.mapProvider = googleKey ? 'google' : 'openfreemap';
     }
     if (state.mapProvider === 'google' && !googleKey) {
-      state.mapProvider = 'leaflet';
+      state.mapProvider = 'openfreemap';
     }
     updateMapControlLabels();
 
     setMapLoading(
       true,
-      state.mapProvider === 'google' ? 'Loading Google Maps…' : 'Loading interactive map…'
+      state.mapProvider === 'google'
+        ? 'Loading Google Maps…'
+        : state.mapProvider === 'openfreemap'
+          ? 'Loading OpenFreeMap…'
+          : 'Loading interactive map…'
     );
 
     if (state.mapProvider === 'google' && googleKey) {
+      if (ofmEl) ofmEl.classList.add('hidden');
       leafletEl.classList.add('hidden');
       googleEl.classList.remove('hidden');
       try {
@@ -3927,14 +4115,73 @@
         renderMapMarkers();
         return;
       } catch (err) {
-        console.warn('[PhotoMap] Google Maps failed, falling back to Leaflet:', err);
-        state.mapProvider = 'leaflet';
+        console.warn('[PhotoMap] Google Maps failed, falling back to OpenFreeMap:', err);
+        state.mapProvider = 'openfreemap';
         updateMapControlLabels();
-        showToast('Google Maps unavailable — switched to built-in Open Map.', 'amber');
+        showToast('Google Maps unavailable — switched to OpenFreeMap.', 'amber');
       }
     }
 
-    // Default / Fallback: Leaflet with Carto Voyager / Dark Matter / Esri Satellite / OpenStreetMap
+    // Primary free open-source vector map: OpenFreeMap (tiles.openfreemap.org) powered by MapLibre GL JS
+    if (state.mapProvider === 'openfreemap' && ofmEl) {
+      googleEl.classList.add('hidden');
+      leafletEl.classList.add('hidden');
+      ofmEl.classList.remove('hidden');
+      try {
+        const maplibregl = await ensureMapLibreLoaded();
+        if (!mapRuntime.openFreeMap) {
+          const initialStyleKey = state.mapStyle || 'street';
+          mapRuntime.openFreeStyleKey = initialStyleKey;
+          updateOpenFreeMapDarkClass();
+          mapRuntime.openFreeMap = new maplibregl.Map({
+            container: ofmEl,
+            style: resolveOpenFreeMapStyleSpec(),
+            center: [0, 20],
+            zoom: 1.8,
+            minZoom: 1,
+            maxZoom: 19,
+            attributionControl: true,
+          });
+          mapRuntime.openFreeMap.addControl(
+            new maplibregl.NavigationControl({ visualizePitch: true }),
+            'top-right'
+          );
+          if (typeof maplibregl.FullscreenControl === 'function') {
+            mapRuntime.openFreeMap.addControl(new maplibregl.FullscreenControl(), 'top-right');
+          }
+          mapRuntime.openFreeMap.on('zoomend', () => {
+            renderMapMarkers();
+          });
+        } else {
+          applyOpenFreeMapStyle();
+        }
+        setMapLoading(false);
+
+        const refreshOfmView = () => {
+          if (!mapRuntime.openFreeMap) return;
+          mapRuntime.openFreeMap.resize();
+          if (fitBounds || !state.mapHasFittedOnce) {
+            state.mapHasFittedOnce = true;
+            fitMapToCoords(getActiveMapPhotos());
+          }
+          renderMapMarkers();
+        };
+        requestAnimationFrame(refreshOfmView);
+        setTimeout(() => {
+          if (mapRuntime.openFreeMap && state.filterMedia === 'map') {
+            mapRuntime.openFreeMap.resize();
+          }
+        }, 180);
+        return;
+      } catch (err) {
+        console.warn('[PhotoMap] OpenFreeMap/MapLibre unavailable, falling back to Leaflet:', err);
+        state.mapProvider = 'leaflet';
+        updateMapControlLabels();
+      }
+    }
+
+    // Automatic non-WebGL / CDN fallback: Leaflet with Carto Voyager / Dark Matter / Esri Satellite / OpenStreetMap
+    if (ofmEl) ofmEl.classList.add('hidden');
     googleEl.classList.add('hidden');
     leafletEl.classList.remove('hidden');
     try {
@@ -5971,6 +6218,8 @@
         updateMapControlLabels();
         if (state.mapProvider === 'google') {
           applyGoogleMapStyle();
+        } else if (state.mapProvider === 'openfreemap') {
+          applyOpenFreeMapStyle();
         } else {
           applyLeafletBaseLayer();
         }
@@ -5978,7 +6227,7 @@
     });
     $('mapProviderToggleBtn').addEventListener('click', () => {
       state.mapProviderUserChosen = true;
-      state.mapProvider = state.mapProvider === 'google' ? 'leaflet' : 'google';
+      state.mapProvider = state.mapProvider === 'google' ? 'openfreemap' : 'google';
       initAndRenderInteractiveMap({ fitBounds: true });
     });
     $('mapRescanBtn').addEventListener('click', () => {
