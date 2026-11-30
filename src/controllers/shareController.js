@@ -120,7 +120,10 @@ function createShareController({ config, shareStore, contextService, albumStore 
       });
       clearTimeout(timeoutId);
       res.status(upstreamRes.status);
+      const upstreamEnc = String(upstreamRes.headers.get('content-encoding') || '').trim().toLowerCase();
+      const bodyWasDecompressed = Boolean(upstreamEnc && upstreamEnc !== 'identity');
       for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'content-disposition', 'cache-control']) {
+        if (h === 'content-length' && bodyWasDecompressed) continue;
         const val = upstreamRes.headers.get(h);
         if (val !== null) res.setHeader(h, val);
       }

@@ -5490,6 +5490,34 @@ test('54) Webpage with GATEWAY_URL fetches each user storage node from the exist
   assert.equal(alicePhotosViaWebOnly.photos.length, 1);
   assert.equal(alicePhotosViaWebOnly.photos[0].originalName, 'ALICE_ON_GPU2.PNG');
 
+  // 5b. Regression check: large gzipped JSON (>1 KB) via `/api/web-node/photos/map` MUST NOT truncate!
+  const aliceFolderCtx = gpuApp.locals.folderContexts.get('google_alice_fbee8c56');
+  assert.ok(aliceFolderCtx, 'Expected Alice folder context on gpu2');
+  for (let i = 0; i < 20; i += 1) {
+    const fakeHash = crypto.createHash('sha256').update(`map-gzip-${i}`).digest('hex');
+    aliceFolderCtx.hashIndex.records.set(fakeHash, {
+      hash: fakeHash,
+      diskHash: fakeHash,
+      relativePath: `2026/2026-11-30/IMG_MAP_${i}.JPG`,
+      originalName: `IMG_MAP_${i}_LONG_NAME_TO_TRIGGER_GZIP_COMPRESSION.JPG`,
+      size: 12345,
+      photoDate: '2026-11-30',
+      takenAt: '2026-11-30T10:00:00.000Z',
+      uploadedAt: '2026-11-30T10:00:00.000Z',
+      gpsLat: 3.139 + i * 0.001,
+      gpsLng: 101.6869 + i * 0.001,
+      locationLabel: 'Kuala Lumpur, Malaysia',
+    });
+  }
+  aliceFolderCtx.hashIndex._markDirty();
+  const mapViaProxyRes = await fetch(`${webOnlyBaseUrl}/api/web-node/photos/map`, {
+    headers: { Authorization: `Bearer ${aliceToken}`, 'Accept-Encoding': 'gzip' },
+  });
+  assert.equal(mapViaProxyRes.status, 200);
+  const mapViaProxyBody = await mapViaProxyRes.json();
+  assert.equal(mapViaProxyBody.success, true);
+  assert.ok(mapViaProxyBody.geoTaggedCount >= 20, 'Gzipped /api/web-node/photos/map JSON must parse completely without truncation');
+
   // 6. Verify webpage v17+ uses gatewayUrl for Google OAuth start
   const [webHtml, webSw, webJs] = await Promise.all([
     fsp.readFile(path.join(__dirname, '..', 'src', 'views', 'web', 'index.html'), 'utf8'),

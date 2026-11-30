@@ -646,6 +646,10 @@ async function createApp(configOverrides = {}) {
     try {
       const upstreamRes = await fetch(upstreamUrl, fetchOpts);
       res.status(upstreamRes.status);
+      // Node's fetch (undici) transparently decompresses gzip/br/deflate response bodies,
+      // so forwarding the upstream compressed Content-Length would truncate decompressed JSON!
+      const upstreamContentEncoding = String(upstreamRes.headers.get('content-encoding') || '').trim().toLowerCase();
+      const bodyWasDecompressed = Boolean(upstreamContentEncoding && upstreamContentEncoding !== 'identity');
       const passthroughHeaders = [
         'content-type',
         'content-length',
@@ -662,6 +666,7 @@ async function createApp(configOverrides = {}) {
         'retry-after',
       ];
       for (const h of passthroughHeaders) {
+        if (h === 'content-length' && bodyWasDecompressed) continue;
         const val = upstreamRes.headers.get(h);
         if (val !== null) res.setHeader(h, val);
       }
