@@ -12,7 +12,10 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.CertificatePinner
 import okhttp3.ConnectionPool
@@ -38,6 +41,7 @@ import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
@@ -475,6 +479,44 @@ class PhotoHubApiClient(
         merged
     }
 
+    private fun chunkResumePrefs() =
+        context.applicationContext.getSharedPreferences(CHUNK_RESUME_PREFS, Context.MODE_PRIVATE)
+
+    private fun loadChunkResumeId(key: String): String? =
+        chunkResumePrefs().getString(key, null)?.takeIf { it.isNotBlank() }
+
+    private fun saveChunkResumeId(key: String, uploadId: String?) {
+        val prefs = chunkResumePrefs()
+        val editor = prefs.edit()
+        if (uploadId.isNullOrBlank()) {
+            editor.remove(key)
+        } else {
+            if (prefs.all.size > 64) {
+                editor.clear()
+            }
+            editor.putString(key, uploadId)
+        }
+        editor.apply()
+    }
+
+    private fun readFileSlice(file: File, offset: Long, length: Int): ByteArray {
+        val buf = ByteArray(length)
+        RandomAccessFile(file, "r").use { raf ->
+            raf.seek(offset)
+            raf.readFully(buf, 0, length)
+        }
+        return buf
+    }
+
+    private fun sha256Hex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        val sb = StringBuilder(digest.size * 2)
+        for (b in digest) {
+            sb.append(String.format(Locale.US, "%02x", b))
+        }
+        return sb.toString()
+    }
+
     suspend fun uploadMasterDirect(
         file: File,
         filename: String,
@@ -483,6 +525,26 @@ class PhotoHubApiClient(
         expectedSha256: String,
         onProgress: ((Double) -> Unit)? = null
     ): UploadConfirmResponse = withContext(Dispatchers.IO) {
+        val fileSize = file.length()
+        if (fileSize >= CHUNKED_UPLOAD_THRESHOLD_BYTES) {
+            try {
+                return@withContext uploadMasterChunked(
+                    file = file,
+                    fileSize = fileSize,
+                    filename = filename,
+                    mimeType = mimeType,
+                    createdAtMs = createdAtMs,
+                    expectedSha256 = expectedSha256,
+                    onProgress = onProgress
+                )
+            } catch (apiErr: ApiHttpException) {
+                // Gracefully fall back to single-stream POST /api/upload only if an older server lacks chunked endpoints
+                if (apiErr.statusCode != 404 && apiErr.statusCode != 501) {
+                    throw apiErr
+                }
+            }
+        }
+
         val encodedName = URLEncoder.encode(filename, "UTF-8").replace("+", "%20")
         val builder = Request.Builder()
             .url(makeUrl("/api/upload"))
@@ -505,6 +567,179 @@ class PhotoHubApiClient(
             if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
             val parsed = parseUploadConfirm(JSONObject(text))
             ensureChecksumConfirmed(parsed, expectedSha256)
+            parsed
+        }
+    }
+
+    /**
+     * Resumable 5 MB chunked uploader (`/api/upload/chunked/init|part/:idx|complete`) for large 4K videos & RAWs.
+     * Survives reverse-proxy timeouts, Cloudflare 100 MB caps, and brief Wi-Fi/5G drops without restarting from 0%.
+     */
+    suspend fun uploadMasterChunked(
+        file: File,
+        fileSize: Long,
+        filename: String,
+        mimeType: String,
+        createdAtMs: Long?,
+        expectedSha256: String,
+        onProgress: ((Double) -> Unit)? = null
+    ): UploadConfirmResponse = withContext(Dispatchers.IO) {
+        val resumeKey = "$filename|$fileSize|${expectedSha256.lowercase(Locale.US)}"
+        val savedUploadId = loadChunkResumeId(resumeKey)
+
+        // 1. Initialize or resume chunked upload session
+        val initPayload = JSONObject().apply {
+            put("fileName", filename)
+            put("mimeType", mimeType)
+            put("fileSize", fileSize)
+            put("chunkSize", CHUNKED_UPLOAD_PART_BYTES)
+            put("expectedHash", expectedSha256)
+            put("strictChecksum", true)
+            if (createdAtMs != null && createdAtMs > 0L) {
+                put("createdAt", DateTimeFormatter.ISO_INSTANT.format(Instant.ofEpochMilli(createdAtMs)))
+            }
+            if (!savedUploadId.isNullOrBlank()) {
+                put("resumeUploadId", savedUploadId)
+            }
+        }
+        val initReq = Request.Builder()
+            .url(makeUrl("/api/upload/chunked/init"))
+            .applyAuth()
+            .post(initPayload.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
+            .build()
+
+        val initJson = client.newCall(initReq).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
+            JSONObject(text)
+        }
+        if (!initJson.optBoolean("success", false)) {
+            throw ApiHttpException(500, initJson.optString("error", "Chunked upload init failed"))
+        }
+
+        if (initJson.optBoolean("alreadyExists", false)) {
+            saveChunkResumeId(resumeKey, null)
+            onProgress?.invoke(1.0)
+            val existing = parseUploadConfirm(initJson)
+            ensureChecksumConfirmed(existing, expectedSha256)
+            return@withContext existing
+        }
+
+        val uploadId = initJson.optString("uploadId").takeIf { it.isNotBlank() }
+            ?: throw IOException("Server did not return uploadId for chunked upload")
+        val chunkSize = initJson.optInt("chunkSize", CHUNKED_UPLOAD_PART_BYTES).coerceAtLeast(256 * 1024)
+        val totalChunks = initJson.optInt("totalChunks", 0)
+        if (totalChunks <= 0) throw IOException("Invalid totalChunks returned by server")
+
+        saveChunkResumeId(resumeKey, uploadId)
+
+        val uploadedSet = HashSet<Int>()
+        val uploadedArr = initJson.optJSONArray("uploadedChunks")
+        if (uploadedArr != null) {
+            for (i in 0 until uploadedArr.length()) {
+                uploadedSet.add(uploadedArr.optInt(i, -1))
+            }
+        }
+
+        var initialDone = 0L
+        val pendingIndices = ArrayList<Int>(totalChunks)
+        for (idx in 0 until totalChunks) {
+            val start = idx.toLong() * chunkSize.toLong()
+            val end = minOf(fileSize, start + chunkSize.toLong())
+            if (uploadedSet.contains(idx)) {
+                initialDone += (end - start)
+            } else {
+                pendingIndices.add(idx)
+            }
+        }
+
+        val completedBytes = AtomicLong(initialDone)
+        if (initialDone > 0L && fileSize > 0L) {
+            onProgress?.invoke((initialDone.toDouble() / fileSize.toDouble()).coerceIn(0.0, 0.99))
+        }
+
+        // 2. Upload remaining 5 MB parts (2 parallel workers, per-part SHA-256 + retry/backoff)
+        val encodedUploadId = URLEncoder.encode(uploadId, "UTF-8").replace("+", "%20")
+        val partSemaphore = Semaphore(2)
+        val octetMediaType = "application/octet-stream".toMediaTypeOrNull()
+
+        coroutineScope {
+            pendingIndices.map { idx ->
+                async(Dispatchers.IO) {
+                    partSemaphore.withPermit {
+                        ensureActive()
+                        val offset = idx.toLong() * chunkSize.toLong()
+                        val length = minOf(chunkSize.toLong(), fileSize - offset).toInt()
+                        val slice = readFileSlice(file, offset, length)
+                        val chunkSha = sha256Hex(slice)
+                        val partUrl = makeUrl("/api/upload/chunked/$encodedUploadId/part/$idx")
+
+                        var lastError: Throwable? = null
+                        for (attempt in 0 until 4) {
+                            ensureActive()
+                            val partReq = Request.Builder()
+                                .url(partUrl)
+                                .applyAuth()
+                                .header("X-Chunk-Sha256", chunkSha)
+                                .put(slice.toRequestBody(octetMediaType))
+                                .build()
+                            try {
+                                client.newCall(partReq).execute().use { resp ->
+                                    val bodyText = resp.body?.string().orEmpty()
+                                    if ((resp.code == 429 || resp.code == 502 || resp.code == 503) && attempt < 3) {
+                                        val retrySec = resp.header("Retry-After")?.toDoubleOrNull()
+                                            ?: ((attempt + 1) * 1.5)
+                                        delay((retrySec.coerceIn(0.8, 20.0) * 1000.0).toLong())
+                                        return@use
+                                    }
+                                    if (!resp.isSuccessful) {
+                                        throw ApiHttpException(resp.code, parseErrorMessage(resp.code, bodyText))
+                                    }
+                                    val done = completedBytes.addAndGet(length.toLong())
+                                    if (fileSize > 0L) {
+                                        onProgress?.invoke((done.toDouble() / fileSize.toDouble()).coerceIn(0.0, 0.99))
+                                    }
+                                    return@withPermit
+                                }
+                            } catch (apiErr: ApiHttpException) {
+                                if (apiErr.statusCode == 507 ||
+                                    (apiErr.statusCode in 400..499 && apiErr.statusCode != 429 && apiErr.statusCode != 408)
+                                ) {
+                                    throw apiErr
+                                }
+                                lastError = apiErr
+                                if (attempt < 3) delay(((attempt + 1) * 1200L))
+                            } catch (t: Throwable) {
+                                if (t is kotlinx.coroutines.CancellationException) throw t
+                                lastError = t
+                                if (attempt < 3) delay(((attempt + 1) * 1200L))
+                            }
+                        }
+                        throw lastError ?: IOException("Chunk $idx upload failed")
+                    }
+                }
+            }.awaitAll()
+        }
+
+        // 3. Finalize & verify full-file SHA-256 on server
+        val completePayload = JSONObject().apply {
+            put("expectedHash", expectedSha256)
+            put("strictChecksum", true)
+        }
+        val completeReq = Request.Builder()
+            .url(makeUrl("/api/upload/chunked/$encodedUploadId/complete"))
+            .applyAuth()
+            .header("X-Upload-Source", "chunked-android")
+            .post(completePayload.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
+            .build()
+
+        client.newCall(completeReq).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
+            val parsed = parseUploadConfirm(JSONObject(text))
+            ensureChecksumConfirmed(parsed, expectedSha256)
+            saveChunkResumeId(resumeKey, null)
+            onProgress?.invoke(1.0)
             parsed
         }
     }
@@ -787,13 +1022,17 @@ class PhotoHubApiClient(
         }
     }
 
-    suspend fun downloadPhotoPreviewData(hash: String): ByteArray = withContext(Dispatchers.IO) {
-        val req = Request.Builder()
-            .url(makeUrl("/api/photo/$hash/preview"))
+    suspend fun downloadPhotoPreviewData(hash: String, size: String? = null): ByteArray = withContext(Dispatchers.IO) {
+        val query = if (size == "thumb") "?size=thumb" else ""
+        val builder = Request.Builder()
+            .url(makeUrl("/api/photo/$hash/preview$query"))
             .get()
             .applyAuth()
-            .build()
-        client.newCall(req).execute().use { resp ->
+        if (size == "thumb") {
+            // Request compact 360px SSD-cached WebP (Android BitmapFactory decodes WebP natively) with JPEG fallback
+            builder.header("Accept", "image/webp,image/jpeg,image/*;q=0.8")
+        }
+        client.newCall(builder.build()).execute().use { resp ->
             if (!resp.isSuccessful) {
                 val errText = resp.body?.string().orEmpty()
                 throw ApiHttpException(resp.code, parseErrorMessage(resp.code, errText))
@@ -1649,5 +1888,11 @@ class PhotoHubApiClient(
                 ?: "Server hash (${serverHash ?: "null"}) did not match local master (${expectedSha256.take(12)}…)"
             throw IOException(detail)
         }
+    }
+
+    companion object {
+        private const val CHUNK_RESUME_PREFS = "photohub_android_chunked_resume_v1"
+        private const val CHUNKED_UPLOAD_THRESHOLD_BYTES = 16L * 1024L * 1024L
+        private const val CHUNKED_UPLOAD_PART_BYTES = 5 * 1024 * 1024
     }
 }

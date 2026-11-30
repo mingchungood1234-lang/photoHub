@@ -2535,29 +2535,25 @@ private struct ServerThumbnailCell: View {
             return
         }
 
-        // Un-proxied videos have no server image preview yet.
-        if photo.isVideo && photo.needsProxy {
-            loadFailed = true
-            return
-        }
-
-        // 3. On-demand server preview fallback (bounded network concurrency for cloud-only items)
+        // 3. On-demand 360px SSD micro-thumbnail fallback (fast ~15 KB WebP/JPEG from server cache,
+        //    including 1-frame poster extraction for newly uploaded videos; keeps LocalProxyStore full-res for Lightbox)
         await CloudThumbnailNetworkLimiter.semaphore.acquire()
         if Task.isCancelled {
             await CloudThumbnailNetworkLimiter.semaphore.release()
             return
         }
-        let rawData: Data? = try? await PhotoHubAPIClient(settings: settings).downloadPhotoPreviewData(hash: targetHash)
+        let rawData: Data? = try? await PhotoHubAPIClient(settings: settings).downloadPhotoPreviewData(
+            hash: targetHash,
+            size: "thumb"
+        )
         await CloudThumbnailNetworkLimiter.semaphore.release()
         guard !Task.isCancelled else { return }
 
         if let rawData {
             let thumb: UIImage? = await Task.detached(priority: .utility) {
-                guard !Task.isCancelled,
-                      let (_, smallData) = LocalProxyStore.shared.cacheDownloadedPreview(rawData, forHash: targetHash) else {
-                    return nil
-                }
-                return ThumbnailMemoryCache.decodeGridThumbnail(from: smallData, maxPixelSize: 280)
+                guard !Task.isCancelled else { return nil }
+                return ThumbnailMemoryCache.decodeGridThumbnail(from: rawData, maxPixelSize: 360)
+                    ?? UIImage(data: rawData)
             }.value
             guard !Task.isCancelled else { return }
             if let thumb {

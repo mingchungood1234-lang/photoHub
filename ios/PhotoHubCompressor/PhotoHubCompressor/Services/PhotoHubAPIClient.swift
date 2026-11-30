@@ -946,10 +946,15 @@ final class PhotoHubAPIClient {
         return updated
     }
 
-    func downloadPhotoPreviewData(hash: String) async throws -> Data {
-        let url = try makeURL("/api/photo/\(hash)/preview")
+    func downloadPhotoPreviewData(hash: String, size: String? = nil) async throws -> Data {
+        let query = (size == "thumb") ? "?size=thumb" : ""
+        let url = try makeURL("/api/photo/\(hash)/preview\(query)")
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
+        if size == "thumb" {
+            // Request compact 360px SSD-cached WebP (iOS 14+ ImageIO/UIImage decodes WebP natively) with JPEG fallback
+            request.setValue("image/webp,image/jpeg,image/*;q=0.8", forHTTPHeaderField: "Accept")
+        }
         applyAuth(to: &request)
 
         let (data, response) = try await pooledSession.data(for: request)
@@ -2454,6 +2459,79 @@ final class PhotoHubAPIClient {
         )
     }
 
+    private static let chunkedUploadThresholdBytes: Int64 = 16 * 1024 * 1024 // Files >= 16 MB use resumable 5 MB chunks
+    private static let chunkedUploadPartSizeBytes: Int = 5 * 1024 * 1024
+    private static let chunkedResumeDefaultsKey = "photohub_ios_chunked_resume_v1"
+
+    private struct ChunkedInitResponse: Decodable {
+        let success: Bool
+        let alreadyExists: Bool?
+        let checksumVerified: Bool?
+        let canReplaceWithProxy: Bool?
+        let canDelete: Bool?
+        let serverSha256: String?
+        let hash: String?
+        let savedPath: String?
+        let uploadId: String?
+        let chunkSize: Int?
+        let totalChunks: Int?
+        let uploadedChunks: [Int]?
+        let error: String?
+    }
+
+    private final class ChunkProgressTracker: @unchecked Sendable {
+        private let lock = NSLock()
+        private let totalBytes: Int64
+        private var completedBytes: Int64
+        private let onProgress: (Double) -> Void
+
+        init(totalBytes: Int64, initialBytes: Int64, onProgress: @escaping (Double) -> Void) {
+            self.totalBytes = max(1, totalBytes)
+            self.completedBytes = min(totalBytes, max(0, initialBytes))
+            self.onProgress = onProgress
+        }
+
+        func add(_ bytes: Int64) {
+            lock.lock()
+            completedBytes = min(totalBytes, completedBytes + bytes)
+            let fraction = Double(completedBytes) / Double(totalBytes)
+            lock.unlock()
+            onProgress(min(0.99, max(0.0, fraction)))
+        }
+    }
+
+    private func loadChunkedResumeId(forKey key: String) -> String? {
+        guard let map = UserDefaults.standard.dictionary(forKey: Self.chunkedResumeDefaultsKey) as? [String: String] else {
+            return nil
+        }
+        return map[key]
+    }
+
+    private func saveChunkedResumeId(_ uploadId: String?, forKey key: String) {
+        var map = (UserDefaults.standard.dictionary(forKey: Self.chunkedResumeDefaultsKey) as? [String: String]) ?? [:]
+        if let uploadId, !uploadId.isEmpty {
+            if map.count > 64 {
+                map.removeAll(keepingCapacity: true)
+            }
+            map[key] = uploadId
+        } else {
+            map.removeValue(forKey: key)
+        }
+        UserDefaults.standard.set(map, forKey: Self.chunkedResumeDefaultsKey)
+    }
+
+    private static func readFileChunk(fileURL: URL, offset: Int64, length: Int) throws -> Data {
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+        try handle.seek(toOffset: UInt64(offset))
+        return try handle.read(upToCount: length) ?? Data()
+    }
+
+    private static func sha256Hex(_ data: Data) -> String {
+        let digest = SHA256.hash(data: data)
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
     func uploadMasterDirect(
         fileURL: URL,
         filename: String,
@@ -2462,6 +2540,28 @@ final class PhotoHubAPIClient {
         expectedSha256: String,
         onProgress: @escaping (Double) -> Void
     ) async throws -> UploadConfirmResponse {
+        let fileSize = Int64((try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        if fileSize >= Self.chunkedUploadThresholdBytes {
+            do {
+                return try await uploadMasterChunked(
+                    fileURL: fileURL,
+                    fileSize: fileSize,
+                    filename: filename,
+                    mimeType: mimeType,
+                    createdAt: createdAt,
+                    expectedSha256: expectedSha256,
+                    onProgress: onProgress
+                )
+            } catch let apiErr as APIClientError {
+                // Gracefully fall back to single-stream POST /api/upload only if an older server lacks chunked endpoints
+                if case .httpError(let code, _) = apiErr, code == 404 || code == 501 {
+                    // fall through to single-stream upload below
+                } else {
+                    throw apiErr
+                }
+            }
+        }
+
         let url = try makeURL("/api/upload")
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -2488,6 +2588,195 @@ final class PhotoHubAPIClient {
 
         let decoded = try JSONDecoder().decode(UploadConfirmResponse.self, from: data)
         try ensureChecksumConfirmed(decoded, expectedSha256: expectedSha256)
+        return decoded
+    }
+
+    /// Resumable 5 MB chunked uploader (`/api/upload/chunked/init|part/:idx|complete`) for large 4K videos & RAWs.
+    /// Survives reverse-proxy timeouts, Cloudflare 100 MB caps, and brief Wi-Fi/5G drops without restarting from 0%.
+    func uploadMasterChunked(
+        fileURL: URL,
+        fileSize: Int64,
+        filename: String,
+        mimeType: String,
+        createdAt: Date?,
+        expectedSha256: String,
+        onProgress: @escaping (Double) -> Void
+    ) async throws -> UploadConfirmResponse {
+        let resumeKey = "\(filename)|\(fileSize)|\(expectedSha256.lowercased())"
+        let savedUploadId = loadChunkedResumeId(forKey: resumeKey)
+
+        // 1. Initialize or resume chunked session
+        let initURL = try makeURL("/api/upload/chunked/init")
+        var initReq = URLRequest(url: initURL)
+        initReq.httpMethod = "POST"
+        initReq.timeoutInterval = 60
+        initReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        applyAuth(to: &initReq)
+
+        var initPayload: [String: Any] = [
+            "fileName": filename,
+            "mimeType": mimeType,
+            "fileSize": fileSize,
+            "chunkSize": Self.chunkedUploadPartSizeBytes,
+            "expectedHash": expectedSha256,
+            "strictChecksum": true,
+        ]
+        if let createdAt {
+            initPayload["createdAt"] = isoFormatter.string(from: createdAt)
+        }
+        if let savedUploadId {
+            initPayload["resumeUploadId"] = savedUploadId
+        }
+        initReq.httpBody = try JSONSerialization.data(withJSONObject: initPayload)
+
+        let (initData, initResp) = try await pooledSession.data(for: initReq)
+        try validateHTTP(response: initResp, data: initData)
+        let initDecoded = try JSONDecoder().decode(ChunkedInitResponse.self, from: initData)
+        guard initDecoded.success else {
+            throw APIClientError.httpError(500, initDecoded.error ?? "Chunked upload init failed")
+        }
+
+        if initDecoded.alreadyExists == true {
+            saveChunkedResumeId(nil, forKey: resumeKey)
+            onProgress(1.0)
+            let existing = UploadConfirmResponse(
+                success: true,
+                canDelete: initDecoded.canDelete ?? true,
+                checksumVerified: initDecoded.checksumVerified,
+                canReplaceWithProxy: initDecoded.canReplaceWithProxy,
+                serverSha256: initDecoded.serverSha256 ?? initDecoded.hash,
+                hash: initDecoded.hash ?? initDecoded.serverSha256,
+                savedPath: initDecoded.savedPath,
+                error: nil
+            )
+            try ensureChecksumConfirmed(existing, expectedSha256: expectedSha256)
+            return existing
+        }
+
+        guard let uploadId = initDecoded.uploadId,
+              !uploadId.isEmpty,
+              let chunkSize = initDecoded.chunkSize,
+              chunkSize > 0,
+              let totalChunks = initDecoded.totalChunks,
+              totalChunks > 0 else {
+            throw APIClientError.invalidResponse
+        }
+
+        saveChunkedResumeId(uploadId, forKey: resumeKey)
+        let uploadedSet = Set(initDecoded.uploadedChunks ?? [])
+        var initialDoneBytes: Int64 = 0
+        var pendingIndices: [Int] = []
+        pendingIndices.reserveCapacity(totalChunks)
+        for idx in 0..<totalChunks {
+            let start = Int64(idx) * Int64(chunkSize)
+            let end = min(fileSize, start + Int64(chunkSize))
+            if uploadedSet.contains(idx) {
+                initialDoneBytes += (end - start)
+            } else {
+                pendingIndices.append(idx)
+            }
+        }
+
+        let tracker = ChunkProgressTracker(
+            totalBytes: fileSize,
+            initialBytes: initialDoneBytes,
+            onProgress: onProgress
+        )
+        if initialDoneBytes > 0 {
+            tracker.add(0)
+        }
+
+        // 2. Upload remaining 5 MB parts (2 parallel workers, per-part SHA-256 + retry/backoff)
+        let encodedUploadId = uploadId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? uploadId
+        let maxConcurrency = min(2, max(1, pendingIndices.count))
+
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            var nextCursor = 0
+            func scheduleNext() {
+                guard nextCursor < pendingIndices.count else { return }
+                let idx = pendingIndices[nextCursor]
+                nextCursor += 1
+                group.addTask {
+                    try Task.checkCancellation()
+                    let offset = Int64(idx) * Int64(chunkSize)
+                    let length = Int(min(Int64(chunkSize), fileSize - offset))
+                    let chunkData = try Self.readFileChunk(fileURL: fileURL, offset: offset, length: length)
+                    let chunkSha = Self.sha256Hex(chunkData)
+
+                    let partURL = try self.makeURL("/api/upload/chunked/\(encodedUploadId)/part/\(idx)")
+                    var lastErr: Error?
+                    for attempt in 0..<4 {
+                        try Task.checkCancellation()
+                        var partReq = URLRequest(url: partURL)
+                        partReq.httpMethod = "PUT"
+                        partReq.timeoutInterval = 180
+                        self.applyAuth(to: &partReq)
+                        partReq.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+                        partReq.setValue(chunkSha, forHTTPHeaderField: "X-Chunk-Sha256")
+
+                        do {
+                            let (partData, partResp) = try await self.pooledSession.upload(for: partReq, from: chunkData)
+                            if let http = partResp as? HTTPURLResponse,
+                               (http.statusCode == 429 || http.statusCode == 502 || http.statusCode == 503),
+                               attempt < 3 {
+                                let retryAfter = Double(http.value(forHTTPHeaderField: "Retry-After") ?? "") ?? Double(attempt + 1) * 1.5
+                                let waitNs = UInt64(min(20.0, max(0.8, retryAfter)) * 1_000_000_000)
+                                try await Task.sleep(nanoseconds: waitNs)
+                                continue
+                            }
+                            try self.validateHTTP(response: partResp, data: partData)
+                            tracker.add(Int64(length))
+                            return
+                        } catch let apiErr as APIClientError {
+                            // Do not retry non-retryable 4xx / 507 quota errors
+                            if case .httpError(let code, _) = apiErr,
+                               code == 507 || (code >= 400 && code < 500 && code != 429 && code != 408) {
+                                throw apiErr
+                            }
+                            lastErr = apiErr
+                            if attempt < 3 {
+                                let waitNs = UInt64(Double(attempt + 1) * 1.2 * 1_000_000_000)
+                                try await Task.sleep(nanoseconds: waitNs)
+                            }
+                        } catch {
+                            lastErr = error
+                            if attempt < 3 {
+                                let waitNs = UInt64(Double(attempt + 1) * 1.2 * 1_000_000_000)
+                                try await Task.sleep(nanoseconds: waitNs)
+                            }
+                        }
+                    }
+                    throw lastErr ?? APIClientError.invalidResponse
+                }
+            }
+
+            for _ in 0..<maxConcurrency {
+                scheduleNext()
+            }
+            while try await group.next() != nil {
+                scheduleNext()
+            }
+        }
+
+        // 3. Finalize & verify full-file SHA-256 on server
+        let completeURL = try makeURL("/api/upload/chunked/\(encodedUploadId)/complete")
+        var completeReq = URLRequest(url: completeURL)
+        completeReq.httpMethod = "POST"
+        completeReq.timeoutInterval = 300
+        completeReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        completeReq.setValue("chunked-ios", forHTTPHeaderField: "X-Upload-Source")
+        applyAuth(to: &completeReq)
+        completeReq.httpBody = try JSONSerialization.data(withJSONObject: [
+            "expectedHash": expectedSha256,
+            "strictChecksum": true,
+        ])
+
+        let (compData, compResp) = try await pooledSession.data(for: completeReq)
+        try validateHTTP(response: compResp, data: compData)
+        let decoded = try JSONDecoder().decode(UploadConfirmResponse.self, from: compData)
+        try ensureChecksumConfirmed(decoded, expectedSha256: expectedSha256)
+        saveChunkedResumeId(nil, forKey: resumeKey)
+        onProgress(1.0)
         return decoded
     }
 

@@ -1488,22 +1488,16 @@ class ServerGalleryViewModel(application: Application) : AndroidViewModel(applic
         }
         if (localImg != null) return localImg
 
-        if (photo.isVideo && photo.needsProxy) {
-            return null
-        }
-
-        // 3. On-demand fallback to server preview (only for cloud-only items not on this phone)
+        // 3. On-demand 360px SSD micro-thumbnail fallback (fast ~15 KB WebP/JPEG from server cache,
+        //    including 1-frame poster extraction for newly uploaded videos; keeps LocalProxyStore full-res for Lightbox)
         return withContext(networkThumbDispatcher) {
             ensureActive()
             getCachedImageBitmap(photo.hash)?.let { return@withContext it }
             val client = PhotoHubApiClient(context, settings)
-            val raw = runCatching { client.downloadPhotoPreviewData(photo.hash) }.getOrNull() ?: return@withContext null
+            val raw = runCatching { client.downloadPhotoPreviewData(photo.hash, size = "thumb") }.getOrNull()
+                ?: return@withContext null
             ensureActive()
-            val compressed = store.cacheDownloadedPreview(raw, photo.hash) ?: return@withContext null
-            val gridBmp = store.decodeGridThumbnailFromBytes(compressed.second, maxPixelSize = 256) ?: compressed.first
-            if (gridBmp !== compressed.first) {
-                compressed.first.recycle()
-            }
+            val gridBmp = store.decodeGridThumbnailFromBytes(raw, maxPixelSize = 360) ?: return@withContext null
             putCachedThumbnail(photo.hash, gridBmp)
         }
     }

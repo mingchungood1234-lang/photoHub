@@ -5568,3 +5568,42 @@ test('55) Webpage Photo Map uses OpenFreeMap (MapLibre GL JS vector tiles) with 
   assert.ok(webJs.includes('function applyOpenFreeMapStyle'));
   assert.ok(webJs.includes('function getOpenStreetMapLink'));
 });
+
+test('56) iOS and Android clients implement resumable 5 MB chunked uploads (>=16 MB) and fast 360px ?size=thumb Cloud Gallery thumbnails', async () => {
+  const [iosApi, iosGallery, androidApi, androidGalleryVm] = await Promise.all([
+    fsp.readFile(
+      path.join(__dirname, '..', 'ios', 'PhotoHubCompressor', 'PhotoHubCompressor', 'Services', 'PhotoHubAPIClient.swift'),
+      'utf8'
+    ),
+    fsp.readFile(
+      path.join(__dirname, '..', 'ios', 'PhotoHubCompressor', 'PhotoHubCompressor', 'Views', 'ServerGalleryView.swift'),
+      'utf8'
+    ),
+    fsp.readFile(
+      path.join(__dirname, '..', 'android', 'app', 'src', 'main', 'java', 'com', 'photohub', 'compressor', 'network', 'PhotoHubApiClient.kt'),
+      'utf8'
+    ),
+    fsp.readFile(
+      path.join(__dirname, '..', 'android', 'app', 'src', 'main', 'java', 'com', 'photohub', 'compressor', 'viewmodel', 'ServerGalleryViewModel.kt'),
+      'utf8'
+    ),
+  ]);
+
+  // iOS chunked upload + 360px thumb
+  assert.ok(iosApi.includes('func uploadMasterChunked('));
+  assert.ok(iosApi.includes('/api/upload/chunked/init'));
+  assert.ok(iosApi.includes('X-Chunk-Sha256') && iosApi.includes('chunked-ios'));
+  assert.ok(iosApi.includes('resumeUploadId') && iosApi.includes('Retry-After'));
+  assert.ok(iosApi.includes('func downloadPhotoPreviewData(hash: String, size: String? = nil)'));
+  assert.ok(iosApi.includes('?size=thumb') && iosApi.includes('image/webp'));
+  assert.ok(iosGallery.includes('size: "thumb"'));
+
+  // Android chunked upload + 360px thumb
+  assert.ok(androidApi.includes('suspend fun uploadMasterChunked('));
+  assert.ok(androidApi.includes('/api/upload/chunked/init'));
+  assert.ok(androidApi.includes('X-Chunk-Sha256') && androidApi.includes('chunked-android'));
+  assert.ok(androidApi.includes('resumeUploadId') && androidApi.includes('Retry-After'));
+  assert.ok(androidApi.includes('suspend fun downloadPhotoPreviewData(hash: String, size: String? = null)'));
+  assert.ok(androidApi.includes('?size=thumb') && androidApi.includes('image/webp'));
+  assert.ok(androidGalleryVm.includes('size = "thumb"'));
+});
