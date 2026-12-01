@@ -18,6 +18,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -31,9 +32,11 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.photohub.compressor.data.*
 import com.photohub.compressor.media.MediaLibraryService
+import com.photohub.compressor.network.PhotoHubApiClient
 import com.photohub.compressor.ui.components.*
 import com.photohub.compressor.ui.theme.*
 import com.photohub.compressor.viewmodel.SettingsViewModel
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -52,6 +55,48 @@ fun SettingsScreen(viewModel: SettingsViewModel) {
     var showDiagnostics by remember { mutableStateOf(false) }
     var showOnboardingReplay by remember { mutableStateOf(false) }
     var pendingRestoreIncludeProtected by remember { mutableStateOf<Boolean?>(null) }
+    var showDeleteAccountConfirm by remember { mutableStateOf(false) }
+    var isDeletingAccount by remember { mutableStateOf(false) }
+    var accountActionError by remember { mutableStateOf<String?>(null) }
+    val accountScope = rememberCoroutineScope()
+
+    if (showDeleteAccountConfirm) {
+        AlertDialog(
+            onDismissRequest = { if (!isDeletingAccount) showDeleteAccountConfirm = false },
+            title = { Text("Delete Account & Cloud Data?", fontWeight = FontWeight.ExtraBold) },
+            text = {
+                Text("This permanently deletes your account, all cloud originals and proxies, albums, share links, and device sessions. This cannot be undone.")
+            },
+            confirmButton = {
+                Button(
+                    enabled = !isDeletingAccount,
+                    colors = ButtonDefaults.buttonColors(containerColor = PhotoHubRed, contentColor = Color.White),
+                    onClick = {
+                        isDeletingAccount = true
+                        accountActionError = null
+                        accountScope.launch {
+                            try {
+                                PhotoHubApiClient(context, viewModel.settings).deleteAccount()
+                                showDeleteAccountConfirm = false
+                                viewModel.signOut()
+                            } catch (err: Exception) {
+                                accountActionError = err.localizedMessage ?: "Account deletion failed"
+                            } finally {
+                                isDeletingAccount = false
+                            }
+                        }
+                    }
+                ) {
+                    Text(if (isDeletingAccount) "Deleting…" else "Delete Permanently")
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !isDeletingAccount, onClick = { showDeleteAccountConfirm = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
 
     val testTrashLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
@@ -233,6 +278,56 @@ fun SettingsScreen(viewModel: SettingsViewModel) {
                                 Text("Sign Out", color = PhotoHubRed, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelLarge)
                             }
                         }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TextButton(
+                            onClick = {
+                                accountScope.launch {
+                                    try {
+                                        PhotoHubApiClient(context, viewModel.settings).revokeAllSessions()
+                                        viewModel.signOut()
+                                    } catch (err: Exception) {
+                                        accountActionError = err.localizedMessage ?: "Could not sign out all devices"
+                                    }
+                                }
+                            }
+                        ) {
+                            Text("Sign Out All Devices", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        TextButton(
+                            enabled = !isDeletingAccount,
+                            onClick = { showDeleteAccountConfirm = true }
+                        ) {
+                            Text("Delete Account", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = PhotoHubRed)
+                        }
+                    }
+
+                    settingsState.gatewayUrl?.trimEnd('/')?.takeIf { it.isNotBlank() }?.let { gw ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            TextButton(
+                                onClick = {
+                                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("$gw/privacy"))) }
+                                }
+                            ) {
+                                Text("Privacy Policy", style = MaterialTheme.typography.labelSmall)
+                            }
+                            TextButton(
+                                onClick = {
+                                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("$gw/terms"))) }
+                                }
+                            ) {
+                                Text("Terms of Service", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+
+                    accountActionError?.let { err ->
+                        Text(err, style = MaterialTheme.typography.labelSmall, color = PhotoHubRed)
                     }
                 }
             }

@@ -7,9 +7,20 @@
  * Returns: The logged-in user's assigned folder, storage usage vs. quota, and indexed photo count.
  */
 
-const { isS3Configured, isPrimaryS3Backend } = require('../services/s3Service');
+const fsp = require('fs/promises');
+const path = require('path');
+const { isS3Configured, isPrimaryS3Backend, deleteObjectFromS3 } = require('../services/s3Service');
+const { buildClearSessionCookieHeaders, isHttpsRequest } = require('../services/sessionStoreService');
+const { logger } = require('../services/loggerService');
 
-function createAccountController({ config, contextService }) {
+function createAccountController({
+  config,
+  contextService,
+  userDirectory = null,
+  albumStore = null,
+  shareStore = null,
+  sessionStore = null,
+}) {
   return {
     async getStorage(req, res) {
       try {
@@ -39,6 +50,133 @@ function createAccountController({ config, contextService }) {
           storageBackend: isPrimaryS3Backend(config) ? 's3' : 'disk',
           s3Enabled: isS3Configured(config.s3),
           storage,
+        });
+      } catch (err) {
+        return res.status(500).json({ success: false, error: err.message });
+      }
+    },
+
+    /**
+     * Permanently deletes the signed-in user's account, all cloud media (disk & S3),
+     * albums, share links, device sessions, and local indexes (Apple Guideline 5.1.1(v) & Google Play).
+     */
+    async deleteAccount(req, res) {
+      try {
+        const body = req.body || {};
+        if (String(body.confirm || '').trim().toUpperCase() !== 'DELETE') {
+          return res.status(400).json({
+            success: false,
+            error: 'Account deletion requires explicit confirmation: { "confirm": "DELETE" }.',
+          });
+        }
+
+        const { folderName, storageDir, hashIndex, sub, email } = req.userContext;
+        let deletedPhotos = 0;
+        let deletedS3Objects = 0;
+
+        // 1. Delete all indexed originals & proxies (disk and/or S3)
+        if (hashIndex) {
+          const allRecords = Array.from(hashIndex.records.values());
+          const seenPaths = new Set();
+          for (const rec of allRecords) {
+            if (!rec || !rec.relativePath || seenPaths.has(rec.relativePath)) continue;
+            seenPaths.add(rec.relativePath);
+            deletedPhotos += 1;
+            if (rec.storageType === 's3' && isS3Configured(config.s3)) {
+              await deleteObjectFromS3(config.s3, rec.relativePath).catch(() => {});
+              deletedS3Objects += 1;
+            } else if (storageDir) {
+              await fsp.rm(path.join(storageDir, rec.relativePath), { force: true }).catch(() => {});
+            }
+            if (rec.proxyPath) {
+              if (rec.proxyStorageType === 's3' && isS3Configured(config.s3)) {
+                await deleteObjectFromS3(config.s3, rec.proxyPath).catch(() => {});
+                deletedS3Objects += 1;
+              } else if (storageDir) {
+                await fsp.rm(path.join(storageDir, rec.proxyPath), { force: true }).catch(() => {});
+              }
+            }
+            if (rec.videoProxyPath) {
+              if (rec.videoProxyStorageType === 's3' && isS3Configured(config.s3)) {
+                await deleteObjectFromS3(config.s3, rec.videoProxyPath).catch(() => {});
+                deletedS3Objects += 1;
+              } else if (storageDir) {
+                await fsp.rm(path.join(storageDir, rec.videoProxyPath), { force: true }).catch(() => {});
+              }
+            }
+          }
+          hashIndex.records.clear();
+          hashIndex.proxyToMaster.clear();
+          hashIndex._markDirty();
+          await hashIndex.persist().catch(() => {});
+          if (folderName) {
+            await hashIndex.flush({ close: true }).catch(() => {});
+            await fsp.rm(hashIndex.hashIndexFile, { force: true }).catch(() => {});
+            if (hashIndex.sqliteFile) {
+              await fsp.rm(hashIndex.sqliteFile, { force: true }).catch(() => {});
+              await fsp.rm(`${hashIndex.sqliteFile}-wal`, { force: true }).catch(() => {});
+              await fsp.rm(`${hashIndex.sqliteFile}-shm`, { force: true }).catch(() => {});
+            }
+          }
+        }
+
+        // 2. Remove user's thumb-cache & isolated storage folder (never remove shared root storageDir)
+        const thumbSubdir = folderName ? path.join(config.dataDir, 'thumb-cache', folderName) : null;
+        if (thumbSubdir) {
+          await fsp.rm(thumbSubdir, { recursive: true, force: true }).catch(() => {});
+        }
+        if (folderName && storageDir && storageDir !== config.storageDir) {
+          await fsp.rm(storageDir, { recursive: true, force: true }).catch(() => {});
+          contextService.folderContexts.delete(folderName);
+        }
+
+        // 3. Delete user's albums & revoke all public share links
+        let deletedAlbums = 0;
+        if (albumStore && typeof albumStore.listForOwner === 'function') {
+          const userAlbums = albumStore.listForOwner(folderName || '');
+          for (const alb of userAlbums) {
+            if (await albumStore.delete(alb.id, folderName || '').catch(() => false)) {
+              deletedAlbums += 1;
+            }
+          }
+        }
+        let revokedShares = 0;
+        if (shareStore && typeof shareStore.listForOwner === 'function') {
+          const userShares = shareStore.listForOwner(folderName || '');
+          for (const sh of userShares) {
+            if (await shareStore.revoke(sh.token, folderName || '').catch(() => false)) {
+              revokedShares += 1;
+            }
+          }
+        }
+
+        // 4. Revoke all active device sessions & remove user profile from UserDirectory
+        let revokedSessions = 0;
+        if (sessionStore) {
+          revokedSessions = await sessionStore.revokeAllForUser({ sub, email, folderName });
+        }
+        if (userDirectory && (sub || email)) {
+          await userDirectory.deleteUser(sub || email).catch(() => {});
+        }
+
+        res.setHeader('Set-Cookie', buildClearSessionCookieHeaders({ secure: isHttpsRequest(req) }));
+        logger.info('User account permanently deleted', {
+          reqId: req.requestId || null,
+          userFolder: folderName || '__ROOT__',
+          deletedPhotos,
+          deletedAlbums,
+          revokedShares,
+          revokedSessions,
+        });
+
+        return res.json({
+          success: true,
+          deleted: true,
+          deletedPhotos,
+          deletedS3Objects,
+          deletedAlbums,
+          revokedShares,
+          revokedSessions,
         });
       } catch (err) {
         return res.status(500).json({ success: false, error: err.message });

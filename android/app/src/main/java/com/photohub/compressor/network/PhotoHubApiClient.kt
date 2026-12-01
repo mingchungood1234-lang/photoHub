@@ -1923,6 +1923,32 @@ class PhotoHubApiClient(
         }
     }
 
+    suspend fun revokeAllSessions() = withContext(Dispatchers.IO) {
+        val payload = JSONObject().apply { put("all", true) }.toString()
+        val req = Request.Builder()
+            .url(makeUrl("/api/auth/sessions/revoke"))
+            .applyAuth()
+            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
+        }
+    }
+
+    suspend fun deleteAccount() = withContext(Dispatchers.IO) {
+        val payload = JSONObject().apply { put("confirm", "DELETE") }.toString()
+        val req = Request.Builder()
+            .url(makeUrl("/api/account"))
+            .applyAuth()
+            .delete(payload.toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
+        }
+    }
+
     suspend fun deleteServerPhoto(hash: String) = withContext(Dispatchers.IO) {
         val cleanHash = hash.trim().lowercase(Locale.ROOT)
         if (cleanHash.isEmpty()) throw IOException("Photo hash is required.")

@@ -60,6 +60,7 @@ const { createAlbumController } = require('./controllers/albumController');
 const { createAdminController } = require('./controllers/adminController');
 const { ShareStore } = require('./services/shareService');
 const { AlbumStore } = require('./services/albumService');
+const { SessionStore, parseCookieHeader, SESSION_COOKIE_NAME } = require('./services/sessionStoreService');
 const { ProxyQueueService } = require('./services/proxyQueueService');
 const { configureProxyService } = require('./services/proxyService');
 const { ChunkedUploadService } = require('./services/chunkedUploadService');
@@ -88,6 +89,9 @@ async function createApp(configOverrides = {}) {
 
   const albumStore = new AlbumStore(config.dataDir);
   await albumStore.init();
+
+  const sessionStore = new SessionStore(config.dataDir);
+  await sessionStore.init();
 
   configureProxyService(config.videoTranscode);
   const queueConcurrency =
@@ -136,6 +140,7 @@ async function createApp(configOverrides = {}) {
     config,
     sessionSecret,
     contextService,
+    sessionStore,
   });
   const adminAuthMiddleware = createAdminAuthMiddleware({
     config,
@@ -313,10 +318,19 @@ async function createApp(configOverrides = {}) {
       userDirectory,
       exchangeStore,
       googleExchangeFn,
+      appleVerifyFn: configOverrides.verifyAppleIdentityToken || null,
+      sessionStore,
       contextService,
       nodeAllocationService,
     }),
-    accountController: createAccountController({ config, contextService }),
+    accountController: createAccountController({
+      config,
+      contextService,
+      userDirectory,
+      albumStore,
+      shareStore,
+      sessionStore,
+    }),
     checkController: createCheckController(),
     uploadController: createUploadController({ config, contextService, proxyQueue, chunkedUploadService }),
     proxyController: createProxyController({ config }),
@@ -505,7 +519,7 @@ async function createApp(configOverrides = {}) {
   // Same-origin Gateway proxy for web gallery users assigned to a remote STORAGE_NODE
   // (eliminates CORS, HTTPS->HTTP mixed-content blocks, and private LAN/Tailscale node reachability issues).
   const WEB_PROXY_ALLOWED_PATH_RE =
-    /^\/(whoami|storage|photos(?:\/(?:delete|protect-original|trash|trash\/restore|trash\/empty|download-zip|memories|map|cleanup-suggestions))?|photo\/[^/]+(?:\/(?:preview|video-proxy|protect-original|favorite|metadata))?|proxy\/generate|albums(?:\/[^/]+(?:\/photos(?:\/remove)?)?)?|shares(?:\/[^/]+)?|upload(?:\/chunked\/(?:init|[^/]+(?:\/(?:complete|part\/\d+))?))?|check(?:\/[^/]+)?)$/;
+    /^\/(whoami|storage|auth\/sessions(?:\/revoke)?|account(?:\/delete)?|photos(?:\/(?:delete|protect-original|trash|trash\/restore|trash\/empty|download-zip|memories|map|cleanup-suggestions))?|photo\/[^/]+(?:\/(?:preview|video-proxy|protect-original|favorite|metadata))?|proxy\/generate|albums(?:\/[^/]+(?:\/photos(?:\/remove)?)?)?|shares(?:\/[^/]+)?|upload(?:\/chunked\/(?:init|[^/]+(?:\/(?:complete|part\/\d+))?))?|check(?:\/[^/]+)?)$/;
   app.use(async (req, res, next) => {
     if (!req.path.startsWith('/api/web-node/')) return next();
     const subPath = req.path.slice('/api/web-node'.length);
@@ -515,8 +529,16 @@ async function createApp(configOverrides = {}) {
 
     const authHeader = String(req.headers.authorization || '').trim();
     const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    const token = String(bearer || req.query.apiKey || '').trim();
+    const cookies = parseCookieHeader(req.headers.cookie);
+    const cookieToken = String(cookies[SESSION_COOKIE_NAME] || '').trim();
+    const token = String(bearer || req.query.apiKey || cookieToken || '').trim();
     const payload = token ? verifyToken(token, sessionSecret) : null;
+    if (payload && payload.sid && sessionStore.isRevoked(payload.sid)) {
+      return res.status(401).json({
+        success: false,
+        error: 'Session has been revoked. Please sign in again.',
+      });
+    }
     const hasValidLocalSession = Boolean(payload && payload.typ === 'session');
 
     // Resolve the user's CURRENT allocated node live (honors external GATEWAY_URL, updated USER_NODE_MAP /
@@ -740,6 +762,76 @@ async function createApp(configOverrides = {}) {
     res.setHeader('Cache-Control', 'no-cache');
     return res.sendFile(path.join(webDir, 'sw.js'), { dotfiles: 'allow' });
   });
+  const renderLegalPage = (title, heading, bodyHtml) => `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${title} — PhotoHub</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 0; background: #FFFBF7; color: #261810; line-height: 1.65; }
+    main { max-width: 740px; margin: 40px auto; padding: 28px 24px; background: #FFFFFF; border-radius: 20px; border: 1px solid #F1E3D6; box-shadow: 0 12px 30px rgba(38,24,16,0.06); }
+    h1 { margin-top: 0; color: #EA580C; }
+    h2 { margin-top: 24px; font-size: 1.1rem; }
+    a { color: #EA580C; font-weight: 600; }
+    .meta { color: #786256; font-size: 0.9rem; margin-bottom: 20px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>${heading}</h1>
+    <p class="meta">PhotoHub Private Photo Cloud · <a href="/">Back to PhotoHub</a></p>
+    ${bodyHtml}
+  </main>
+</body>
+</html>`;
+
+  app.get('/privacy', (_req, res) => {
+    res.type('html').send(
+      renderLegalPage(
+        'Privacy Policy',
+        'Privacy Policy',
+        `<h2>1. Data You Store</h2>
+         <p>PhotoHub stores only the photos, videos, albums, and metadata (such as capture date, camera model, and optional EXIF GPS coordinates) that you explicitly upload to your private storage node or configured object storage.</p>
+         <h2>2. Authentication</h2>
+         <p>When signing in with Google or Apple, PhotoHub stores only your account identifier, email address, display name, and assigned storage node. We never sell your personal data or run third-party ad trackers.</p>
+         <h2>3. Account &amp; Data Deletion</h2>
+         <p>You can permanently delete your account and all uploaded media at any time inside the iOS app, Android app, or Web Gallery, or by visiting <a href="/delete-account">/delete-account</a>.</p>`
+      )
+    );
+  });
+
+  app.get('/terms', (_req, res) => {
+    res.type('html').send(
+      renderLegalPage(
+        'Terms of Service',
+        'Terms of Service',
+        `<h2>1. Acceptable Use</h2>
+         <p>PhotoHub is a personal photo and video backup cloud. You retain full ownership of all media you upload and are responsible for keeping backups of irreplaceable files.</p>
+         <h2>2. Shared Links</h2>
+         <p>Public share links you create can be protected with passcodes, expiration timers, and view limits, and can be revoked at any time from the web or mobile app.</p>
+         <h2>3. Termination</h2>
+         <p>You may delete your account and all stored media at any time via <a href="/delete-account">/delete-account</a> or in-app settings.</p>`
+      )
+    );
+  });
+
+  app.get('/delete-account', (_req, res) => {
+    res.type('html').send(
+      renderLegalPage(
+        'Delete Account & Cloud Data',
+        'Delete Account & Cloud Data',
+        `<p>You can permanently delete your PhotoHub account and all cloud originals, compressed proxies, albums, share links, and active device sessions in one step:</p>
+         <ul>
+           <li><strong>Web Gallery:</strong> Sign in at <a href="/gallery">/gallery</a>, open your account menu, and select <strong>Delete Account</strong>.</li>
+           <li><strong>iOS App:</strong> Open <strong>Settings → Account → Delete Account &amp; Cloud Data</strong>.</li>
+           <li><strong>Android App:</strong> Open <strong>Settings → Account → Delete Account &amp; Cloud Data</strong>.</li>
+         </ul>
+         <p>Deletion is immediate and irreversible (all stored files, thumbnails, albums, share links, and sessions are purged).</p>`
+      )
+    );
+  });
+
   app.get('/s/:token', controllers.shareController.getSharePage);
   app.get('/', sendWebApp);
   app.get('/auth/callback', sendWebApp);

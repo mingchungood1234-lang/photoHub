@@ -27,6 +27,15 @@ const {
   isAssignedNodeLocal,
 } = require('../models/userModel');
 const { isS3Configured, isPrimaryS3Backend } = require('../services/s3Service');
+const { verifyAppleIdentityToken } = require('../services/appleAuthService');
+const {
+  parseCookieHeader,
+  isHttpsRequest,
+  buildSessionCookieHeaders,
+  buildClearSessionCookieHeaders,
+  REFRESH_COOKIE_NAME,
+} = require('../services/sessionStoreService');
+const { getClientIp } = require('../middleware/securityMiddleware');
 
 function buildAllowedWebOrigins(baseUrl, config, req = null) {
   const origins = new Set();
@@ -70,6 +79,8 @@ function createAuthController({
   userDirectory,
   exchangeStore,
   googleExchangeFn,
+  appleVerifyFn = null,
+  sessionStore = null,
   contextService,
   nodeAllocationService = null,
 }) {
@@ -132,16 +143,22 @@ function createAuthController({
       const googleEnabled = Boolean(
         localGoogleEnabled || (remoteCfg && remoteCfg.googleEnabled)
       );
+      const localAppleEnabled = Boolean(Array.isArray(config.appleClientIds) && config.appleClientIds.length > 0);
+      const appleEnabled = Boolean(
+        localAppleEnabled || (remoteCfg && remoteCfg.appleEnabled)
+      );
       const apiKeyEnabled = Boolean(config.userKeyMap.size > 0 || config.apiKey);
       const authRequired = Boolean(
         apiKeyEnabled ||
           Boolean(config.googleClientId) ||
+          localAppleEnabled ||
           Boolean(externalGateway) ||
           config.requireAuth
       );
       return res.json({
         success: true,
         googleEnabled,
+        appleEnabled,
         apiKeyEnabled,
         authRequired,
         storageBackend: isPrimaryS3Backend(config) ? 's3' : 'disk',
@@ -292,9 +309,22 @@ function createAuthController({
           preferredNodeId: allocation.preferredNodeId || null,
         });
 
+        const createdSession = sessionStore
+          ? await sessionStore.createSession({
+              sub: user.sub,
+              email: user.email,
+              name: user.name,
+              folderName: user.folderName || null,
+              nodeId: user.nodeId,
+              userAgent: req.headers['user-agent'] || '',
+              ip: getClientIp(req),
+            })
+          : null;
+
         const sessionToken = signToken(
           {
             typ: 'session',
+            ...(createdSession ? { sid: createdSession.sid } : {}),
             sub: user.sub,
             email: user.email,
             name: user.name,
@@ -321,6 +351,7 @@ function createAuthController({
           codeChallenge: statePayload.codeChallenge,
           sessionPayload: {
             token: sessionToken,
+            ...(createdSession ? { refreshToken: createdSession.refreshToken, sid: createdSession.sid } : {}),
             serverUrl: assignedUrl,
             nodeId: user.nodeId,
             isLocalNode,
@@ -345,9 +376,20 @@ function createAuthController({
       const { code, codeVerifier } = req.body || {};
       const session = exchangeStore.consume({ code, codeVerifier });
       if (session) {
+        res.setHeader(
+          'Set-Cookie',
+          buildSessionCookieHeaders({
+            token: session.token,
+            refreshToken: session.refreshToken || null,
+            secure: isHttpsRequest(req),
+            accessMaxAge: config.sessionTtlSeconds,
+          })
+        );
         return res.json({
           success: true,
           token: session.token,
+          ...(session.refreshToken ? { refreshToken: session.refreshToken } : {}),
+          ...(session.sid ? { sid: session.sid } : {}),
           serverUrl: session.serverUrl,
           nodeId: session.nodeId,
           isLocalNode: session.isLocalNode !== false,
@@ -522,6 +564,238 @@ function createAuthController({
           folderName: folderName || '',
         },
       });
+    },
+
+    async signInWithApple(req, res) {
+      const allowedAudiences = Array.isArray(config.appleClientIds) ? config.appleClientIds : [];
+      if (allowedAudiences.length === 0 && typeof appleVerifyFn !== 'function') {
+        return res.status(503).json({
+          success: false,
+          error: 'Sign in with Apple is not configured on this server (set APPLE_CLIENT_ID in .env).',
+        });
+      }
+      const body = req.body || {};
+      const identityToken = String(body.identityToken || '').trim();
+      if (!identityToken) {
+        return res.status(400).json({ success: false, error: 'Missing Apple identityToken.' });
+      }
+      try {
+        const verifier = typeof appleVerifyFn === 'function' ? appleVerifyFn : verifyAppleIdentityToken;
+        const verified = await verifier({ identityToken, allowedAudiences });
+        const displayName = String(body.fullName || body.name || '').trim() || verified.email.split('@')[0];
+        const baseUrl = contextService.resolveRequestBaseUrl(req);
+
+        const allocation = nodeAllocationService
+          ? await nodeAllocationService.resolveNodeAndCapacityForLogin({
+              sub: verified.sub,
+              email: verified.email,
+              publicBaseUrl: baseUrl,
+            })
+          : await contextService.checkNewUserSignupCapacity({
+              sub: verified.sub,
+              email: verified.email,
+              publicBaseUrl: baseUrl,
+            });
+        if (!allocation.allowed) {
+          return res.status(507).json({
+            success: false,
+            error: allocation.reason || 'Server assigned storage is full. New sign-ins are closed.',
+          });
+        }
+
+        const user = await userDirectory.upsertGoogleUser({
+          sub: verified.sub,
+          email: verified.email,
+          name: displayName,
+          picture: null,
+          publicBaseUrl: baseUrl,
+          config,
+          preferredNodeId: allocation.preferredNodeId || null,
+        });
+
+        const createdSession = sessionStore
+          ? await sessionStore.createSession({
+              sub: user.sub,
+              email: user.email,
+              name: user.name,
+              folderName: user.folderName || null,
+              nodeId: user.nodeId,
+              deviceName: body.deviceName || 'Apple Device',
+              userAgent: req.headers['user-agent'] || '',
+              ip: getClientIp(req),
+            })
+          : null;
+
+        const sessionToken = signToken(
+          {
+            typ: 'session',
+            ...(createdSession ? { sid: createdSession.sid } : {}),
+            sub: user.sub,
+            email: user.email,
+            name: user.name,
+            folderName: user.folderName ?? '__ROOT__',
+            nodeId: user.nodeId,
+          },
+          sessionSecret,
+          config.sessionTtlSeconds
+        );
+        const assignedUrl = user.assignedUrl || baseUrl;
+        const isLocalNode = computeIsLocalForThisHost({
+          nodeId: user.nodeId,
+          serverUrl: assignedUrl,
+          reqBaseUrl: baseUrl,
+        });
+
+        res.setHeader(
+          'Set-Cookie',
+          buildSessionCookieHeaders({
+            token: sessionToken,
+            refreshToken: createdSession ? createdSession.refreshToken : null,
+            secure: isHttpsRequest(req),
+            accessMaxAge: config.sessionTtlSeconds,
+          })
+        );
+        return res.json({
+          success: true,
+          token: sessionToken,
+          ...(createdSession ? { refreshToken: createdSession.refreshToken, sid: createdSession.sid } : {}),
+          serverUrl: assignedUrl,
+          nodeId: user.nodeId,
+          isLocalNode,
+          user: {
+            email: user.email,
+            name: user.name,
+            folderName: user.folderName || '',
+            quotaBytes: user.quotaBytes > 0 ? user.quotaBytes : null,
+          },
+        });
+      } catch (err) {
+        return res.status(401).json({
+          success: false,
+          error: err.message || 'Sign in with Apple verification failed.',
+        });
+      }
+    },
+
+    async refreshSession(req, res) {
+      if (!sessionStore) {
+        return res.status(503).json({ success: false, error: 'Session refresh store unavailable.' });
+      }
+      const cookies = parseCookieHeader(req.headers.cookie);
+      const rawRefresh = String((req.body && req.body.refreshToken) || cookies[REFRESH_COOKIE_NAME] || '').trim();
+      if (!rawRefresh) {
+        return res.status(400).json({ success: false, error: 'Missing refreshToken.' });
+      }
+      const rotated = await sessionStore.rotateRefreshToken(rawRefresh, {
+        ip: getClientIp(req),
+        userAgent: req.headers['user-agent'] || '',
+      });
+      if (!rotated) {
+        res.setHeader('Set-Cookie', buildClearSessionCookieHeaders({ secure: isHttpsRequest(req) }));
+        return res.status(401).json({ success: false, error: 'Refresh token is invalid, expired, or revoked.' });
+      }
+
+      const { session, refreshToken } = rotated;
+      const existingUser =
+        (session.sub && userDirectory.getBySub(session.sub)) ||
+        (session.email && userDirectory.getByEmail(session.email)) ||
+        null;
+      const nodeId = (existingUser && existingUser.nodeId) || session.nodeId || 'primary';
+      const folderName =
+        existingUser && existingUser.folderName !== undefined
+          ? existingUser.folderName
+          : session.folderName;
+
+      const nextToken = signToken(
+        {
+          typ: 'session',
+          sid: session.sid,
+          sub: session.sub,
+          email: session.email,
+          name: (existingUser && existingUser.name) || session.name,
+          folderName: folderName ?? '__ROOT__',
+          nodeId,
+        },
+        sessionSecret,
+        config.sessionTtlSeconds
+      );
+
+      res.setHeader(
+        'Set-Cookie',
+        buildSessionCookieHeaders({
+          token: nextToken,
+          refreshToken,
+          secure: isHttpsRequest(req),
+          accessMaxAge: config.sessionTtlSeconds,
+        })
+      );
+      return res.json({
+        success: true,
+        token: nextToken,
+        refreshToken,
+        sid: session.sid,
+        expiresInSeconds: config.sessionTtlSeconds,
+      });
+    },
+
+    async logout(req, res) {
+      const authHeader = String(req.headers.authorization || '').trim();
+      const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const cookies = parseCookieHeader(req.headers.cookie);
+      const token = bearer || String(cookies.photohub_session || '').trim();
+      const payload = token ? verifyToken(token, sessionSecret) : null;
+      if (sessionStore && payload && payload.sid) {
+        await sessionStore.revokeSession(payload.sid).catch(() => {});
+      }
+      res.setHeader('Set-Cookie', buildClearSessionCookieHeaders({ secure: isHttpsRequest(req) }));
+      return res.json({ success: true });
+    },
+
+    async listSessions(req, res) {
+      if (!sessionStore) {
+        return res.json({ success: true, sessions: [] });
+      }
+      const sessions = sessionStore.listActiveForUser(
+        {
+          sub: req.userContext.sub,
+          email: req.userContext.email,
+          folderName: req.userContext.folderName,
+        },
+        req.userContext.sid || null
+      );
+      return res.json({
+        success: true,
+        total: sessions.length,
+        sessions,
+      });
+    },
+
+    async revokeSessions(req, res) {
+      if (!sessionStore) {
+        return res.json({ success: true, revokedCount: 0 });
+      }
+      const body = req.body || {};
+      const owner = {
+        sub: req.userContext.sub,
+        email: req.userContext.email,
+        folderName: req.userContext.folderName,
+      };
+      let revokedCount = 0;
+      if (body.all) {
+        revokedCount = await sessionStore.revokeAllForUser(owner);
+        res.setHeader('Set-Cookie', buildClearSessionCookieHeaders({ secure: isHttpsRequest(req) }));
+      } else if (body.sid) {
+        const ok = await sessionStore.revokeSession(String(body.sid), owner);
+        revokedCount = ok ? 1 : 0;
+        if (ok && req.userContext.sid && String(body.sid) === String(req.userContext.sid)) {
+          res.setHeader('Set-Cookie', buildClearSessionCookieHeaders({ secure: isHttpsRequest(req) }));
+        }
+      } else if (req.userContext.sid) {
+        const ok = await sessionStore.revokeSession(req.userContext.sid, owner);
+        revokedCount = ok ? 1 : 0;
+        res.setHeader('Set-Cookie', buildClearSessionCookieHeaders({ secure: isHttpsRequest(req) }));
+      }
+      return res.json({ success: true, revokedCount });
     },
   };
 }

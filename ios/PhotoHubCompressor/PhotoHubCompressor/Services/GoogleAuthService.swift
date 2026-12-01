@@ -139,6 +139,40 @@ final class GoogleAuthService: NSObject, ObservableObject, ASWebAuthenticationPr
         }
     }
 
+    func signInWithApple(identityToken: String, fullName: String?, settings: AppSettings) async {
+        guard !isAuthenticating else { return }
+        guard let gatewayURL = settings.gatewayURL else {
+            errorMessage = "Server gateway URL is not configured."
+            return
+        }
+        isAuthenticating = true
+        errorMessage = nil
+        defer { isAuthenticating = false }
+        do {
+            let client = PhotoHubAPIClient(settings: settings)
+            let exchange = try await client.signInWithApple(
+                identityToken: identityToken,
+                fullName: fullName,
+                gatewayURL: gatewayURL
+            )
+            settings.applyGoogleSession(
+                token: exchange.token,
+                serverUrl: exchange.serverUrl,
+                nodeId: exchange.nodeId,
+                email: exchange.user.email,
+                name: exchange.user.name,
+                folderName: exchange.user.folderName
+            )
+            let nodeClient = PhotoHubAPIClient(settings: settings)
+            if let info = try? await nodeClient.whoami() {
+                settings.applyServerCapabilities(storage: info.storage, s3Enabled: info.s3Enabled)
+            }
+            LocalProxySyncManager.shared.syncFromServerOnLaunch(settings: settings)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     private var lastRouteRefreshAt: Date = .distantPast
 
     func refreshGatewayRouteIfStale(settings: AppSettings, maxAge: TimeInterval = 45) async {

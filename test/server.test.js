@@ -5743,7 +5743,10 @@ test('57) Metadata edit API (PATCH /api/photo/:hash/metadata), Webpage v19 polis
 
   assert.ok(appJs.includes('favorite|metadata'), 'Gateway /api/web-node proxy must allow /photo/:hash/metadata');
   assert.ok(webHtml.includes('id="lbMetaEditForm"') && webHtml.includes('id="mapHeatmapBtn"') && webHtml.includes('id="mapPinHoverCard"'));
-  assert.ok(webHtml.includes('styles.css?v=19') && webHtml.includes('app.js?v=19') && webSw.includes('photohub-shell-v19'));
+  const cssVer57 = /styles\.css\?v=(\d+)/.exec(webHtml);
+  const jsVer57 = /app\.js\?v=(\d+)/.exec(webHtml);
+  const swVer57 = /photohub-shell-v(\d+)/.exec(webSw);
+  assert.ok(cssVer57 && Number(cssVer57[1]) >= 19 && jsVer57 && Number(jsVer57[1]) >= 19 && swVer57 && Number(swVer57[1]) >= 19);
   assert.ok(webJs.includes('function showUndoToast(') && webJs.includes('function updateOpenFreeMapHeatmap(') && webJs.includes('async function handleSaveLightboxMetadata('));
 
   assert.ok(androidApi.includes('suspend fun fetchAlbums(') && androidApi.includes('suspend fun fetchCleanupSuggestions(') && androidApi.includes('suspend fun updatePhotoMetadata('));
@@ -5846,4 +5849,149 @@ test('58) Phase 1 stability: SQLite WAL persistence + legacy JSON auto-migration
   // 5. Verify Backend CI workflow exists with test, audit, and Docker build jobs
   const ciYml = await fsp.readFile(path.join(__dirname, '..', '.github', 'workflows', 'backend-ci.yml'), 'utf8');
   assert.ok(ciYml.includes('npm test') && ciYml.includes('npm audit') && ciYml.includes('docker build'));
+});
+
+test('59) Phase 2 compliance & security: Sign in with Apple (RS256 JWKS), revocable sessions/refresh, HttpOnly cookies, CSP, account deletion, legal pages & PrivacyInfo.xcprivacy', async (t) => {
+  // Generate real RSA-2048 keypair to test full cryptographic RS256 Apple JWKS verification offline
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const jwk = publicKey.export({ format: 'jwk' });
+  jwk.kid = 'apple-test-kid-1';
+  jwk.alg = 'RS256';
+  jwk.use = 'sig';
+
+  const { verifyAppleIdentityToken } = require('../src/services/appleAuthService');
+  const signMockAppleJwt = (claims) => {
+    const h = Buffer.from(JSON.stringify({ alg: 'RS256', kid: jwk.kid })).toString('base64url');
+    const p = Buffer.from(JSON.stringify(claims)).toString('base64url');
+    const sig = crypto.sign('RSA-SHA256', Buffer.from(`${h}.${p}`, 'utf8'), privateKey).toString('base64url');
+    return `${h}.${p}.${sig}`;
+  };
+
+  const ctx = await startTestServer({
+    appleClientId: 'com.photohub.compressor',
+    requireAuth: true,
+    rateLimitEnabled: false,
+    verifyAppleIdentityToken: ({ identityToken, allowedAudiences }) =>
+      verifyAppleIdentityToken({ identityToken, allowedAudiences, jwksKeys: [jwk] }),
+  });
+  t.after(() => ctx.cleanup());
+
+  // 1. /api/auth/config advertises appleEnabled and responses include CSP header
+  const cfgRes = await ctx.request('/api/auth/config');
+  assert.equal(cfgRes.status, 200);
+  assert.ok(String(cfgRes.headers['content-security-policy'] || '').includes("frame-ancestors 'none'"));
+  const cfgBody = await cfgRes.json();
+  assert.equal(cfgBody.appleEnabled, true);
+
+  // 2. Sign in with Apple verifies RS256 JWT, creates revocable session, and sets HttpOnly cookies
+  const appleJwt = signMockAppleJwt({
+    iss: 'https://appleid.apple.com',
+    aud: 'com.photohub.compressor',
+    sub: '001234.appleuser.5678',
+    email: 'apple.tester@example.com',
+    email_verified: true,
+    exp: Math.floor(Date.now() / 1000) + 600,
+  });
+  const appleRes = await ctx.request('/api/auth/apple', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ identityToken: appleJwt, fullName: 'Apple Tester', deviceName: 'iPhone 16 Pro' }),
+  });
+  assert.equal(appleRes.status, 200);
+  const setCookies = Array.isArray(appleRes.headers['set-cookie'])
+    ? appleRes.headers['set-cookie']
+    : [appleRes.headers['set-cookie']].filter(Boolean);
+  assert.ok(setCookies.some((c) => c.includes('photohub_session=') && c.includes('HttpOnly') && c.includes('SameSite=Lax')));
+  assert.ok(setCookies.some((c) => c.includes('photohub_refresh=') && c.includes('HttpOnly')));
+  const appleBody = await appleRes.json();
+  assert.equal(appleBody.success, true);
+  assert.ok(appleBody.token && appleBody.refreshToken && appleBody.sid);
+
+  // 3. HttpOnly cookie authenticates /api/whoami without needing an Authorization header
+  const whoCookieRes = await ctx.request('/api/whoami', {
+    headers: { Cookie: `photohub_session=${encodeURIComponent(appleBody.token)}` },
+  });
+  assert.equal(whoCookieRes.status, 200);
+  const whoCookieBody = await whoCookieRes.json();
+  assert.equal(whoCookieBody.email, 'apple.tester@example.com');
+
+  // 4. Refresh token rotates cleanly and old refresh token is rejected on replay
+  const refRes = await ctx.request('/api/auth/refresh', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ refreshToken: appleBody.refreshToken }),
+  });
+  assert.equal(refRes.status, 200);
+  const refBody = await refRes.json();
+  assert.ok(refBody.token && refBody.refreshToken && refBody.refreshToken !== appleBody.refreshToken);
+
+  const replayRes = await ctx.request('/api/auth/refresh', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ refreshToken: appleBody.refreshToken }),
+  });
+  assert.equal(replayRes.status, 401);
+
+  // 5. Upload a photo, list active sessions, then test Account Deletion (Apple Guideline 5.1.1(v))
+  const authHeaders = { Authorization: `Bearer ${refBody.token}` };
+  const photoBytes = Buffer.from('APPLE_USER_PHOTO_TO_DELETE_2026');
+  const photoHash = crypto.createHash('sha256').update(photoBytes).digest('hex');
+  const upRes = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'image/jpeg', 'X-File-Name': 'DELETE_ME.JPG', 'X-File-Sha256': photoHash, 'X-Skip-Auto-Proxy': '1' },
+    body: photoBytes,
+  });
+  assert.equal(upRes.status, 200);
+
+  const sessListRes = await ctx.request('/api/auth/sessions', { headers: authHeaders });
+  assert.equal(sessListRes.status, 200);
+  const sessListBody = await sessListRes.json();
+  assert.equal(sessListBody.total, 1);
+  assert.equal(sessListBody.sessions[0].current, true);
+
+  // Reject account deletion without explicit confirm:"DELETE"
+  const badDelRes = await ctx.request('/api/account', {
+    method: 'DELETE',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ confirm: 'nope' }),
+  });
+  assert.equal(badDelRes.status, 400);
+
+  // Confirm account deletion purges media & revokes session immediately
+  const delRes = await ctx.request('/api/account', {
+    method: 'DELETE',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ confirm: 'DELETE' }),
+  });
+  assert.equal(delRes.status, 200);
+  const delBody = await delRes.json();
+  assert.equal(delBody.deleted, true);
+  assert.equal(delBody.deletedPhotos, 1);
+  assert.equal(delBody.revokedSessions, 1);
+
+  // Old JWT is immediately rejected (401 Session revoked)
+  const postDelWho = await ctx.request('/api/whoami', { headers: authHeaders });
+  assert.equal(postDelWho.status, 401);
+
+  // 6. Public legal & account deletion pages return 200 HTML
+  for (const p of ['/privacy', '/terms', '/delete-account']) {
+    const r = await ctx.request(p);
+    assert.equal(r.status, 200, `${p} must return 200`);
+    assert.ok(r.buffer.toString('utf8').includes('PhotoHub'));
+  }
+
+  // 7. Verify iOS PrivacyInfo.xcprivacy, SignInWithAppleButton, Android SettingsScreen & Webpage v20
+  const [privacyPlist, iosContent, iosSettings, androidSettings, webHtml, webSw] = await Promise.all([
+    fsp.readFile(path.join(__dirname, '..', 'ios', 'PhotoHubCompressor', 'PhotoHubCompressor', 'PrivacyInfo.xcprivacy'), 'utf8'),
+    fsp.readFile(path.join(__dirname, '..', 'ios', 'PhotoHubCompressor', 'PhotoHubCompressor', 'Views', 'ContentView.swift'), 'utf8'),
+    fsp.readFile(path.join(__dirname, '..', 'ios', 'PhotoHubCompressor', 'PhotoHubCompressor', 'Views', 'SettingsView.swift'), 'utf8'),
+    fsp.readFile(path.join(__dirname, '..', 'android', 'app', 'src', 'main', 'java', 'com', 'photohub', 'compressor', 'ui', 'screens', 'SettingsScreen.kt'), 'utf8'),
+    fsp.readFile(path.join(__dirname, '..', 'src', 'views', 'web', 'index.html'), 'utf8'),
+    fsp.readFile(path.join(__dirname, '..', 'src', 'views', 'web', 'sw.js'), 'utf8'),
+  ]);
+  assert.ok(privacyPlist.includes('NSPrivacyAccessedAPICategoryUserDefaults') && privacyPlist.includes('CA92.1'));
+  assert.ok(iosContent.includes('SignInWithAppleButton'));
+  assert.ok(iosSettings.includes('Delete Account') && iosSettings.includes('deleteAccount()'));
+  assert.ok(androidSettings.includes('Delete Account') && androidSettings.includes('deleteAccount()'));
+  assert.ok(webHtml.includes('id="accountSecurityModal"') && webHtml.includes('/privacy') && webSw.includes('photohub-shell-v20'));
 });

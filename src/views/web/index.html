@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/web/styles.css?v=19" />
+  <link rel="stylesheet" href="/web/styles.css?v=20" />
 </head>
 <body>
   <!-- Animated Sunny Boot Splash Screen -->
@@ -770,6 +770,30 @@
     </div>
   </div>
 
+  <!-- ==================== ACCOUNT, SESSIONS & DATA DELETION MODAL ==================== -->
+  <div id="accountSecurityModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="accountSecurityTitle">
+    <div class="modal-card modal-card--lg">
+      <button type="button" class="modal-close" id="closeAccountSecurityBtn" aria-label="Close">✕</button>
+      <h3 id="accountSecurityTitle">Account &amp; Security</h3>
+      <p class="modal-sub" id="accountSecuritySub">Manage active device sessions or permanently delete your cloud data.</p>
+
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin:14px 0 8px;">
+        <strong>Active Devices</strong>
+        <button type="button" class="btn-soft btn-xs" id="revokeAllSessionsBtn">Sign Out All Devices</button>
+      </div>
+      <div id="accountSessionsList" class="manage-list"></div>
+
+      <div style="margin-top:18px;padding-top:14px;border-top:1px solid var(--border);">
+        <strong style="color:var(--rose);">Danger Zone — Delete Account</strong>
+        <p class="modal-sub" style="margin:6px 0 10px;">Permanently deletes your account, all cloud originals &amp; proxies, albums, share links, and device sessions. Type <code>DELETE</code> to confirm.</p>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <input type="text" id="deleteAccountConfirmInput" placeholder="Type DELETE to confirm" autocomplete="off" style="flex:1;padding:9px 12px;border-radius:10px;border:1px solid var(--border);background:var(--canvas);color:var(--ink);" />
+          <button type="button" class="btn-danger btn-sm" id="deleteAccountSubmitBtn">Delete Account</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Stack -->
   <div id="toastStack" class="toast-stack" aria-live="polite"></div>
 
@@ -779,10 +803,10 @@
         <img src="/web/icon.png" alt="" width="20" height="20" />
         PhotoHub
       </span>
-      <span class="footer-note">Private self-hosted photo cloud · iOS &amp; Android</span>
+      <span class="footer-note">Private self-hosted photo cloud · <a href="/privacy">Privacy</a> · <a href="/terms">Terms</a> · <a href="/delete-account">Delete Account</a></span>
     </div>
   </footer>
 
-  <script src="/web/app.js?v=19" defer></script>
+  <script src="/web/app.js?v=20" defer></script>
 </body>
 </html>

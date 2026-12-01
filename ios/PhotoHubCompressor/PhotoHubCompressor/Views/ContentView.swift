@@ -1,3 +1,4 @@
+import AuthenticationServices
 import SwiftUI
 
 struct ContentView: View {
@@ -156,6 +157,39 @@ private struct GoogleSignInGateView: View {
                         .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(PhotoHubPrimaryButtonStyle())
+                    .disabled(authService.isAuthenticating || settings.gatewayURL == nil)
+
+                    SignInWithAppleButton(.continue) { request in
+                        request.requestedScopes = [.fullName, .email]
+                    } onCompletion: { result in
+                        switch result {
+                        case .success(let auth):
+                            guard let credential = auth.credential as? ASAuthorizationAppleIDCredential,
+                                  let tokenData = credential.identityToken,
+                                  let tokenStr = String(data: tokenData, encoding: .utf8) else {
+                                authService.errorMessage = "Could not read Apple identity token."
+                                return
+                            }
+                            let fullName = [credential.fullName?.givenName, credential.fullName?.familyName]
+                                .compactMap { $0 }
+                                .joined(separator: " ")
+                            Task {
+                                await authService.signInWithApple(
+                                    identityToken: tokenStr,
+                                    fullName: fullName.isEmpty ? nil : fullName,
+                                    settings: settings
+                                )
+                            }
+                        case .failure(let err):
+                            let nsErr = err as NSError
+                            if nsErr.code != ASAuthorizationError.canceled.rawValue {
+                                authService.errorMessage = err.localizedDescription
+                            }
+                        }
+                    }
+                    .signInWithAppleButtonStyle(.black)
+                    .frame(height: 50)
+                    .clipShape(Capsule())
                     .disabled(authService.isAuthenticating || settings.gatewayURL == nil)
 
                     if let errorMessage = authService.errorMessage, !errorMessage.isEmpty {

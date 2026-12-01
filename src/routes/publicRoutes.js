@@ -27,6 +27,9 @@ function createPublicRoutes({ healthController, authController, shareController,
   router.get('/auth/google/start', authLimit, authController.startGoogleAuth);
   router.get('/auth/google/callback', authLimit, authController.handleGoogleCallback);
   router.post('/auth/exchange', authLimit, authController.exchangeCode);
+  router.post('/auth/apple', authLimit, authController.signInWithApple);
+  router.post('/auth/refresh', authLimit, authController.refreshSession);
+  router.post('/auth/logout', authController.logout);
 
   if (shareController) {
     router.get('/public/share/:token', sharePassLimit, shareController.getPublicShare);

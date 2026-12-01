@@ -2588,6 +2588,53 @@ final class PhotoHubAPIClient {
         return try JSONDecoder().decode(CleanupSuggestionsResponse.self, from: data)
     }
 
+    func signInWithApple(
+        identityToken: String,
+        fullName: String?,
+        gatewayURL: URL
+    ) async throws -> GoogleExchangeResponse {
+        let baseStr = gatewayURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: baseStr + "/api/auth/apple") else {
+            throw APIClientError.invalidURL
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var payload: [String: Any] = [
+            "identityToken": identityToken,
+            "deviceName": "iPhone / iPad",
+        ]
+        if let fullName, !fullName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            payload["fullName"] = fullName
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (data, response) = try await pooledSession.data(for: request)
+        try validateHTTP(response: response, data: data)
+        return try JSONDecoder().decode(GoogleExchangeResponse.self, from: data)
+    }
+
+    func revokeAllSessions() async throws {
+        let url = try makeURL("/api/auth/sessions/revoke")
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        applyAuth(to: &request)
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["all": true])
+        let (data, response) = try await pooledSession.data(for: request)
+        try validateHTTP(response: response, data: data)
+    }
+
+    func deleteAccount() async throws {
+        let url = try makeURL("/api/account")
+        var request = URLRequest(url: url)
+        request.httpMethod = "DELETE"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        applyAuth(to: &request)
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["confirm": "DELETE"])
+        let (data, response) = try await pooledSession.data(for: request)
+        try validateHTTP(response: response, data: data)
+    }
+
     private static let chunkedUploadThresholdBytes: Int64 = 16 * 1024 * 1024 // Files >= 16 MB use resumable 5 MB chunks
     private static let chunkedUploadPartSizeBytes: Int = 5 * 1024 * 1024
     private static let chunkedResumeDefaultsKey = "photohub_ios_chunked_resume_v1"

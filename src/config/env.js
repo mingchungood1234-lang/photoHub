@@ -367,6 +367,11 @@ function getConfig(overrides = {}) {
         Number(overrides.rateLimitHeavyMaxPerMin ?? process.env.HEAVY_OP_MAX_PER_MIN ?? 30) || 30
       ),
     },
+    // Optional Sign in with Apple client IDs (comma-separated iOS Bundle ID / Services ID, e.g. com.photohub.compressor)
+    appleClientIds: String(overrides.appleClientId ?? process.env.APPLE_CLIENT_ID ?? '')
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean),
     // Set SCAN_STORAGE_ON_STARTUP=false if using a large remote rclone/gdrive mount to avoid slow startup scans
     scanStorageOnStartup:
       String(

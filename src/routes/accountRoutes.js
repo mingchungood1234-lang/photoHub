@@ -16,8 +16,12 @@ function createAccountRoutes({ authController, accountController }) {
   router.post('/auth/resolve', authController.resolveNode);
   router.get('/auth/resolve', authController.resolveNode);
   router.get('/auth/resolve-node', authController.resolveNode);
+  router.get('/auth/sessions', authController.listSessions);
+  router.post('/auth/sessions/revoke', authController.revokeSessions);
   router.get('/storage', accountController.getStorage);
   router.get('/whoami', accountController.getWhoAmI);
+  router.delete('/account', accountController.deleteAccount);
+  router.post('/account/delete', accountController.deleteAccount);
 
   return router;
 }

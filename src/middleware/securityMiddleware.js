@@ -51,6 +51,23 @@ function securityHeadersMiddleware(req, res, next) {
   res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()');
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+  // Defense-in-depth Content-Security-Policy (allows OpenFreeMap/MapLibre/Leaflet/Esri/Google tiles, blob/data previews, and fonts)
+  res.setHeader(
+    'Content-Security-Policy',
+    [
+      "default-src 'self'",
+      "base-uri 'self'",
+      "frame-ancestors 'none'",
+      "object-src 'none'",
+      "script-src 'self' 'unsafe-inline' https://unpkg.com https://maps.googleapis.com https://maps.gstatic.com",
+      "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://unpkg.com",
+      "font-src 'self' data: https://fonts.gstatic.com",
+      "img-src 'self' data: blob: https: http:",
+      "media-src 'self' blob: https: http:",
+      "worker-src 'self' blob:",
+      "connect-src 'self' https: http: blob:",
+    ].join('; ')
+  );
 
   const proto = String(req.headers['x-forwarded-proto'] || req.protocol || '')
     .split(',')[0]

@@ -11,6 +11,7 @@
 
 const { verifyToken, resolveConfiguredUserFolder } = require('../models/userModel');
 const { timingSafeEqualStr } = require('./securityMiddleware');
+const { parseCookieHeader, SESSION_COOKIE_NAME } = require('../services/sessionStoreService');
 
 const MAX_AUTH_TOKEN_LENGTH = 4096;
 
@@ -32,15 +33,17 @@ function findUserFolderTimingSafe(userKeyMap, providedKey) {
  * 3) Single shared `API_KEY`
  * 4) Open access only when no authentication mechanism is configured
  */
-function createAuthMiddleware({ config, sessionSecret, contextService }) {
+function createAuthMiddleware({ config, sessionSecret, contextService, sessionStore = null }) {
   return async function authMiddleware(req, res, next) {
     try {
       const authHeader = String(req.headers.authorization || '').trim();
       const bearerToken = authHeader.startsWith('Bearer ')
         ? authHeader.slice(7).trim()
         : '';
+      const cookies = parseCookieHeader(req.headers.cookie);
+      const cookieToken = String(cookies[SESSION_COOKIE_NAME] || '').trim();
       const providedKey = String(
-        req.headers['x-api-key'] || req.query.apiKey || bearerToken || ''
+        req.headers['x-api-key'] || req.query.apiKey || bearerToken || cookieToken || ''
       ).trim();
       if (providedKey.length > MAX_AUTH_TOKEN_LENGTH) {
         return res.status(401).json({
@@ -50,7 +53,7 @@ function createAuthMiddleware({ config, sessionSecret, contextService }) {
         });
       }
 
-      // 1. Signed Google session Bearer/JWT token
+      // 1. Signed Google/Apple session Bearer/Cookie JWT token
       const sessionPayload = providedKey
         ? verifyToken(providedKey, sessionSecret)
         : null;
@@ -59,6 +62,16 @@ function createAuthMiddleware({ config, sessionSecret, contextService }) {
         sessionPayload.typ === 'session' &&
         (sessionPayload.folderName !== undefined || sessionPayload.email)
       ) {
+        if (sessionStore && sessionPayload.sid && sessionStore.isRevoked(sessionPayload.sid)) {
+          return res.status(401).json({
+            success: false,
+            canDelete: false,
+            error: 'Session has been revoked. Please sign in again.',
+          });
+        }
+        if (sessionStore && sessionPayload.sid) {
+          sessionStore.touch(sessionPayload.sid);
+        }
         const configuredFolder = resolveConfiguredUserFolder(
           sessionPayload.email,
           config
@@ -79,6 +92,7 @@ function createAuthMiddleware({ config, sessionSecret, contextService }) {
             email: sessionPayload.email || null,
             name: sessionPayload.name || null,
             nodeId: sessionPayload.nodeId || 'primary',
+            sid: sessionPayload.sid || null,
             authType: 'google_session',
           };
           return next();
@@ -91,6 +105,7 @@ function createAuthMiddleware({ config, sessionSecret, contextService }) {
           email: sessionPayload.email || null,
           name: sessionPayload.name || null,
           nodeId: sessionPayload.nodeId || 'primary',
+          sid: sessionPayload.sid || null,
           authType: 'google_session',
         };
         return next();

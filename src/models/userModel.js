@@ -367,6 +367,15 @@ class UserDirectory {
     return Array.from(this.usersBySub.values());
   }
 
+  async deleteUser(subOrEmail) {
+    const key = String(subOrEmail || '').trim();
+    const record = this.getBySub(key) || this.getByEmail(key);
+    if (!record) return false;
+    this.usersBySub.delete(record.sub);
+    await this.persist();
+    return true;
+  }
+
   async setQuotaOverride(subOrEmail, quotaBytes) {
     const key = String(subOrEmail || '').trim();
     const record = this.getBySub(key) || this.getByEmail(key);

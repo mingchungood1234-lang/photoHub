@@ -26,6 +26,9 @@ struct SettingsView: View {
     @State private var copiedShortcutURLNotice: Bool = false
     @State private var showAdvancedDiagnostics: Bool = false
     @State private var showingOnboardingReplay: Bool = false
+    @State private var showDeleteAccountConfirm: Bool = false
+    @State private var isDeletingAccount: Bool = false
+    @State private var accountActionError: String?
 
     private var detailBinding: Binding<ProxyDetailPreset> {
         Binding(
@@ -223,6 +226,81 @@ struct SettingsView: View {
                 }
                 .buttonStyle(.plain)
             }
+
+            HStack(spacing: 10) {
+                Button {
+                    Task {
+                        do {
+                            try await PhotoHubAPIClient(settings: settings).revokeAllSessions()
+                            LocalProxySyncManager.shared.cancel()
+                            restoreManager.reset()
+                            settings.signOut()
+                        } catch {
+                            accountActionError = error.localizedDescription
+                        }
+                    }
+                } label: {
+                    Text("Sign Out All Devices")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(PhotoHubPalette.muted)
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                Button {
+                    showDeleteAccountConfirm = true
+                } label: {
+                    Text(isDeletingAccount ? "Deleting…" : "Delete Account")
+                        .font(.caption.weight(.bold))
+                        .foregroundColor(PhotoHubPalette.rose)
+                }
+                .buttonStyle(.plain)
+                .disabled(isDeletingAccount)
+            }
+            .padding(.top, 2)
+
+            if let gw = settings.gatewayURL?.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")) {
+                HStack(spacing: 14) {
+                    if let privacyURL = URL(string: "\(gw)/privacy") {
+                        Link("Privacy Policy", destination: privacyURL)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundColor(PhotoHubPalette.muted)
+                    }
+                    if let termsURL = URL(string: "\(gw)/terms") {
+                        Link("Terms of Service", destination: termsURL)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundColor(PhotoHubPalette.muted)
+                    }
+                    Spacer()
+                }
+            }
+
+            if let accountActionError {
+                Text(accountActionError)
+                    .font(.caption2)
+                    .foregroundColor(PhotoHubPalette.rose)
+            }
+        }
+        .alert("Delete Account & Cloud Data?", isPresented: $showDeleteAccountConfirm) {
+            Button("Delete Permanently", role: .destructive) {
+                isDeletingAccount = true
+                accountActionError = nil
+                Task {
+                    do {
+                        try await PhotoHubAPIClient(settings: settings).deleteAccount()
+                        LocalProxySyncManager.shared.cancel()
+                        restoreManager.reset()
+                        settings.signOut()
+                    } catch {
+                        accountActionError = error.localizedDescription
+                    }
+                    isDeletingAccount = false
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This permanently deletes your account, all cloud originals and proxies, albums, share links, and device sessions. This cannot be undone.")
         }
         .padding(14)
         .background(PhotoHubPalette.card, in: RoundedRectangle(cornerRadius: 22, style: .continuous))

@@ -843,7 +843,80 @@
     }
   }
 
+  async function openAccountSecurityModal() {
+    const modal = $('accountSecurityModal');
+    const list = $('accountSessionsList');
+    const sub = $('accountSecuritySub');
+    if (!modal || !list) return;
+    if ($('deleteAccountConfirmInput')) $('deleteAccountConfirmInput').value = '';
+    if (sub && state.whoami) {
+      const parts = [state.whoami.email, state.whoami.userFolder ? `Folder: ${state.whoami.userFolder}` : '', state.whoami.nodeId ? `Node: ${state.whoami.nodeId}` : ''].filter(Boolean);
+      sub.textContent = parts.length ? parts.join(' · ') : 'Manage active device sessions or permanently delete your cloud data.';
+    }
+    list.innerHTML = '<div class="muted-text" style="padding:8px 0;">Loading active devices…</div>';
+    modal.classList.remove('hidden');
+    try {
+      const res = await apiFetch('/api/auth/sessions');
+      const data = await res.json().catch(() => ({}));
+      const sessions = Array.isArray(data.sessions) ? data.sessions : [];
+      if (sessions.length === 0) {
+        list.innerHTML = '<div class="muted-text" style="padding:8px 0;">No tracked sessions yet (older session token).</div>';
+        return;
+      }
+      list.innerHTML = '';
+      for (const s of sessions) {
+        const row = document.createElement('div');
+        row.className = 'manage-item';
+        const info = document.createElement('div');
+        const title = document.createElement('strong');
+        title.textContent = `${s.deviceName || 'PhotoHub Client'}${s.current ? ' (This device)' : ''}`;
+        const meta = document.createElement('div');
+        meta.className = 'muted-text';
+        meta.style.fontSize = '0.78rem';
+        meta.textContent = `Last seen ${s.lastSeenAt ? new Date(s.lastSeenAt).toLocaleString() : '—'}${s.ip ? ` · ${s.ip}` : ''}`;
+        info.appendChild(title);
+        info.appendChild(meta);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn-soft btn-xs';
+        btn.textContent = 'Revoke';
+        btn.addEventListener('click', async () => {
+          btn.disabled = true;
+          try {
+            await apiFetch('/api/auth/sessions/revoke', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ sid: s.sid }),
+            });
+            if (s.current) {
+              modal.classList.add('hidden');
+              signOut(true);
+            } else {
+              row.remove();
+              showToast('Device session revoked.', 'mint');
+            }
+          } catch (err) {
+            btn.disabled = false;
+            showToast(err.message || 'Could not revoke session', 'rose');
+          }
+        });
+        row.appendChild(info);
+        row.appendChild(btn);
+        list.appendChild(row);
+      }
+    } catch (err) {
+      list.innerHTML = `<div class="muted-text" style="padding:8px 0;">${escapeHtml(err.message || 'Could not load sessions')}</div>`;
+    }
+  }
+
   function signOut(notify = true) {
+    const prevToken = state.session && state.session.token;
+    if (prevToken) {
+      fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${prevToken}` },
+      }).catch(() => {});
+    }
     saveSession(null);
     state.directNodeActive = false;
     state.directNodeUrl = null;
@@ -6181,6 +6254,62 @@
     });
     $('navUserChip').addEventListener('click', () => switchView('gallery'));
     $('navSignOutBtn').addEventListener('click', () => signOut(true));
+    if ($('navUserChip')) {
+      $('navUserChip').addEventListener('click', openAccountSecurityModal);
+    }
+    if ($('closeAccountSecurityBtn')) {
+      $('closeAccountSecurityBtn').addEventListener('click', () => $('accountSecurityModal').classList.add('hidden'));
+    }
+    if ($('accountSecurityModal')) {
+      $('accountSecurityModal').addEventListener('click', (e) => {
+        if (e.target === $('accountSecurityModal')) $('accountSecurityModal').classList.add('hidden');
+      });
+    }
+    if ($('revokeAllSessionsBtn')) {
+      $('revokeAllSessionsBtn').addEventListener('click', async () => {
+        try {
+          await apiFetch('/api/auth/sessions/revoke', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ all: true }),
+          });
+          $('accountSecurityModal').classList.add('hidden');
+          showToast('Signed out from all devices.', 'mint');
+          signOut(false);
+        } catch (err) {
+          showToast(err.message || 'Could not revoke sessions', 'rose');
+        }
+      });
+    }
+    if ($('deleteAccountSubmitBtn')) {
+      $('deleteAccountSubmitBtn').addEventListener('click', async () => {
+        const val = ($('deleteAccountConfirmInput')?.value || '').trim().toUpperCase();
+        if (val !== 'DELETE') {
+          showToast('Type DELETE to permanently delete your account.', 'amber');
+          return;
+        }
+        const btn = $('deleteAccountSubmitBtn');
+        btn.disabled = true;
+        btn.textContent = 'Deleting…';
+        try {
+          const res = await apiFetch('/api/account', {
+            method: 'DELETE',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ confirm: 'DELETE' }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error || 'Account deletion failed');
+          $('accountSecurityModal').classList.add('hidden');
+          showToast('Your account and all cloud data have been permanently deleted.', 'amber');
+          signOut(false);
+        } catch (err) {
+          showToast(err.message || 'Account deletion failed', 'rose');
+        } finally {
+          btn.disabled = false;
+          btn.textContent = 'Delete Account';
+        }
+      });
+    }
 
     // Login modal (Google Login only)
     $('closeLoginModalBtn').addEventListener('click', closeLoginModal);
