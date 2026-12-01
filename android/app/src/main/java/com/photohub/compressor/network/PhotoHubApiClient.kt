@@ -1414,6 +1414,9 @@ class PhotoHubApiClient(
         private const val INITIAL_RANGE_BYTES = 1L * 1024L * 1024L
         private const val MAX_EXTRA_PARALLEL_SEGMENTS = 4
         private const val PROGRESS_STEP_BYTES = 128L * 1024L
+        private const val CHUNK_RESUME_PREFS = "photohub_android_chunked_resume_v1"
+        private const val CHUNKED_UPLOAD_THRESHOLD_BYTES = 16L * 1024L * 1024L
+        private const val CHUNKED_UPLOAD_PART_BYTES = 5 * 1024 * 1024
     }
 
     fun invalidatePhotosEtagCache() {
@@ -2058,11 +2061,5 @@ class PhotoHubApiClient(
                 ?: "Server hash (${serverHash ?: "null"}) did not match local master (${expectedSha256.take(12)}…)"
             throw IOException(detail)
         }
-    }
-
-    companion object {
-        private const val CHUNK_RESUME_PREFS = "photohub_android_chunked_resume_v1"
-        private const val CHUNKED_UPLOAD_THRESHOLD_BYTES = 16L * 1024L * 1024L
-        private const val CHUNKED_UPLOAD_PART_BYTES = 5 * 1024 * 1024
     }
 }

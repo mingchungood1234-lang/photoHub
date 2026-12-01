@@ -4069,7 +4069,7 @@ private struct SmartCleanupSheetView: View {
         isTrashing = true
         defer { isTrashing = false }
         do {
-            _ = try await PhotoHubAPIClient(settings: settings).movePhotosToTrash(hashes: hashes)
+            _ = try await PhotoHubAPIClient(settings: settings).moveServerPhotosToTrash(hashes: hashes)
             onTrashCompleted(hashes.count)
         } catch {
             errorText = error.localizedDescription

@@ -1098,7 +1098,7 @@ private fun CloudControlBar(
             onDismiss = { showCleanupDialog = false },
             onTrashCompleted = {
                 showCleanupDialog = false
-                viewModel.refresh(forceRefresh = true)
+                viewModel.loadPhotos()
             }
         )
     }
