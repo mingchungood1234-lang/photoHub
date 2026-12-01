@@ -203,7 +203,11 @@ class HashIndex {
     this.hashIndexFile = hashIndexFile;
     this.sqliteFile = resolveSqlitePath(hashIndexFile);
     this.sqliteStore = null;
-    this.storageEngine = 'json';
+    this.storageEngine =
+      String(process.env.INDEX_STORAGE_ENGINE || 'sqlite').trim().toLowerCase() !== 'json' &&
+      isSqliteSupported()
+        ? 'sqlite'
+        : 'json';
     this.scanStorageOnStartup = scanStorageOnStartup;
     this.shouldExcludePath =
       typeof shouldExcludePath === 'function' ? shouldExcludePath : null;

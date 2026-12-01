@@ -103,6 +103,9 @@ async function startTestServer(extraOverrides = {}) {
       if (typeof app.locals.flushAllIndexes === 'function') {
         await app.locals.flushAllIndexes({ close: true });
       }
+      if (typeof server.closeAllConnections === 'function') {
+        server.closeAllConnections();
+      }
       await new Promise((resolve) => server.close(resolve));
       await fsp.rm(tmpRoot, { recursive: true, force: true });
     },
@@ -1464,7 +1467,6 @@ test('Admin refresh and rescan do not create phantom root user slot in multi-use
   // Also test self-healing when an older server run already left polluted user-folder entries
   // inside data/hash-index.json and API_KEY is enabled alongside USER_KEYS.
   const preRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'photohub-prepolluted-'));
-  t.after(() => fsp.rm(preRoot, { recursive: true, force: true }));
   const preStorage = path.join(preRoot, 'uploads');
   const preData = path.join(preRoot, 'data');
   await fsp.mkdir(path.join(preStorage, 'mingchun', '2026', '01'), { recursive: true });
@@ -1495,7 +1497,10 @@ test('Admin refresh and rescan do not create phantom root user slot in multi-use
     adminKey: 'heal_admin_secret',
     scanStorageOnStartup: true,
   });
-  t.after(() => ctxPolluted.cleanup());
+  t.after(async () => {
+    await ctxPolluted.cleanup();
+    await fsp.rm(preRoot, { recursive: true, force: true });
+  });
 
   await ctxPolluted.request('/api/admin/rescan', {
     method: 'POST',
@@ -3453,7 +3458,6 @@ test('Multi-format GPS extraction (HEIC, MOV, MP4, PNG, WebP), automatic GPS bac
   // boot a fresh server with scanStorageOnStartup: false (no googleMapsApiKey), and verify GET /api/photos/map auto-backfills HEIC GPS!
   const legacyStorageDir = path.join(ctx.storageDir, 'map_user');
   const legacyDataDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'photohub-legacy-map-'));
-  t.after(() => fsp.rm(legacyDataDir, { recursive: true, force: true }));
   const heicDiskRel = String(heicJson.savedPath || '').replace(/^map_user\//, '');
   await fsp.writeFile(
     path.join(legacyDataDir, 'hash-index.json'),
@@ -3477,7 +3481,10 @@ test('Multi-format GPS extraction (HEIC, MOV, MP4, PNG, WebP), automatic GPS bac
     dataDir: legacyDataDir,
     scanStorageOnStartup: false,
   });
-  t.after(() => legacyCtx.cleanup());
+  t.after(async () => {
+    await legacyCtx.cleanup();
+    await fsp.rm(legacyDataDir, { recursive: true, force: true });
+  });
 
   const legacyMapRes = await legacyCtx.request('/api/photos/map');
   assert.equal(legacyMapRes.status, 200);
