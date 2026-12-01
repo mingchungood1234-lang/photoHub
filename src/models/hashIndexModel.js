@@ -18,6 +18,7 @@ const fsp = require('fs/promises');
 const path = require('path');
 const crypto = require('crypto');
 const { readMediaExifMetadata, EXIF_SCHEMA_VERSION, reverseGeocodeOffline } = require('../services/exifGeoService');
+const { isSqliteSupported, resolveSqlitePath, SqliteHashStore } = require('../services/sqliteStoreService');
 
 function computeBufferSha256(buffer) {
   return crypto.createHash('sha256').update(buffer).digest('hex');
@@ -200,6 +201,9 @@ class HashIndex {
   }) {
     this.storageDir = storageDir;
     this.hashIndexFile = hashIndexFile;
+    this.sqliteFile = resolveSqlitePath(hashIndexFile);
+    this.sqliteStore = null;
+    this.storageEngine = 'json';
     this.scanStorageOnStartup = scanStorageOnStartup;
     this.shouldExcludePath =
       typeof shouldExcludePath === 'function' ? shouldExcludePath : null;
@@ -260,35 +264,75 @@ class HashIndex {
     }
 
     let prunedExcluded = false;
-    try {
-      const raw = await fsp.readFile(this.hashIndexFile, 'utf8');
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object') {
-        for (const [hash, entry] of Object.entries(parsed)) {
-          if (entry && entry.relativePath) {
-            const relSlash = String(entry.relativePath).replace(/\\/g, '/');
-            if (entry.storageType !== 's3' && this.shouldExcludePath && this.shouldExcludePath(relSlash, false)) {
-              prunedExcluded = true;
-              continue;
-            }
-            const normalizedHash = hash.toLowerCase();
-            this.records.set(normalizedHash, entry);
-            if (entry.proxyHash && typeof entry.proxyHash === 'string') {
-              this.proxyToMaster.set(entry.proxyHash.toLowerCase(), normalizedHash);
-            }
-            if (Array.isArray(entry.proxyHashes)) {
-              for (const pHash of entry.proxyHashes) {
-                if (typeof pHash === 'string' && pHash.trim()) {
-                  this.proxyToMaster.set(pHash.trim().toLowerCase(), normalizedHash);
-                }
+    const ingestEntries = (entries) => {
+      for (const [hash, entry] of entries) {
+        if (entry && entry.relativePath) {
+          const relSlash = String(entry.relativePath).replace(/\\/g, '/');
+          if (entry.storageType !== 's3' && this.shouldExcludePath && this.shouldExcludePath(relSlash, false)) {
+            prunedExcluded = true;
+            continue;
+          }
+          const normalizedHash = String(hash).toLowerCase();
+          this.records.set(normalizedHash, entry);
+          if (entry.proxyHash && typeof entry.proxyHash === 'string') {
+            this.proxyToMaster.set(entry.proxyHash.toLowerCase(), normalizedHash);
+          }
+          if (Array.isArray(entry.proxyHashes)) {
+            for (const pHash of entry.proxyHashes) {
+              if (typeof pHash === 'string' && pHash.trim()) {
+                this.proxyToMaster.set(pHash.trim().toLowerCase(), normalizedHash);
               }
             }
           }
         }
       }
-    } catch (err) {
-      if (err.code !== 'ENOENT') {
-        console.warn('Warning: could not read hash index file, starting fresh:', err.message);
+    };
+
+    const wantsSqlite =
+      String(process.env.INDEX_STORAGE_ENGINE || 'sqlite').trim().toLowerCase() !== 'json' &&
+      isSqliteSupported();
+
+    let loadedFromSqlite = false;
+    if (wantsSqlite && this.sqliteFile) {
+      try {
+        this.sqliteStore = new SqliteHashStore(this.sqliteFile);
+        this.storageEngine = 'sqlite';
+        const rows = this.sqliteStore.loadAll();
+        if (rows.length > 0) {
+          ingestEntries(rows);
+          loadedFromSqlite = true;
+        }
+      } catch (err) {
+        console.warn(`Warning: SQLite WAL store unavailable (${this.sqliteFile}), falling back to JSON:`, err.message);
+        this.sqliteStore = null;
+        this.storageEngine = 'json';
+      }
+    }
+
+    let migratedFromJson = false;
+    if (!loadedFromSqlite) {
+      try {
+        const raw = await fsp.readFile(this.hashIndexFile, 'utf8');
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          ingestEntries(Object.entries(parsed));
+          if (this.sqliteStore && this.records.size > 0) {
+            migratedFromJson = true;
+          }
+        }
+      } catch (err) {
+        if (err.code !== 'ENOENT') {
+          console.warn('Warning: could not read hash index file, starting fresh:', err.message);
+        }
+      }
+    }
+
+    if (migratedFromJson && this.sqliteStore) {
+      try {
+        this.sqliteStore.syncFromMap(this.records);
+        this.sqliteStore.setMeta('migrated_from_json_at', new Date().toISOString());
+      } catch (err) {
+        console.warn('Warning: could not migrate JSON hash index into SQLite:', err.message);
       }
     }
 
@@ -1364,6 +1408,12 @@ class HashIndex {
   }
 
   async _writeSnapshotToDisk() {
+    if (this.sqliteStore && !this.sqliteStore.closed) {
+      this.sqliteStore.syncFromMap(this.records);
+      if (String(process.env.INDEX_JSON_MIRROR || '').trim().toLowerCase() !== 'true') {
+        return;
+      }
+    }
     const obj = Object.fromEntries(this.records.entries());
     const tmpFile = `${this.hashIndexFile}.${process.pid}.tmp`;
     // Compact JSON reduces disk footprint & serialize/parse CPU by ~40% vs pretty-printed JSON.
@@ -1414,9 +1464,12 @@ class HashIndex {
     return run;
   }
 
-  async flush() {
+  async flush({ close = false } = {}) {
     if (this._isPersisting || this._dirtyWhilePersisting) {
       await this.writePromise;
+    }
+    if (close && this.sqliteStore && !this.sqliteStore.closed) {
+      this.sqliteStore.checkpointAndClose();
     }
   }
 }

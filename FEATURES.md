@@ -141,6 +141,11 @@
 
 ## Changelog
 
+- **2026-12-01:** Implemented **Phase 1 — Backend Stability Foundation**:
+  - **SQLite WAL Hash Index (`src/services/sqliteStoreService.js`):** Uses Node.js built-in `node:sqlite` (`DatabaseSync`, zero native npm deps) in `WAL` mode (`synchronous=NORMAL`, `busy_timeout=5000`) with ACID `BEGIN IMMEDIATE` transactions and automatic one-time migration from legacy `hash-index*.json` files (leaving the original `.json` untouched as a safe backup; set `INDEX_STORAGE_ENGINE=json` to opt out).
+  - **Structured Logging & Correlation IDs (`src/services/loggerService.js`):** Added `X-Request-Id` middleware (reusing valid incoming request IDs or minting a 16-hex ID) and structured JSON/pretty logger (`LOG_FORMAT=json|pretty`, `LOG_LEVEL=debug|info|warn|error`).
+  - **Readiness Probe & Graceful Shutdown (`GET /api/ready`, `src/server.js`):** Added `/api/ready` checking data/storage writeability and SQLite WAL store health (immediately returning `503` on `SIGINT`/`SIGTERM`), plus graceful server draining, `proxyQueue.waitForIdle(5000)`, and `PRAGMA wal_checkpoint(TRUNCATE)` on exit.
+  - **Backend CI (`.github/workflows/backend-ci.yml`):** Added automated GitHub Actions CI running syntax checks, full `npm test` (both SQLite WAL and legacy JSON compatibility), `npm audit --omit=dev --audit-level=high`, and `docker build` verification on every push/PR.
 - **2026-12-01:** Implemented **Mobile App Polish (iOS & Android)** and **Webpage & Map Polish (`v19`)**:
   - **Backend:** Added `PATCH /api/photo/:hash/metadata` (and `POST` alias + `/api/web-node/photo/:hash/metadata` Gateway proxy allowlist) via `HashIndex.updatePhotoMetadata` to atomically update `photoDate`, `takenAt`, `locationLabel`, and `gpsLat`/`gpsLng` across canonical + alias keys.
   - **Webpage & Map (`v19`):** Added inline Date & Location editor form (`#lbMetaEditForm`) inside the Lightbox Details drawer; added native MapLibre GL **Heatmap** toggle (`#mapHeatmapBtn`) and **Pin Hover Preview Card** (`#mapPinHoverCard` with up to 4 mini-thumbnails) on OpenFreeMap; added instant 5-second **Undo Toast** (`showUndoToast`) on single-photo soft-Trash in Lightbox; surfaced active `userFolder` & `nodeId` in `#storageSplitLabel` and user chip tooltip; bumped PWA cache to `photohub-shell-v19`.

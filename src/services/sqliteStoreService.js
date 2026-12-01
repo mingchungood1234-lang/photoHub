@@ -1,0 +1,213 @@
+/**
+ * SQLITE WAL PERSISTENCE ENGINE (`node:sqlite` built-in, zero native npm deps)
+ *
+ * Where this belongs: `src/services/sqliteStoreService.js`.
+ * Used by: `src/models/hashIndexModel.js` (per-user photo index) and `/api/ready`.
+ *
+ * Why SQLite WAL:
+ *   - Crash-safe ACID transactions (`BEGIN IMMEDIATE ... COMMIT`) instead of full JSON rewrites.
+ *   - Built directly into Node.js 22.13+ / 24 (`node:sqlite`), requiring zero C++ compilation
+ *     on Windows, macOS, Debian, or Alpine Docker images.
+ *   - Automatic one-time migration from legacy `hash-index*.json` files without deleting them.
+ */
+
+const path = require('path');
+
+let sqliteModule = null;
+let sqliteChecked = false;
+
+function getSqliteModule() {
+  if (sqliteChecked) return sqliteModule;
+  sqliteChecked = true;
+  try {
+    // eslint-disable-next-line global-require
+    const mod = require('node:sqlite');
+    if (mod && typeof mod.DatabaseSync === 'function') {
+      sqliteModule = mod;
+    }
+  } catch {
+    sqliteModule = null;
+  }
+  return sqliteModule;
+}
+
+function isSqliteSupported() {
+  return Boolean(getSqliteModule());
+}
+
+function resolveSqlitePath(jsonFilePath) {
+  const raw = String(jsonFilePath || '');
+  if (!raw) return '';
+  if (raw.toLowerCase().endsWith('.json')) {
+    return `${raw.slice(0, -5)}.sqlite`;
+  }
+  return `${raw}.sqlite`;
+}
+
+class SqliteHashStore {
+  constructor(dbPath) {
+    const mod = getSqliteModule();
+    if (!mod) {
+      throw new Error('node:sqlite is not available in this Node.js runtime');
+    }
+    this.dbPath = dbPath;
+    this.db = new mod.DatabaseSync(dbPath);
+    this.closed = false;
+    this._knownKeys = new Set();
+
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA busy_timeout = 5000;
+      PRAGMA temp_store = MEMORY;
+      CREATE TABLE IF NOT EXISTS hash_records (
+        hash TEXT PRIMARY KEY NOT NULL,
+        photo_date TEXT,
+        is_favorite INTEGER NOT NULL DEFAULT 0,
+        deleted_at TEXT,
+        keep_original INTEGER NOT NULL DEFAULT 0,
+        gps_lat REAL,
+        gps_lng REAL,
+        updated_at TEXT NOT NULL,
+        payload TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_hash_records_date ON hash_records (photo_date);
+      CREATE INDEX IF NOT EXISTS idx_hash_records_deleted ON hash_records (deleted_at);
+      CREATE INDEX IF NOT EXISTS idx_hash_records_fav ON hash_records (is_favorite);
+      CREATE TABLE IF NOT EXISTS meta (
+        key TEXT PRIMARY KEY NOT NULL,
+        value TEXT NOT NULL
+      );
+    `);
+
+    this._stmtUpsert = this.db.prepare(`
+      INSERT INTO hash_records (
+        hash, photo_date, is_favorite, deleted_at, keep_original, gps_lat, gps_lng, updated_at, payload
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(hash) DO UPDATE SET
+        photo_date = excluded.photo_date,
+        is_favorite = excluded.is_favorite,
+        deleted_at = excluded.deleted_at,
+        keep_original = excluded.keep_original,
+        gps_lat = excluded.gps_lat,
+        gps_lng = excluded.gps_lng,
+        updated_at = excluded.updated_at,
+        payload = excluded.payload
+    `);
+    this._stmtDelete = this.db.prepare('DELETE FROM hash_records WHERE hash = ?');
+    this._stmtSelectAll = this.db.prepare('SELECT hash, payload FROM hash_records');
+    this._stmtSetMeta = this.db.prepare(`
+      INSERT INTO meta (key, value) VALUES (?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value
+    `);
+    this._stmtGetMeta = this.db.prepare('SELECT value FROM meta WHERE key = ?');
+    this._stmtPing = this.db.prepare('SELECT 1 AS ok');
+  }
+
+  loadAll() {
+    if (this.closed) return [];
+    const rows = this._stmtSelectAll.all();
+    this._knownKeys.clear();
+    const out = [];
+    for (const row of rows) {
+      if (!row || typeof row.hash !== 'string' || typeof row.payload !== 'string') continue;
+      try {
+        const parsed = JSON.parse(row.payload);
+        if (parsed && typeof parsed === 'object') {
+          this._knownKeys.add(row.hash);
+          out.push([row.hash, parsed]);
+        }
+      } catch {
+        // Skip any malformed row safely
+      }
+    }
+    return out;
+  }
+
+  syncFromMap(recordsMap) {
+    if (this.closed) return;
+    const nowIso = new Date().toISOString();
+    const nextKeys = new Set();
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const [rawHash, entry] of recordsMap.entries()) {
+        if (!entry || typeof entry !== 'object') continue;
+        const hash = String(rawHash).toLowerCase();
+        nextKeys.add(hash);
+        const photoDate = typeof entry.photoDate === 'string' ? entry.photoDate : null;
+        const isFav = entry.isFavorite ? 1 : 0;
+        const deletedAt = typeof entry.deletedAt === 'string' ? entry.deletedAt : null;
+        const keepOrig = entry.keepOriginalOnDevice ? 1 : 0;
+        const gpsLat = typeof entry.gpsLat === 'number' && Number.isFinite(entry.gpsLat) ? entry.gpsLat : null;
+        const gpsLng = typeof entry.gpsLng === 'number' && Number.isFinite(entry.gpsLng) ? entry.gpsLng : null;
+        this._stmtUpsert.run(
+          hash,
+          photoDate,
+          isFav,
+          deletedAt,
+          keepOrig,
+          gpsLat,
+          gpsLng,
+          nowIso,
+          JSON.stringify(entry)
+        );
+      }
+
+      for (const oldHash of this._knownKeys) {
+        if (!nextKeys.has(oldHash)) {
+          this._stmtDelete.run(oldHash);
+        }
+      }
+
+      this.db.exec('COMMIT');
+      this._knownKeys = nextKeys;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback errors
+      }
+      throw err;
+    }
+  }
+
+  setMeta(key, value) {
+    if (this.closed) return;
+    this._stmtSetMeta.run(String(key), String(value));
+  }
+
+  getMeta(key) {
+    if (this.closed) return null;
+    const row = this._stmtGetMeta.get(String(key));
+    return row ? row.value : null;
+  }
+
+  ping() {
+    if (this.closed) return false;
+    const row = this._stmtPing.get();
+    return Boolean(row && row.ok === 1);
+  }
+
+  checkpointAndClose() {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    } catch {
+      // Best-effort WAL checkpoint
+    }
+    try {
+      this.db.close();
+    } catch {
+      // Ignore double-close
+    }
+  }
+}
+
+module.exports = {
+  isSqliteSupported,
+  resolveSqlitePath,
+  SqliteHashStore,
+  SQLITE_SCHEMA_VERSION: 1,
+};

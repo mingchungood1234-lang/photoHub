@@ -100,6 +100,9 @@ async function startTestServer(extraOverrides = {}) {
       if (app.locals.proxyQueue) {
         await app.locals.proxyQueue.waitForIdle(3000);
       }
+      if (typeof app.locals.flushAllIndexes === 'function') {
+        await app.locals.flushAllIndexes({ close: true });
+      }
       await new Promise((resolve) => server.close(resolve));
       await fsp.rm(tmpRoot, { recursive: true, force: true });
     },
@@ -1733,6 +1736,9 @@ test('Ordered node allocation prefers node1 and spills new users to node2 when n
       storageDir,
       dataDir,
       async cleanup() {
+        if (typeof app.locals.flushAllIndexes === 'function') {
+          await app.locals.flushAllIndexes({ close: true });
+        }
         await new Promise((resolve) => server.close(resolve));
         await fsp.rm(tmpRoot, { recursive: true, force: true });
       },
@@ -1795,6 +1801,9 @@ test('Ordered node allocation prefers node1 and spills new users to node2 when n
   gwApp.locals.config.storageNodes[0].url = gwBaseUrl;
 
   t.after(async () => {
+    if (typeof gwApp.locals.flushAllIndexes === 'function') {
+      await gwApp.locals.flushAllIndexes({ close: true });
+    }
     await new Promise((resolve) => gwServer.close(resolve));
     await fsp.rm(gwTmpRoot, { recursive: true, force: true });
   });
@@ -2070,9 +2079,14 @@ test('GET /api/photos returns ETag, serves 304 Not Modified when unchanged, and 
     const body2 = await second.json();
     assert.equal(body2.total, 1);
 
-    // Confirm compact JSON index on disk (no pretty-print indentation bloat)
-    const rawIndex = await fsp.readFile(path.join(ctx.dataDir, 'hash-index.json'), 'utf8');
-    assert.equal(rawIndex.includes('\n  '), false);
+    // Confirm index is persisted cleanly on disk (SQLite WAL by default, or compact JSON when opted out)
+    if (ctx.app.locals.hashIndex.storageEngine === 'sqlite') {
+      const stat = await fsp.stat(path.join(ctx.dataDir, 'hash-index.sqlite'));
+      assert.ok(stat.size > 0);
+    } else {
+      const rawIndex = await fsp.readFile(path.join(ctx.dataDir, 'hash-index.json'), 'utf8');
+      assert.equal(rawIndex.includes('\n  '), false);
+    }
   } finally {
     await ctx.cleanup();
   }
@@ -4701,6 +4715,11 @@ test('50. Changing a user storage node routes webpage & /api/web-node/* live to 
   const customGwBaseUrl = `http://127.0.0.1:${customGwServer.address().port}`;
 
   t.after(async () => {
+    await Promise.all([
+      gpuApp.locals.flushAllIndexes?.({ close: true }),
+      gwApp.locals.flushAllIndexes?.({ close: true }),
+      customGwApp.locals.flushAllIndexes?.({ close: true }),
+    ]);
     await new Promise((r) => gpuServer.close(r));
     await new Promise((r) => gwServer.close(r));
     await new Promise((r) => customGwServer.close(r));
@@ -5324,6 +5343,11 @@ test('54) Webpage with GATEWAY_URL fetches each user storage node from the exist
   const webOnlyBaseUrl = `http://127.0.0.1:${webOnlyServer.address().port}`;
 
   t.after(async () => {
+    await Promise.all([
+      gpuApp.locals.flushAllIndexes?.({ close: true }),
+      gwApp.locals.flushAllIndexes?.({ close: true }),
+      webOnlyApp.locals.flushAllIndexes?.({ close: true }),
+    ]);
     await new Promise((r) => gpuServer.close(r));
     await new Promise((r) => gwServer.close(r));
     await new Promise((r) => webOnlyServer.close(r));
@@ -5722,4 +5746,97 @@ test('57) Metadata edit API (PATCH /api/photo/:hash/metadata), Webpage v19 polis
 
   assert.ok(iosApi.includes('func fetchAlbums()') && iosApi.includes('func createAlbum(') && iosApi.includes('func fetchCleanupSuggestions(') && iosApi.includes('func updatePhotoMetadata('));
   assert.ok(iosGallery.includes('ServerAlbumsSheetView') && iosGallery.includes('SmartCleanupSheetView'));
+});
+
+test('58) Phase 1 stability: SQLite WAL persistence + legacy JSON auto-migration, X-Request-Id, /api/ready probe, and backend-ci.yml', async (t) => {
+  // 1. Seed a legacy hash-index.json before startup and verify automatic migration into SQLite WAL (when SQLite active)
+  const migRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'photohub-phase1-'));
+  const migStorage = path.join(migRoot, 'uploads');
+  const migData = path.join(migRoot, 'data');
+  await fsp.mkdir(path.join(migStorage, '2025', '2025-08-15'), { recursive: true });
+  await fsp.mkdir(migData, { recursive: true });
+
+  const legacyBytes = Buffer.from('LEGACY_JSON_MIGRATION_PHOTO_BYTES_2026');
+  const legacyHash = crypto.createHash('sha256').update(legacyBytes).digest('hex');
+  await fsp.writeFile(path.join(migStorage, '2025', '2025-08-15', 'LEGACY_MIG.JPG'), legacyBytes);
+  await fsp.writeFile(
+    path.join(migData, 'hash-index.json'),
+    JSON.stringify({
+      [legacyHash]: {
+        hash: legacyHash,
+        diskHash: legacyHash,
+        relativePath: '2025/2025-08-15/LEGACY_MIG.JPG',
+        originalName: 'LEGACY_MIG.JPG',
+        size: legacyBytes.length,
+        photoDate: '2025-08-15',
+        uploadedAt: '2025-08-15T09:00:00.000Z',
+        isFavorite: true,
+      },
+    }),
+    'utf8'
+  );
+
+  const ctx = await startTestServer({
+    storageDir: migStorage,
+    dataDir: migData,
+    apiKey: 'phase1-key',
+    requireAuth: true,
+    rateLimitEnabled: false,
+    scanStorageOnStartup: false,
+  });
+  t.after(async () => {
+    await ctx.cleanup();
+    await fsp.rm(migRoot, { recursive: true, force: true });
+  });
+
+  // 2. /api/health reports indexEngine and echoes/generates X-Request-Id
+  const customReqId = 'req-phase1-trace-001';
+  const healthRes = await ctx.request('/api/health', {
+    headers: { 'X-Request-Id': customReqId },
+  });
+  assert.equal(healthRes.status, 200);
+  assert.equal(healthRes.headers['x-request-id'], customReqId);
+  const healthBody = await healthRes.json();
+  const expectedEngine =
+    String(process.env.INDEX_STORAGE_ENGINE || 'sqlite').trim().toLowerCase() === 'json' ? 'json' : 'sqlite';
+  assert.equal(healthBody.indexEngine, expectedEngine);
+
+  // Auto-generated X-Request-Id when caller does not send one
+  const readyRes = await ctx.request('/api/ready');
+  assert.equal(readyRes.status, 200);
+  assert.ok(readyRes.headers['x-request-id'] && readyRes.headers['x-request-id'].length >= 8);
+  const readyBody = await readyRes.json();
+  assert.equal(readyBody.ready, true);
+  assert.equal(readyBody.checks.dataDir, true);
+  assert.equal(readyBody.checks.storage, true);
+  assert.equal(readyBody.checks.indexStore, true);
+
+  // 3. Verify legacy photo migrated cleanly and persists across mutations
+  const listRes = await ctx.request('/api/photos', {
+    headers: { Authorization: 'Bearer phase1-key' },
+  });
+  assert.equal(listRes.status, 200);
+  const listBody = await listRes.json();
+  assert.equal(listBody.total, 1);
+  assert.equal(listBody.photos[0].originalName, 'LEGACY_MIG.JPG');
+  assert.equal(listBody.photos[0].isFavorite, true);
+
+  if (expectedEngine === 'sqlite') {
+    const sqliteStat = await fsp.stat(path.join(migData, 'hash-index.sqlite'));
+    assert.ok(sqliteStat.size > 0, 'hash-index.sqlite must be created on migration');
+    const jsonStillExists = await fsp.access(path.join(migData, 'hash-index.json')).then(() => true, () => false);
+    assert.equal(jsonStillExists, true, 'Original hash-index.json backup must be preserved');
+  }
+
+  // 4. Readiness probe flips to 503 immediately during graceful shutdown
+  ctx.app.locals.isShuttingDown = true;
+  const drainingRes = await ctx.request('/api/ready');
+  assert.equal(drainingRes.status, 503);
+  const drainingBody = await drainingRes.json();
+  assert.equal(drainingBody.ready, false);
+  assert.equal(drainingBody.reason, 'shutting_down');
+
+  // 5. Verify Backend CI workflow exists with test, audit, and Docker build jobs
+  const ciYml = await fsp.readFile(path.join(__dirname, '..', '.github', 'workflows', 'backend-ci.yml'), 'utf8');
+  assert.ok(ciYml.includes('npm test') && ciYml.includes('npm audit') && ciYml.includes('docker build'));
 });

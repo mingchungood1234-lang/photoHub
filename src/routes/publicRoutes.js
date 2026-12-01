@@ -21,6 +21,7 @@ function createPublicRoutes({ healthController, authController, shareController,
   const zipGuard = securityGuards.zipConcurrencyGuard || noop;
 
   router.get('/health', healthController.getHealth);
+  router.get('/ready', healthController.getReady);
   router.get('/node/capacity', healthController.getNodeCapacity);
   router.get('/auth/config', authController.getConfig);
   router.get('/auth/google/start', authLimit, authController.startGoogleAuth);

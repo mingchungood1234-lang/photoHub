@@ -12,6 +12,7 @@ const http = require('http');
 const https = require('https');
 const { createApp } = require('./app');
 const { getCapabilities: getProxyCapabilities } = require('./services/proxyService');
+const { logger } = require('./services/loggerService');
 
 // `require.main === module` is true ONLY when you run `node src/server.js` directly
 // (and false when another file like a test imports `./server` via `require`).
@@ -72,34 +73,50 @@ if (require.main === module) {
       }
 
       let shuttingDown = false;
-      const shutdown = () => {
+      const shutdown = (signal = 'SIGTERM') => {
         if (shuttingDown) return;
         shuttingDown = true;
-        const flushFn = app.locals && app.locals.flushAllIndexes;
-        Promise.resolve(typeof flushFn === 'function' ? flushFn() : null)
+        if (app.locals) {
+          app.locals.isShuttingDown = true;
+        }
+        logger.info('Graceful shutdown initiated', { signal });
+
+        const hardTimeout = setTimeout(() => {
+          logger.warn('Graceful shutdown timed out; forcing exit', { signal });
+          process.exit(0);
+        }, 10_000);
+        if (typeof hardTimeout.unref === 'function') hardTimeout.unref();
+
+        Promise.all(servers.map((s) => new Promise((resolve) => s.close(resolve))))
           .catch(() => {})
+          .then(async () => {
+            if (app.locals && app.locals.proxyQueue && typeof app.locals.proxyQueue.waitForIdle === 'function') {
+              await app.locals.proxyQueue.waitForIdle(5000).catch(() => {});
+            }
+            const flushFn = app.locals && app.locals.flushAllIndexes;
+            if (typeof flushFn === 'function') {
+              await flushFn({ close: true }).catch(() => {});
+            }
+          })
           .finally(() => {
-            Promise.all(
-              servers.map((s) => new Promise((resolve) => s.close(resolve)))
-            ).finally(() => process.exit(0));
-            setTimeout(() => process.exit(0), 3000).unref();
+            clearTimeout(hardTimeout);
+            logger.info('Graceful shutdown complete', { signal });
+            process.exit(0);
           });
       };
-      process.once('SIGINT', shutdown);
-      process.once('SIGTERM', shutdown);
+      process.once('SIGINT', () => shutdown('SIGINT'));
+      process.once('SIGTERM', () => shutdown('SIGTERM'));
       process.on('unhandledRejection', (reason) => {
-        console.error(
-          `[${new Date().toISOString()}] UNHANDLED PROMISE REJECTION (kept alive):`,
-          reason instanceof Error ? reason.stack || reason.message : reason
-        );
+        logger.error('Unhandled promise rejection (kept alive)', {
+          reason: reason instanceof Error ? reason.stack || reason.message : String(reason),
+        });
       });
       process.on('uncaughtException', (err) => {
-        console.error(
-          `[${new Date().toISOString()}] UNCAUGHT EXCEPTION (flushing indexes before exit):`,
-          err && (err.stack || err.message || err)
-        );
+        logger.error('Uncaught exception (flushing indexes before exit)', {
+          error: err && (err.stack || err.message || String(err)),
+        });
         const flushFn = app.locals && app.locals.flushAllIndexes;
-        Promise.resolve(typeof flushFn === 'function' ? flushFn() : null)
+        Promise.resolve(typeof flushFn === 'function' ? flushFn({ close: true }) : null)
           .catch(() => {})
           .finally(() => process.exit(1));
         setTimeout(() => process.exit(1), 3000).unref();

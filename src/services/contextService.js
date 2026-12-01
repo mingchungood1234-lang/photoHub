@@ -577,10 +577,10 @@ function createContextService(config, { userDirectory = null } = {}) {
     return rescanned;
   }
 
-  async function flushAllIndexes() {
-    await defaultHashIndex.flush().catch(() => {});
+  async function flushAllIndexes({ close = false } = {}) {
+    await defaultHashIndex.flush({ close }).catch(() => {});
     for (const ctx of folderContexts.values()) {
-      await ctx.hashIndex.flush().catch(() => {});
+      await ctx.hashIndex.flush({ close }).catch(() => {});
     }
   }
 

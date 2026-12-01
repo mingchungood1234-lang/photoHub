@@ -47,6 +47,7 @@ const {
   createConcurrencyGuard,
 } = require('./middleware/securityMiddleware');
 const { errorMiddleware } = require('./middleware/errorMiddleware');
+const { createRequestIdMiddleware } = require('./services/loggerService');
 const { createHealthController } = require('./controllers/healthController');
 const { createAuthController } = require('./controllers/authController');
 const { createAccountController } = require('./controllers/accountController');
@@ -110,6 +111,7 @@ async function createApp(configOverrides = {}) {
   app.locals.hashIndex = contextService.defaultHashIndex;
   app.locals.folderContexts = contextService.folderContexts;
   app.locals.flushAllIndexes = contextService.flushAllIndexes;
+  app.locals.isShuttingDown = false;
   app.locals.proxyQueue = proxyQueue;
   app.locals.sessionSecret = sessionSecret;
   app.locals.runStorageHygiene = (opts = {}) =>
@@ -123,7 +125,8 @@ async function createApp(configOverrides = {}) {
     hygieneTimer.unref();
   }
 
-  // Global security headers & malformed URL/null-byte protection
+  // Global request correlation ID, security headers & malformed URL/null-byte protection
+  app.use(createRequestIdMiddleware());
   app.use(securityHeadersMiddleware);
   app.use(requestSanityMiddleware);
 
@@ -209,7 +212,14 @@ async function createApp(configOverrides = {}) {
       enabled: rlEnabled,
       keyGenerator: (req) => resolveVerifiedRateLimitIdentity(req).key,
       skip: (req) => {
-        if (req.path === '/health' || req.path === '/api/health') return true;
+        if (
+          req.path === '/health' ||
+          req.path === '/api/health' ||
+          req.path === '/ready' ||
+          req.path === '/api/ready'
+        ) {
+          return true;
+        }
         if (
           isBulkMediaTransferPath(req) &&
           (resolveVerifiedRateLimitIdentity(req).authenticated || isOpenLocalMode)

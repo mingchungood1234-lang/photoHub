@@ -7,6 +7,8 @@
  * Used by: Docker health checks and Android/iOS apps pre-warming TLS sockets before downloads.
  */
 
+const fs = require('fs');
+const fsp = require('fs/promises');
 const { isS3Configured, isPrimaryS3Backend } = require('../services/s3Service');
 const { getCapabilities: getProxyCapabilities } = require('../services/proxyService');
 
@@ -21,11 +23,63 @@ function createHealthController({ config, contextService, nodeAllocationService 
         configuredUsers: contextService.folderContexts.size,
         storageDir: config.storageDir,
         storageBackend: isPrimaryS3Backend(config) ? 's3' : 'disk',
+        indexEngine: (contextService.defaultHashIndex && contextService.defaultHashIndex.storageEngine) || 'json',
         s3Enabled: isS3Configured(config.s3),
         videoEncoder: caps ? caps.videoEncoder : null,
         nvencEnabled: Boolean(caps && caps.nvenc),
         heicSupported: Boolean(caps && caps.heicSupported),
         hdrTonemap: Boolean(caps && caps.hdrTonemap),
+      });
+    },
+
+    async getReady(req, res) {
+      if (req.app && req.app.locals && req.app.locals.isShuttingDown) {
+        return res.status(503).json({
+          success: false,
+          ready: false,
+          reason: 'shutting_down',
+        });
+      }
+
+      const checks = {
+        dataDir: false,
+        storage: false,
+        indexStore: false,
+      };
+      try {
+        await fsp.access(config.dataDir, fs.constants.R_OK | fs.constants.W_OK);
+        checks.dataDir = true;
+      } catch {
+        checks.dataDir = false;
+      }
+
+      const primaryS3 = isPrimaryS3Backend(config);
+      if (primaryS3) {
+        checks.storage = isS3Configured(config.s3);
+      } else {
+        try {
+          await fsp.access(config.storageDir, fs.constants.R_OK | fs.constants.W_OK);
+          checks.storage = true;
+        } catch {
+          checks.storage = false;
+        }
+      }
+
+      const defaultIndex = contextService.defaultHashIndex;
+      if (defaultIndex && defaultIndex.sqliteStore) {
+        checks.indexStore = defaultIndex.sqliteStore.ping();
+      } else {
+        checks.indexStore = true;
+      }
+
+      const ready = checks.dataDir && checks.storage && checks.indexStore;
+      return res.status(ready ? 200 : 503).json({
+        success: ready,
+        ready,
+        indexEngine: (defaultIndex && defaultIndex.storageEngine) || 'json',
+        storageBackend: primaryS3 ? 's3' : 'disk',
+        uptimeSeconds: Math.round(process.uptime()),
+        checks,
       });
     },
 
