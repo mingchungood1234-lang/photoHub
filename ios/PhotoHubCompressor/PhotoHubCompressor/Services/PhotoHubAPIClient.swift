@@ -2595,7 +2595,7 @@ final class PhotoHubAPIClient {
     ) async throws -> GoogleExchangeResponse {
         let baseStr = gatewayURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let url = URL(string: baseStr + "/api/auth/apple") else {
-            throw APIClientError.invalidURL
+            throw APIClientError.invalidServerURL
         }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
