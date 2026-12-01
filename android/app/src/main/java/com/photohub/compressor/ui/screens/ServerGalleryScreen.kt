@@ -49,9 +49,13 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.photohub.compressor.ShareOriginalActivity
+import com.photohub.compressor.data.AppSettings
+import com.photohub.compressor.data.CleanupSuggestionsResult
+import com.photohub.compressor.data.ServerAlbum
 import com.photohub.compressor.data.ServerPhoto
 import com.photohub.compressor.media.MediaLibraryService
 import com.photohub.compressor.media.ShareUtils
+import com.photohub.compressor.network.PhotoHubApiClient
 import com.photohub.compressor.sync.LocalProxySyncManager
 import com.photohub.compressor.ui.components.CloudLoadingSkeleton
 import com.photohub.compressor.ui.components.GradientPrimaryButton
@@ -1075,6 +1079,30 @@ private fun CloudControlBar(
     viewModel: ServerGalleryViewModel,
     onSelectYear: (String) -> Unit
 ) {
+    val context = LocalContext.current
+    var showAlbumsDialog by remember { mutableStateOf(false) }
+    var showCleanupDialog by remember { mutableStateOf(false) }
+
+    if (showAlbumsDialog) {
+        ServerAlbumsDialog(
+            onDismiss = { showAlbumsDialog = false },
+            onSelectAlbumSearch = { albumName ->
+                showAlbumsDialog = false
+                viewModel.setSearchQuery(albumName)
+            }
+        )
+    }
+
+    if (showCleanupDialog) {
+        SmartCleanupDialog(
+            onDismiss = { showCleanupDialog = false },
+            onTrashCompleted = {
+                showCleanupDialog = false
+                viewModel.refresh(forceRefresh = true)
+            }
+        )
+    }
+
     Surface(
         shape = RoundedCornerShape(18.dp),
         color = MaterialTheme.colorScheme.surface,
@@ -1246,6 +1274,40 @@ private fun CloudControlBar(
                                 )
                             }
                         }
+                    }
+                }
+
+                item {
+                    Surface(
+                        onClick = { showAlbumsDialog = true },
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.background,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    ) {
+                        Text(
+                            text = "Albums",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 13.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+
+                item {
+                    Surface(
+                        onClick = { showCleanupDialog = true },
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.background,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    ) {
+                        Text(
+                            text = "✨ Cleanup",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = PhotoHubOrange,
+                            modifier = Modifier.padding(horizontal = 13.dp, vertical = 6.dp)
+                        )
                     }
                 }
             }
@@ -2226,4 +2288,191 @@ fun shareFileViaChooser(context: android.content.Context, file: File) {
         excludeComponents = arrayOf(ComponentName(context, ShareOriginalActivity::class.java))
     ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     context.startActivity(chooser)
+}
+
+@Composable
+private fun ServerAlbumsDialog(
+    onDismiss: () -> Unit,
+    onSelectAlbumSearch: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val settings = remember { AppSettings.getInstance(context) }
+    var albums by remember { mutableStateOf<List<ServerAlbum>>(emptyList()) }
+    var isLoading by remember { mutableStateOf(true) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+    var newAlbumName by remember { mutableStateOf("") }
+    var isCreating by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        try {
+            albums = PhotoHubApiClient(context, settings).fetchAlbums()
+        } catch (err: Exception) {
+            errorMsg = err.localizedMessage ?: "Failed to load albums"
+        } finally {
+            isLoading = false
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Cloud Albums", fontWeight = FontWeight.ExtraBold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = newAlbumName,
+                        onValueChange = { newAlbumName = it },
+                        placeholder = { Text("New album name…") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        enabled = newAlbumName.isNotBlank() && !isCreating,
+                        onClick = {
+                            val title = newAlbumName.trim()
+                            isCreating = true
+                            scope.launch {
+                                try {
+                                    val created = PhotoHubApiClient(context, settings).createAlbum(title)
+                                    albums = listOf(created) + albums
+                                    newAlbumName = ""
+                                } catch (err: Exception) {
+                                    errorMsg = err.localizedMessage ?: "Could not create album"
+                                } finally {
+                                    isCreating = false
+                                }
+                            }
+                        }
+                    ) {
+                        Text(if (isCreating) "…" else "Add")
+                    }
+                }
+                when {
+                    isLoading -> LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    errorMsg != null -> Text(errorMsg!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    albums.isEmpty() -> Text("No albums yet. Create one above!", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    else -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        albums.take(12).forEach { alb ->
+                            Surface(
+                                onClick = { onSelectAlbumSearch(alb.name) },
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(alb.name, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text("${alb.category} · ${alb.photoCount} item(s)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    Icon(Icons.Rounded.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close", fontWeight = FontWeight.Bold) }
+        }
+    )
+}
+
+@Composable
+private fun SmartCleanupDialog(
+    onDismiss: () -> Unit,
+    onTrashCompleted: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val settings = remember { AppSettings.getInstance(context) }
+    var result by remember { mutableStateOf<CleanupSuggestionsResult?>(null) }
+    var isLoading by remember { mutableStateOf(true) }
+    var isTrashing by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        try {
+            result = PhotoHubApiClient(context, settings).fetchCleanupSuggestions(scan = true)
+        } catch (err: Exception) {
+            errorMsg = err.localizedMessage ?: "Failed to scan library"
+        } finally {
+            isLoading = false
+        }
+    }
+
+    val allSuggestedHashes = remember(result) {
+        val r = result ?: return@remember emptyList()
+        (r.similarGroups.flatMap { it.suggestedHashes } + r.blurryPhotos.map { it.hash }).distinct()
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("✨ Smart Cleanup", fontWeight = FontWeight.ExtraBold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                when {
+                    isLoading -> {
+                        Text("Scanning for burst duplicates & blurry photos…", style = MaterialTheme.typography.bodySmall)
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                    errorMsg != null -> Text(errorMsg!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    result != null -> {
+                        val r = result!!
+                        val reclaimText = Formatter.formatFileSize(context, r.totalReclaimableBytes)
+                        Text(
+                            "Found ${r.similarGroups.size} similar burst group(s) and ${r.blurryPhotos.size} blurry shot(s) (~$reclaimText reclaimable).",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        if (allSuggestedHashes.isEmpty()) {
+                            Text("Your library looks super clean!", color = PhotoHubMint, fontWeight = FontWeight.Bold)
+                        } else {
+                            Text(
+                                "Moving suggested shots to 30-day Trash lets you review or restore them anytime.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (allSuggestedHashes.isNotEmpty()) {
+                Button(
+                    enabled = !isTrashing,
+                    onClick = {
+                        isTrashing = true
+                        scope.launch {
+                            try {
+                                PhotoHubApiClient(context, settings).moveServerPhotosToTrash(allSuggestedHashes)
+                                onTrashCompleted()
+                            } catch (err: Exception) {
+                                errorMsg = err.localizedMessage ?: "Could not move to Trash"
+                                isTrashing = false
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = PhotoHubOrange, contentColor = Color.White)
+                ) {
+                    Text(if (isTrashing) "Moving…" else "Trash ${allSuggestedHashes.size} Shot(s)")
+                }
+            } else {
+                TextButton(onClick = onDismiss) { Text("Done", fontWeight = FontWeight.Bold) }
+            }
+        },
+        dismissButton = {
+            if (allSuggestedHashes.isNotEmpty()) {
+                TextButton(onClick = onDismiss) { Text("Cancel") }
+            }
+        }
+    )
 }

@@ -943,6 +943,124 @@ class HashIndex {
     return record;
   }
 
+  async updatePhotoMetadata(masterHash, patch = {}) {
+    const lookupResult = await this.lookup(masterHash, { allowStatFastPath: true });
+    if (lookupResult.status === 'missing' || !lookupResult.record) {
+      return null;
+    }
+    const normMaster = (lookupResult.masterHash || String(masterHash || '')).trim().toLowerCase();
+    const updates = {};
+
+    if (patch.photoDate !== undefined) {
+      const rawDate = String(patch.photoDate || '').trim();
+      if (!rawDate) {
+        updates.photoDate = null;
+      } else {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
+          const err = new Error('photoDate must be in YYYY-MM-DD format');
+          err.statusCode = 400;
+          throw err;
+        }
+        const parsed = new Date(`${rawDate}T00:00:00.000Z`);
+        if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== rawDate) {
+          const err = new Error('photoDate is not a valid calendar date');
+          err.statusCode = 400;
+          throw err;
+        }
+        updates.photoDate = rawDate;
+      }
+    }
+
+    if (patch.takenAt !== undefined) {
+      const rawTaken = String(patch.takenAt || '').trim();
+      if (!rawTaken) {
+        updates.takenAt = null;
+      } else {
+        const parsed = new Date(rawTaken);
+        if (Number.isNaN(parsed.getTime())) {
+          const err = new Error('takenAt must be a valid ISO-8601 timestamp');
+          err.statusCode = 400;
+          throw err;
+        }
+        updates.takenAt = parsed.toISOString();
+        if (updates.photoDate === undefined) {
+          updates.photoDate = updates.takenAt.slice(0, 10);
+        }
+      }
+    } else if (typeof updates.photoDate === 'string' && updates.photoDate) {
+      const existingTaken = String(lookupResult.record.takenAt || '');
+      const timeSuffix = existingTaken.length >= 19 ? existingTaken.slice(10) : 'T12:00:00.000Z';
+      const candidate = new Date(`${updates.photoDate}${timeSuffix}`);
+      updates.takenAt = Number.isNaN(candidate.getTime())
+        ? `${updates.photoDate}T12:00:00.000Z`
+        : candidate.toISOString();
+    }
+
+    if (patch.locationLabel !== undefined) {
+      const cleaned = String(patch.locationLabel || '')
+        .replace(/[\r\n\t]+/g, ' ')
+        .trim()
+        .slice(0, 120);
+      updates.locationLabel = cleaned || null;
+    }
+
+    const hasLat = patch.gpsLat !== undefined;
+    const hasLng = patch.gpsLng !== undefined;
+    if (hasLat || hasLng) {
+      const rawLat = patch.gpsLat;
+      const rawLng = patch.gpsLng;
+      const clearing =
+        (rawLat === null || rawLat === '') && (rawLng === null || rawLng === '');
+      if (clearing) {
+        updates.gpsLat = null;
+        updates.gpsLng = null;
+      } else {
+        const lat = Number(rawLat);
+        const lng = Number(rawLng);
+        if (
+          !Number.isFinite(lat) ||
+          !Number.isFinite(lng) ||
+          lat < -90 ||
+          lat > 90 ||
+          lng < -180 ||
+          lng > 180
+        ) {
+          const err = new Error('gpsLat (-90..90) and gpsLng (-180..180) must both be valid numbers');
+          err.statusCode = 400;
+          throw err;
+        }
+        updates.gpsLat = Number(lat.toFixed(6));
+        updates.gpsLng = Number(lng.toFixed(6));
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const applyPatch = (entry) => {
+      if (!entry) return;
+      for (const [k, v] of Object.entries(updates)) {
+        entry[k] = v;
+      }
+      entry.metadataEditedAt = nowIso;
+    };
+
+    const found = this.findMasterRecordKeys(normMaster);
+    if (found && found.keys.length > 0) {
+      for (const k of found.keys) {
+        applyPatch(this.records.get(k));
+      }
+      this._markDirty();
+      await this.persist();
+      return found.record;
+    }
+
+    const record = this.records.get(normMaster) || lookupResult.record;
+    applyPatch(record);
+    this.records.set(normMaster, record);
+    this._markDirty();
+    await this.persist();
+    return record;
+  }
+
   getCategoryCounts() {
     const unique = this._getUniqueMasterRecords({ includeTrashed: true });
     let totalActive = 0;

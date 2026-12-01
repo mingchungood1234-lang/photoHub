@@ -3186,3 +3186,128 @@ button:disabled {
     transform: none;
   }
 }
+
+/* ==================== V19: INLINE METADATA EDITOR, HEATMAP, PIN HOVER & UNDO TOAST ==================== */
+.lb-meta-edit-form {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid rgba(255, 255, 255, 0.14);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.lb-meta-edit-title {
+  font-size: 0.74rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #FDBA74;
+}
+
+.lb-meta-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.72rem;
+  color: #D6C4B8;
+  font-weight: 600;
+}
+
+.lb-meta-field input {
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.08);
+  color: #FFF7F0;
+  font-size: 0.8rem;
+  font-family: inherit;
+}
+
+.lb-meta-field input:focus {
+  outline: none;
+  border-color: var(--orange);
+  background: rgba(255, 255, 255, 0.13);
+}
+
+.lb-meta-coords {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.map-pin-hover-card {
+  position: absolute;
+  left: 14px;
+  bottom: 14px;
+  z-index: 26;
+  max-width: 260px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: rgba(20, 14, 11, 0.9);
+  color: #FFF7F0;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.map-pin-hover-title {
+  font-size: 0.8rem;
+  font-weight: 800;
+  line-height: 1.25;
+}
+
+.map-pin-hover-sub {
+  font-size: 0.72rem;
+  color: #FDBA74;
+  font-weight: 600;
+}
+
+.map-pin-hover-thumbs {
+  display: grid;
+  grid-template-columns: repeat(4, 52px);
+  gap: 5px;
+}
+
+.map-pin-hover-thumbs img {
+  width: 52px;
+  height: 52px;
+  object-fit: cover;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+#mapHeatmapBtn.is-active {
+  background: linear-gradient(135deg, var(--orange), #EA580C);
+  color: #FFF;
+  border-color: transparent;
+}
+
+.toast--with-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  pointer-events: auto;
+}
+
+.toast-action-btn {
+  border: none;
+  border-radius: 999px;
+  padding: 4px 11px;
+  background: rgba(255, 255, 255, 0.22);
+  color: #FFF;
+  font-weight: 800;
+  font-size: 0.76rem;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.toast-action-btn:hover {
+  background: rgba(255, 255, 255, 0.36);
+}

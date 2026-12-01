@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/web/styles.css?v=18" />
+  <link rel="stylesheet" href="/web/styles.css?v=19" />
 </head>
 <body>
   <!-- Animated Sunny Boot Splash Screen -->
@@ -419,6 +419,7 @@
               <button type="button" class="seg-btn" data-map-style="positron">Minimal</button>
               <button type="button" class="seg-btn" data-map-style="satellite">Satellite</button>
             </div>
+            <button type="button" class="btn-soft btn-xs" id="mapHeatmapBtn" title="Toggle photo density heatmap on OpenFreeMap">🔥 Heatmap</button>
             <button type="button" class="btn-soft btn-xs hidden" id="mapProviderToggleBtn" title="Switch between Google Maps and OpenFreeMap">OpenFreeMap</button>
             <button type="button" class="btn-soft btn-xs" id="mapRescanBtn" title="Scan existing HEIC, JPEG, MOV &amp; MP4 files for GPS">↻ Scan GPS</button>
             <button type="button" class="btn-soft btn-xs" id="mapFitBoundsBtn" title="Fit all photo locations">Fit All</button>
@@ -428,6 +429,7 @@
           <div id="openFreeMapCanvas" class="real-map-canvas"></div>
           <div id="leafletMapCanvas" class="real-map-canvas hidden"></div>
           <div id="googleMapCanvas" class="real-map-canvas hidden"></div>
+          <div id="mapPinHoverCard" class="map-pin-hover-card hidden" aria-hidden="true"></div>
           <div id="mapLoadingOverlay" class="map-loading-overlay hidden">
             <div class="inline-spinner"></div>
             <span id="mapLoadingText">Loading OpenFreeMap…</span>
@@ -556,6 +558,28 @@
           <button type="button" class="lb-icon-btn lb-icon-btn--sm" id="lbInfoCloseBtn" aria-label="Close details">✕</button>
         </div>
         <dl id="lbInfoList" class="lb-info-list"></dl>
+        <form id="lbMetaEditForm" class="lb-meta-edit-form" autocomplete="off">
+          <div class="lb-meta-edit-title">Edit Date &amp; Location</div>
+          <label class="lb-meta-field">
+            <span>Date (YYYY-MM-DD)</span>
+            <input type="date" id="lbMetaDateInput" />
+          </label>
+          <label class="lb-meta-field">
+            <span>Location Label</span>
+            <input type="text" id="lbMetaLocationInput" placeholder="e.g. Tokyo, Japan" maxlength="120" />
+          </label>
+          <div class="lb-meta-coords">
+            <label class="lb-meta-field">
+              <span>Latitude</span>
+              <input type="number" step="any" min="-90" max="90" id="lbMetaLatInput" placeholder="e.g. 35.6762" />
+            </label>
+            <label class="lb-meta-field">
+              <span>Longitude</span>
+              <input type="number" step="any" min="-180" max="180" id="lbMetaLngInput" placeholder="e.g. 139.6503" />
+            </label>
+          </div>
+          <button type="submit" class="btn-primary btn-xs btn-full" id="lbMetaSaveBtn">Save Metadata</button>
+        </form>
       </aside>
     </div>
 
@@ -759,6 +783,6 @@
     </div>
   </footer>
 
-  <script src="/web/app.js?v=18" defer></script>
+  <script src="/web/app.js?v=19" defer></script>
 </body>
 </html>

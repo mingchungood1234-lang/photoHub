@@ -272,16 +272,23 @@ class AppSettings private constructor(context: Context) {
         nodeId: String?,
         folderName: String?,
         email: String?,
-        name: String?
+        name: String?,
+        refreshedToken: String? = null
     ) {
         val cleanServer = serverUrl.trim().trimEnd('/')
+        val cleanToken = refreshedToken?.trim().orEmpty()
         _state.update { prev ->
+            var nextToken = prev.authToken
             var nextServer = prev.assignedServerUrl
             var nextNode = prev.assignedNodeId
             var nextFolder = prev.userFolder
             var nextEmail = prev.userEmail
             var nextName = prev.userName
 
+            if (cleanToken.isNotEmpty() && cleanToken != prev.authToken) {
+                SecureTokenStore.set(appContext, SessionKeys.AUTH_TOKEN, cleanToken)
+                nextToken = cleanToken
+            }
             if (cleanServer.isNotEmpty() && cleanServer != prev.assignedServerUrl) {
                 SecureTokenStore.set(appContext, SessionKeys.ASSIGNED_SERVER_URL, cleanServer)
                 nextServer = cleanServer
@@ -303,6 +310,7 @@ class AppSettings private constructor(context: Context) {
                 nextName = name
             }
             prev.copy(
+                authToken = nextToken,
                 assignedServerUrl = nextServer,
                 assignedNodeId = nextNode,
                 userFolder = nextFolder,

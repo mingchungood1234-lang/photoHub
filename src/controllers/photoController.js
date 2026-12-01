@@ -1293,6 +1293,45 @@ function createPhotoController({ config }) {
       }
     },
 
+    async updatePhotoMetadata(req, res) {
+      try {
+        const { hashIndex } = req.userContext;
+        const body = req.body || {};
+        const patch = {};
+        if (body.photoDate !== undefined) patch.photoDate = body.photoDate;
+        if (body.takenAt !== undefined) patch.takenAt = body.takenAt;
+        if (body.locationLabel !== undefined) patch.locationLabel = body.locationLabel;
+        if (body.gpsLat !== undefined) patch.gpsLat = body.gpsLat;
+        if (body.gpsLng !== undefined) patch.gpsLng = body.gpsLng;
+
+        if (Object.keys(patch).length === 0) {
+          return res.status(400).json({
+            success: false,
+            error: 'Provide at least one metadata field (photoDate, takenAt, locationLabel, gpsLat/gpsLng).',
+          });
+        }
+
+        const updated = await hashIndex.updatePhotoMetadata(req.params.hash, patch);
+        if (!updated) {
+          return res.status(404).json({
+            success: false,
+            error: 'Photo not found',
+          });
+        }
+
+        return res.json({
+          success: true,
+          photo: hashIndex.formatMasterSummary(updated, req.params.hash),
+        });
+      } catch (err) {
+        const statusCode = err && err.statusCode === 400 ? 400 : 500;
+        return res.status(statusCode).json({
+          success: false,
+          error: err.message,
+        });
+      }
+    },
+
     async listTrash(req, res) {
       try {
         const { hashIndex, storageDir } = req.userContext;

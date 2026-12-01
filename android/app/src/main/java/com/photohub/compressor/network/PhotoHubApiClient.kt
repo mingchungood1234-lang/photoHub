@@ -308,7 +308,8 @@ class PhotoHubApiClient(
                         name = it.optString("name", ""),
                         folderName = it.optString("folderName", "")
                     )
-                }
+                },
+                refreshedToken = json.optString("refreshedToken", "").takeIf { it.isNotBlank() }
             )
         }
     }
@@ -1746,6 +1747,175 @@ class PhotoHubApiClient(
                 title = shareObj.optString("title", "Shared Photos"),
                 expiresAt = shareObj.optString("expiresAt", ""),
                 hasPasscode = shareObj.optBoolean("hasPasscode", false)
+            )
+        }
+    }
+
+    suspend fun updatePhotoMetadata(
+        masterHash: String,
+        photoDate: String? = null,
+        locationLabel: String? = null,
+        gpsLat: Double? = null,
+        gpsLng: Double? = null
+    ): ServerPhoto = withContext(Dispatchers.IO) {
+        val cleanHash = masterHash.trim().lowercase(Locale.ROOT)
+        val payload = JSONObject().apply {
+            if (photoDate != null) put("photoDate", photoDate)
+            if (locationLabel != null) put("locationLabel", locationLabel)
+            if (gpsLat != null && gpsLng != null) {
+                put("gpsLat", gpsLat)
+                put("gpsLng", gpsLng)
+            }
+        }
+        val req = Request.Builder()
+            .url(makeUrl("/api/photo/$cleanHash/metadata"))
+            .applyAuth()
+            .patch(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
+            .build()
+
+        client.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
+            val json = JSONObject(text)
+            val photoObj = json.optJSONObject("photo") ?: throw IOException("Missing updated photo in metadata response")
+            ServerPhoto.fromJson(photoObj)
+        }
+    }
+
+    suspend fun fetchAlbums(): List<ServerAlbum> = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url(makeUrl("/api/albums"))
+            .applyAuth()
+            .get()
+            .build()
+
+        client.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
+            val json = JSONObject(text)
+            val arr = json.optJSONArray("albums") ?: JSONArray()
+            val out = ArrayList<ServerAlbum>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val hashesArr = obj.optJSONArray("hashes")
+                val hashes = mutableListOf<String>()
+                if (hashesArr != null) {
+                    for (j in 0 until hashesArr.length()) {
+                        hashesArr.optString(j).takeIf { it.isNotBlank() }?.let { hashes.add(it) }
+                    }
+                }
+                out.add(
+                    ServerAlbum(
+                        id = obj.optString("id"),
+                        name = obj.optString("name", "Untitled Album"),
+                        category = obj.optString("category", "General"),
+                        description = obj.optString("description", ""),
+                        coverHash = obj.optString("coverHash", "").takeIf { it.isNotBlank() && !obj.isNull("coverHash") },
+                        photoCount = obj.optInt("photoCount", hashes.size),
+                        hashes = hashes
+                    )
+                )
+            }
+            out
+        }
+    }
+
+    suspend fun createAlbum(
+        name: String,
+        category: String = "General",
+        hashes: List<String> = emptyList()
+    ): ServerAlbum = withContext(Dispatchers.IO) {
+        val payload = JSONObject().apply {
+            put("name", name.trim())
+            put("category", category.trim().ifBlank { "General" })
+            if (hashes.isNotEmpty()) put("hashes", JSONArray(hashes))
+        }
+        val req = Request.Builder()
+            .url(makeUrl("/api/albums"))
+            .applyAuth()
+            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
+            .build()
+
+        client.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
+            val obj = JSONObject(text).optJSONObject("album") ?: throw IOException("Invalid create album response")
+            ServerAlbum(
+                id = obj.optString("id"),
+                name = obj.optString("name", name),
+                category = obj.optString("category", category),
+                description = obj.optString("description", ""),
+                coverHash = obj.optString("coverHash", "").takeIf { it.isNotBlank() && !obj.isNull("coverHash") },
+                photoCount = obj.optInt("photoCount", hashes.size),
+                hashes = hashes
+            )
+        }
+    }
+
+    suspend fun addPhotosToAlbum(albumId: String, hashes: List<String>): Int = withContext(Dispatchers.IO) {
+        val payload = JSONObject().apply {
+            put("hashes", JSONArray(hashes))
+        }
+        val req = Request.Builder()
+            .url(makeUrl("/api/albums/$albumId/photos"))
+            .applyAuth()
+            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
+            .build()
+
+        client.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
+            val json = JSONObject(text)
+            json.optJSONObject("album")?.optInt("photoCount", hashes.size) ?: hashes.size
+        }
+    }
+
+    suspend fun fetchCleanupSuggestions(scan: Boolean = true): CleanupSuggestionsResult = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url(makeUrl("/api/photos/cleanup-suggestions?scan=${if (scan) "1" else "0"}"))
+            .applyAuth()
+            .get()
+            .build()
+
+        client.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
+            val json = JSONObject(text)
+            val groupsArr = json.optJSONArray("similarGroups") ?: JSONArray()
+            val groups = ArrayList<CleanupSuggestionGroup>(groupsArr.length())
+            for (i in 0 until groupsArr.length()) {
+                val g = groupsArr.optJSONObject(i) ?: continue
+                val photosArr = g.optJSONArray("photos") ?: JSONArray()
+                val photos = ArrayList<ServerPhoto>(photosArr.length())
+                for (j in 0 until photosArr.length()) {
+                    photosArr.optJSONObject(j)?.let { photos.add(ServerPhoto.fromJson(it)) }
+                }
+                val sugArr = g.optJSONArray("suggestedTrashHashes") ?: JSONArray()
+                val sugHashes = ArrayList<String>(sugArr.length())
+                for (j in 0 until sugArr.length()) {
+                    sugArr.optString(j).takeIf { it.isNotBlank() }?.let { sugHashes.add(it) }
+                }
+                groups.add(
+                    CleanupSuggestionGroup(
+                        id = g.optString("id", "group_$i"),
+                        kind = g.optString("kind", "similar"),
+                        title = g.optString("title", "Similar Shots (${photos.size})"),
+                        keepHash = g.optString("keepHash", "").takeIf { it.isNotBlank() },
+                        suggestedHashes = sugHashes,
+                        reclaimableBytes = g.optLong("reclaimableBytes", 0L),
+                        photos = photos
+                    )
+                )
+            }
+            val blurryArr = json.optJSONArray("blurryPhotos") ?: JSONArray()
+            val blurry = ArrayList<ServerPhoto>(blurryArr.length())
+            for (i in 0 until blurryArr.length()) {
+                blurryArr.optJSONObject(i)?.let { blurry.add(ServerPhoto.fromJson(it)) }
+            }
+            CleanupSuggestionsResult(
+                similarGroups = groups,
+                blurryPhotos = blurry,
+                totalReclaimableBytes = json.optLong("totalReclaimableBytes", 0L)
             )
         }
     }

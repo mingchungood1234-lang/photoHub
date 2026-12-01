@@ -2459,6 +2459,135 @@ final class PhotoHubAPIClient {
         )
     }
 
+    struct ServerAlbum: Identifiable, Decodable {
+        let id: String
+        let name: String
+        let category: String
+        let description: String?
+        let coverHash: String?
+        let photoCount: Int
+        let hashes: [String]?
+    }
+
+    struct ServerAlbumsResponse: Decodable {
+        let success: Bool
+        let albums: [ServerAlbum]?
+    }
+
+    struct ServerAlbumMutationResponse: Decodable {
+        let success: Bool
+        let album: ServerAlbum?
+    }
+
+    struct CleanupSuggestionGroup: Identifiable, Decodable {
+        let id: String
+        let kind: String?
+        let title: String?
+        let keepHash: String?
+        let suggestedTrashHashes: [String]?
+        let reclaimableBytes: Int64?
+        let photos: [ServerPhoto]?
+    }
+
+    struct CleanupSuggestionsResponse: Decodable {
+        let success: Bool
+        let similarGroups: [CleanupSuggestionGroup]?
+        let blurryPhotos: [ServerPhoto]?
+        let totalReclaimableBytes: Int64?
+    }
+
+    struct MetadataUpdateResponse: Decodable {
+        let success: Bool
+        let photo: ServerPhoto?
+    }
+
+    func updatePhotoMetadata(
+        masterHash: String,
+        photoDate: String? = nil,
+        locationLabel: String? = nil,
+        gpsLat: Double? = nil,
+        gpsLng: Double? = nil
+    ) async throws -> ServerPhoto {
+        let cleanHash = masterHash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let url = try makeURL("/api/photo/\(cleanHash)/metadata")
+        var request = URLRequest(url: url)
+        request.httpMethod = "PATCH"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        applyAuth(to: &request)
+        var payload: [String: Any] = [:]
+        if let photoDate { payload["photoDate"] = photoDate }
+        if let locationLabel { payload["locationLabel"] = locationLabel }
+        if let gpsLat, let gpsLng {
+            payload["gpsLat"] = gpsLat
+            payload["gpsLng"] = gpsLng
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (data, response) = try await pooledSession.data(for: request)
+        try validateHTTP(response: response, data: data)
+        let decoded = try JSONDecoder().decode(MetadataUpdateResponse.self, from: data)
+        guard decoded.success, let updated = decoded.photo else {
+            throw APIClientError.invalidResponse
+        }
+        return updated
+    }
+
+    func fetchAlbums() async throws -> [ServerAlbum] {
+        let url = try makeURL("/api/albums")
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        applyAuth(to: &request)
+        let (data, response) = try await pooledSession.data(for: request)
+        try validateHTTP(response: response, data: data)
+        let decoded = try JSONDecoder().decode(ServerAlbumsResponse.self, from: data)
+        return decoded.albums ?? []
+    }
+
+    func createAlbum(name: String, category: String = "General", hashes: [String] = []) async throws -> ServerAlbum {
+        let url = try makeURL("/api/albums")
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        applyAuth(to: &request)
+        var payload: [String: Any] = [
+            "name": name.trimmingCharacters(in: .whitespacesAndNewlines),
+            "category": category.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "General" : category,
+        ]
+        if !hashes.isEmpty {
+            payload["hashes"] = hashes
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (data, response) = try await pooledSession.data(for: request)
+        try validateHTTP(response: response, data: data)
+        let decoded = try JSONDecoder().decode(ServerAlbumMutationResponse.self, from: data)
+        guard decoded.success, let album = decoded.album else {
+            throw APIClientError.invalidResponse
+        }
+        return album
+    }
+
+    func addPhotosToAlbum(albumId: String, hashes: [String]) async throws -> Int {
+        let url = try makeURL("/api/albums/\(albumId)/photos")
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        applyAuth(to: &request)
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["hashes": hashes])
+        let (data, response) = try await pooledSession.data(for: request)
+        try validateHTTP(response: response, data: data)
+        let decoded = try JSONDecoder().decode(ServerAlbumMutationResponse.self, from: data)
+        return decoded.album?.photoCount ?? hashes.count
+    }
+
+    func fetchCleanupSuggestions(scan: Bool = true) async throws -> CleanupSuggestionsResponse {
+        let url = try makeURL("/api/photos/cleanup-suggestions?scan=\(scan ? "1" : "0")")
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        applyAuth(to: &request)
+        let (data, response) = try await pooledSession.data(for: request)
+        try validateHTTP(response: response, data: data)
+        return try JSONDecoder().decode(CleanupSuggestionsResponse.self, from: data)
+    }
+
     private static let chunkedUploadThresholdBytes: Int64 = 16 * 1024 * 1024 // Files >= 16 MB use resumable 5 MB chunks
     private static let chunkedUploadPartSizeBytes: Int = 5 * 1024 * 1024
     private static let chunkedResumeDefaultsKey = "photohub_ios_chunked_resume_v1"

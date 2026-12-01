@@ -149,6 +149,8 @@ struct ServerGalleryView: View {
     @State private var deleteBannerMessage: String?
     @State private var deleteConfirmPrompt: DeleteConfirmPrompt?
     @State private var isBatchUpdatingProtection: Bool = false
+    @State private var showAlbumsSheet: Bool = false
+    @State private var showCleanupSheet: Bool = false
 
     private let columns = [
         GridItem(.adaptive(minimum: 102, maximum: 145), spacing: 6)
@@ -603,6 +605,26 @@ struct ServerGalleryView: View {
                         trashCount = trashPhotos.count
                         if isViewingTrash { rebuildTimeline() }
                         deleteBannerMessage = "Restored \(restoredName) to Cloud library."
+                        Task { await loadPhotos() }
+                    }
+                )
+            }
+            .sheet(isPresented: $showAlbumsSheet) {
+                ServerAlbumsSheetView(
+                    settings: settings,
+                    onSelectAlbumSearch: { albumName in
+                        showAlbumsSheet = false
+                        searchQuery = albumName
+                    }
+                )
+            }
+            .sheet(isPresented: $showCleanupSheet) {
+                SmartCleanupSheetView(
+                    settings: settings,
+                    onTrashCompleted: { trashedCount in
+                        showCleanupSheet = false
+                        trashCount += trashedCount
+                        deleteBannerMessage = "Moved \(trashedCount) suggested shot(s) to Trash (30 days)."
                         Task { await loadPhotos() }
                     }
                 )
@@ -1719,6 +1741,36 @@ struct ServerGalleryView: View {
                         }
                         .buttonStyle(.plain)
                     }
+
+                    Button {
+                        showAlbumsSheet = true
+                    } label: {
+                        Text("Albums")
+                            .font(.caption.weight(.bold))
+                            .foregroundColor(PhotoHubPalette.muted)
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 6)
+                            .background(PhotoHubPalette.canvas, in: Capsule())
+                            .overlay(
+                                Capsule().stroke(PhotoHubPalette.cardBorder, lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        showCleanupSheet = true
+                    } label: {
+                        Text("✨ Cleanup")
+                            .font(.caption.weight(.bold))
+                            .foregroundColor(PhotoHubPalette.orange)
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 6)
+                            .background(PhotoHubPalette.canvas, in: Capsule())
+                            .overlay(
+                                Capsule().stroke(PhotoHubPalette.cardBorder, lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(.plain)
                 }
             }
 
@@ -3824,6 +3876,201 @@ private struct ShareLinkModalSheet: View {
                 passcode: passcodeText
             )
             createdLink = link
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+}
+
+private struct ServerAlbumsSheetView: View {
+    @ObservedObject var settings: AppSettings
+    let onSelectAlbumSearch: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var albums: [PhotoHubAPIClient.ServerAlbum] = []
+    @State private var isLoading = true
+    @State private var errorText: String?
+    @State private var newAlbumName = ""
+    @State private var isCreating = false
+
+    var body: some View {
+        NavigationView {
+            List {
+                Section("Create New Album") {
+                    HStack {
+                        TextField("Album name…", text: $newAlbumName)
+                        Button(isCreating ? "Adding…" : "Add") {
+                            Task { await createAlbum() }
+                        }
+                        .disabled(newAlbumName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isCreating)
+                    }
+                }
+
+                Section("Your Cloud Albums") {
+                    if isLoading {
+                        ProgressView("Loading albums…")
+                    } else if let errorText {
+                        Text(errorText).foregroundColor(.red)
+                    } else if albums.isEmpty {
+                        Text("No albums yet. Create one above to organize trips & favorites.")
+                            .foregroundColor(.secondary)
+                    } else {
+                        ForEach(albums) { alb in
+                            Button {
+                                onSelectAlbumSearch(alb.name)
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(alb.name)
+                                            .font(.body.weight(.semibold))
+                                            .foregroundColor(.primary)
+                                        Text("\(alb.category) · \(alb.photoCount) item(s)")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Cloud Albums")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .task { await loadAlbums() }
+        }
+    }
+
+    private func loadAlbums() async {
+        isLoading = true
+        errorText = nil
+        defer { isLoading = false }
+        do {
+            albums = try await PhotoHubAPIClient(settings: settings).fetchAlbums()
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+
+    private func createAlbum() async {
+        let trimmed = newAlbumName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        isCreating = true
+        defer { isCreating = false }
+        do {
+            let created = try await PhotoHubAPIClient(settings: settings).createAlbum(name: trimmed)
+            albums.insert(created, at: 0)
+            newAlbumName = ""
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+}
+
+private struct SmartCleanupSheetView: View {
+    @ObservedObject var settings: AppSettings
+    let onTrashCompleted: (Int) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var response: PhotoHubAPIClient.CleanupSuggestionsResponse?
+    @State private var isLoading = true
+    @State private var isTrashing = false
+    @State private var errorText: String?
+
+    private var allSuggestedHashes: [String] {
+        guard let response else { return [] }
+        let burstHashes = (response.similarGroups ?? []).flatMap { $0.suggestedTrashHashes ?? [] }
+        let blurryHashes = (response.blurryPhotos ?? []).map { $0.hash }
+        return Array(Set(burstHashes + blurryHashes))
+    }
+
+    var body: some View {
+        NavigationView {
+            List {
+                if isLoading {
+                    Section {
+                        HStack(spacing: 12) {
+                            ProgressView()
+                            Text("Scanning for burst duplicates & blurry shots…")
+                                .font(.subheadline)
+                        }
+                    }
+                } else if let errorText {
+                    Section {
+                        Text(errorText).foregroundColor(.red)
+                    }
+                } else if let response {
+                    let groupCount = response.similarGroups?.count ?? 0
+                    let blurryCount = response.blurryPhotos?.count ?? 0
+                    let reclaimStr = ByteCountFormatter.string(
+                        fromByteCount: response.totalReclaimableBytes ?? 0,
+                        countStyle: .file
+                    )
+                    Section("Cleanup Summary") {
+                        Text("Found \(groupCount) similar burst group(s) and \(blurryCount) blurry shot(s) (~\(reclaimStr) reclaimable).")
+                            .font(.subheadline)
+                        if allSuggestedHashes.isEmpty {
+                            Text("Your cloud library looks super clean!")
+                                .foregroundColor(.green)
+                                .fontWeight(.semibold)
+                        } else {
+                            Button {
+                                Task { await trashSuggested() }
+                            } label: {
+                                HStack {
+                                    Spacer()
+                                    if isTrashing {
+                                        ProgressView().padding(.trailing, 6)
+                                    }
+                                    Text(isTrashing ? "Moving to Trash…" : "Move \(allSuggestedHashes.count) Shot(s) to 30-Day Trash")
+                                        .fontWeight(.bold)
+                                    Spacer()
+                                }
+                            }
+                            .disabled(isTrashing)
+                            .foregroundColor(PhotoHubPalette.orange)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("✨ Smart Cleanup")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .task { await loadSuggestions() }
+        }
+    }
+
+    private func loadSuggestions() async {
+        isLoading = true
+        errorText = nil
+        defer { isLoading = false }
+        do {
+            response = try await PhotoHubAPIClient(settings: settings).fetchCleanupSuggestions(scan: true)
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+
+    private func trashSuggested() async {
+        let hashes = allSuggestedHashes
+        guard !hashes.isEmpty else { return }
+        isTrashing = true
+        defer { isTrashing = false }
+        do {
+            _ = try await PhotoHubAPIClient(settings: settings).movePhotosToTrash(hashes: hashes)
+            onTrashCompleted(hashes.count)
         } catch {
             errorText = error.localizedDescription
         }

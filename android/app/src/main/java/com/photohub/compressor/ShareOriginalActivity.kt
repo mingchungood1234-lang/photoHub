@@ -71,7 +71,8 @@ private sealed interface ShareOriginalUiState {
         val items: List<FetchedOriginalResult>,
         val unresolvedCount: Int,
         val savedMessage: String? = null,
-        val isSavingToGallery: Boolean = false
+        val isSavingToGallery: Boolean = false,
+        val isCreatingLink: Boolean = false
     ) : ShareOriginalUiState
 
     data class Failed(
@@ -501,7 +502,7 @@ private fun ShareOriginalScreen(
                         GradientPrimaryButton(
                             text = if (count == 1) "Share Original" else "Share $count",
                             icon = Icons.Rounded.IosShare,
-                            enabled = !state.isSavingToGallery,
+                            enabled = !state.isSavingToGallery && !state.isCreatingLink,
                             onClick = {
                                 val chooser = ShareUtils.buildShareChooserIntent(
                                     context = context,
@@ -510,6 +511,43 @@ private fun ShareOriginalScreen(
                                     excludeComponents = excludeSelf
                                 )
                                 chooserLauncher.launch(chooser)
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        SoftOrangeButton(
+                            text = if (state.isCreatingLink) "Creating Link…" else "Share Link (No Compression)",
+                            icon = Icons.Rounded.Link,
+                            enabled = !state.isSavingToGallery && !state.isCreatingLink,
+                            onClick = {
+                                if (state.isCreatingLink) return@SoftOrangeButton
+                                uiStateFlow.value = state.copy(isCreatingLink = true, savedMessage = null)
+                                scope.launch {
+                                    try {
+                                        val client = PhotoHubApiClient(context, settings)
+                                        val hashes = state.items.map { it.masterHash }.distinct()
+                                        val link = client.createShareLink(
+                                            hashes = hashes,
+                                            title = summaryNames,
+                                            expiresInHours = 168
+                                        )
+                                        uiStateFlow.value = state.copy(
+                                            isCreatingLink = false,
+                                            savedMessage = "Public 7-day link ready!"
+                                        )
+                                        val shareLinkIntent = Intent(Intent.ACTION_SEND).apply {
+                                            type = "text/plain"
+                                            putExtra(Intent.EXTRA_SUBJECT, link.title)
+                                            putExtra(Intent.EXTRA_TEXT, link.shareUrl)
+                                        }
+                                        chooserLauncher.launch(Intent.createChooser(shareLinkIntent, "Share Full-Res Link"))
+                                    } catch (err: Exception) {
+                                        uiStateFlow.value = state.copy(
+                                            isCreatingLink = false,
+                                            savedMessage = err.localizedMessage ?: "Could not create share link"
+                                        )
+                                    }
+                                }
                             },
                             modifier = Modifier.fillMaxWidth()
                         )

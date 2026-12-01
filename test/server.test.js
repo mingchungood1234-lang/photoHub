@@ -5560,8 +5560,11 @@ test('55) Webpage Photo Map uses OpenFreeMap (MapLibre GL JS vector tiles) with 
   assert.ok(webHtml.includes('id="leafletMapCanvas"'), 'Leaflet fallback canvas should remain present');
   assert.ok(webHtml.includes('id="mapOpenOsmLink"'));
   assert.ok(webHtml.includes('data-map-style="bright"') && webHtml.includes('data-map-style="positron"'));
-  assert.ok(webHtml.includes('styles.css?v=18') && webHtml.includes('app.js?v=18'));
-  assert.ok(webSw.includes('photohub-shell-v18'));
+  const cssVer55 = /styles\.css\?v=(\d+)/.exec(webHtml);
+  const jsVer55 = /app\.js\?v=(\d+)/.exec(webHtml);
+  const swVer55 = /photohub-shell-v(\d+)/.exec(webSw);
+  assert.ok(cssVer55 && Number(cssVer55[1]) >= 18 && jsVer55 && Number(jsVer55[1]) >= 18);
+  assert.ok(swVer55 && Number(swVer55[1]) >= 18);
   assert.ok(webCss.includes('.maplibregl-map') && webCss.includes('#openFreeMapCanvas.is-dark-vector'));
   assert.ok(webJs.includes('https://tiles.openfreemap.org/styles/liberty'));
   assert.ok(webJs.includes('async function ensureMapLibreLoaded'));
@@ -5606,4 +5609,117 @@ test('56) iOS and Android clients implement resumable 5 MB chunked uploads (>=16
   assert.ok(androidApi.includes('suspend fun downloadPhotoPreviewData(hash: String, size: String? = null)'));
   assert.ok(androidApi.includes('?size=thumb') && androidApi.includes('image/webp'));
   assert.ok(androidGalleryVm.includes('size = "thumb"'));
+});
+
+test('57) Metadata edit API (PATCH /api/photo/:hash/metadata), Webpage v19 polish, and iOS/Android Albums & Smart Cleanup parity', async (t) => {
+  const ctx = await startTestServer({
+    apiKey: 'polish-test-key',
+    requireAuth: true,
+    rateLimitEnabled: false,
+  });
+  t.after(() => ctx.cleanup());
+
+  const headers = { Authorization: 'Bearer polish-test-key' };
+  const sampleBytes = Buffer.from('FAKE_JPEG_METADATA_POLISH_TEST_2026');
+  const sampleHash = crypto.createHash('sha256').update(sampleBytes).digest('hex');
+
+  // 1. Upload photo without GPS / location
+  const upRes = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: {
+      ...headers,
+      'Content-Type': 'image/jpeg',
+      'X-File-Name': 'TOKYO_TRIP.JPG',
+      'X-File-Sha256': sampleHash,
+      'X-Skip-Auto-Proxy': '1',
+    },
+    body: sampleBytes,
+  });
+  assert.equal(upRes.status, 200);
+
+  // 2. Reject invalid metadata payloads with 400
+  const badDateRes = await ctx.request(`/api/photo/${sampleHash}/metadata`, {
+    method: 'PATCH',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ photoDate: 'not-a-date' }),
+  });
+  assert.equal(badDateRes.status, 400);
+
+  const badCoordRes = await ctx.request(`/api/photo/${sampleHash}/metadata`, {
+    method: 'PATCH',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ gpsLat: 120, gpsLng: 139.65 }),
+  });
+  assert.equal(badCoordRes.status, 400);
+
+  // 3. Valid PATCH /api/photo/:hash/metadata updates photoDate, locationLabel, gpsLat, gpsLng and surfaces in /api/photos/map
+  const patchRes = await ctx.request(`/api/photo/${sampleHash}/metadata`, {
+    method: 'PATCH',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      photoDate: '2025-04-12',
+      locationLabel: 'Shibuya, Tokyo',
+      gpsLat: 35.6595,
+      gpsLng: 139.7004,
+    }),
+  });
+  assert.equal(patchRes.status, 200);
+  const patchBody = await patchRes.json();
+  assert.equal(patchBody.success, true);
+  assert.equal(patchBody.photo.photoDate, '2025-04-12');
+  assert.equal(patchBody.photo.locationLabel, 'Shibuya, Tokyo');
+  assert.equal(patchBody.photo.gpsLat, 35.6595);
+  assert.equal(patchBody.photo.gpsLng, 139.7004);
+
+  const mapRes = await ctx.request('/api/photos/map', { headers });
+  assert.equal(mapRes.status, 200);
+  const mapBody = await mapRes.json();
+  assert.equal(mapBody.geoTaggedCount, 1);
+  assert.equal(mapBody.photos[0].locationLabel, 'Shibuya, Tokyo');
+
+  // 4. Verify Gateway proxy allowlist, Webpage v19 polish, and iOS/Android parity markers
+  const [appJs, webHtml, webSw, webJs, androidApi, androidGallery, androidShare, androidSettings, iosApi, iosGallery] =
+    await Promise.all([
+      fsp.readFile(path.join(__dirname, '..', 'src', 'app.js'), 'utf8'),
+      fsp.readFile(path.join(__dirname, '..', 'src', 'views', 'web', 'index.html'), 'utf8'),
+      fsp.readFile(path.join(__dirname, '..', 'src', 'views', 'web', 'sw.js'), 'utf8'),
+      fsp.readFile(path.join(__dirname, '..', 'src', 'views', 'web', 'app.js'), 'utf8'),
+      fsp.readFile(
+        path.join(__dirname, '..', 'android', 'app', 'src', 'main', 'java', 'com', 'photohub', 'compressor', 'network', 'PhotoHubApiClient.kt'),
+        'utf8'
+      ),
+      fsp.readFile(
+        path.join(__dirname, '..', 'android', 'app', 'src', 'main', 'java', 'com', 'photohub', 'compressor', 'ui', 'screens', 'ServerGalleryScreen.kt'),
+        'utf8'
+      ),
+      fsp.readFile(
+        path.join(__dirname, '..', 'android', 'app', 'src', 'main', 'java', 'com', 'photohub', 'compressor', 'ShareOriginalActivity.kt'),
+        'utf8'
+      ),
+      fsp.readFile(
+        path.join(__dirname, '..', 'android', 'app', 'src', 'main', 'java', 'com', 'photohub', 'compressor', 'data', 'AppSettings.kt'),
+        'utf8'
+      ),
+      fsp.readFile(
+        path.join(__dirname, '..', 'ios', 'PhotoHubCompressor', 'PhotoHubCompressor', 'Services', 'PhotoHubAPIClient.swift'),
+        'utf8'
+      ),
+      fsp.readFile(
+        path.join(__dirname, '..', 'ios', 'PhotoHubCompressor', 'PhotoHubCompressor', 'Views', 'ServerGalleryView.swift'),
+        'utf8'
+      ),
+    ]);
+
+  assert.ok(appJs.includes('favorite|metadata'), 'Gateway /api/web-node proxy must allow /photo/:hash/metadata');
+  assert.ok(webHtml.includes('id="lbMetaEditForm"') && webHtml.includes('id="mapHeatmapBtn"') && webHtml.includes('id="mapPinHoverCard"'));
+  assert.ok(webHtml.includes('styles.css?v=19') && webHtml.includes('app.js?v=19') && webSw.includes('photohub-shell-v19'));
+  assert.ok(webJs.includes('function showUndoToast(') && webJs.includes('function updateOpenFreeMapHeatmap(') && webJs.includes('async function handleSaveLightboxMetadata('));
+
+  assert.ok(androidApi.includes('suspend fun fetchAlbums(') && androidApi.includes('suspend fun fetchCleanupSuggestions(') && androidApi.includes('suspend fun updatePhotoMetadata('));
+  assert.ok(androidSettings.includes('refreshedToken: String? = null'));
+  assert.ok(androidShare.includes('Share Link (No Compression)') && androidShare.includes('createShareLink('));
+  assert.ok(androidGallery.includes('ServerAlbumsDialog') && androidGallery.includes('SmartCleanupDialog'));
+
+  assert.ok(iosApi.includes('func fetchAlbums()') && iosApi.includes('func createAlbum(') && iosApi.includes('func fetchCleanupSuggestions(') && iosApi.includes('func updatePhotoMetadata('));
+  assert.ok(iosGallery.includes('ServerAlbumsSheetView') && iosGallery.includes('SmartCleanupSheetView'));
 });

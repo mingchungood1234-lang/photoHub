@@ -140,7 +140,8 @@ class GoogleAuthManager private constructor(context: Context) {
                 nodeId = resolved.nodeId,
                 folderName = resolved.user?.folderName,
                 email = resolved.user?.email,
-                name = resolved.user?.name
+                name = resolved.user?.name,
+                refreshedToken = resolved.refreshedToken
             )
             val info = PhotoHubApiClient(appContext, settings).whoami()
             settings.updateServerCapabilities(info.storage, info.s3Enabled)

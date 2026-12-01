@@ -129,7 +129,8 @@ data class AuthResolveResponse(
     val success: Boolean,
     val serverUrl: String,
     val nodeId: String?,
-    val user: GoogleUserProfile?
+    val user: GoogleUserProfile?,
+    val refreshedToken: String? = null
 )
 
 data class CheckResponse(
@@ -412,6 +413,32 @@ data class TrashListResult(
     val total: Int,
     val trashBytes: Long,
     val retentionDays: Int
+)
+
+data class ServerAlbum(
+    val id: String,
+    val name: String,
+    val category: String,
+    val description: String,
+    val coverHash: String?,
+    val photoCount: Int,
+    val hashes: List<String> = emptyList()
+)
+
+data class CleanupSuggestionGroup(
+    val id: String,
+    val kind: String,
+    val title: String,
+    val keepHash: String?,
+    val suggestedHashes: List<String>,
+    val reclaimableBytes: Long,
+    val photos: List<ServerPhoto>
+)
+
+data class CleanupSuggestionsResult(
+    val similarGroups: List<CleanupSuggestionGroup>,
+    val blurryPhotos: List<ServerPhoto>,
+    val totalReclaimableBytes: Long
 )
 
 data class StagedCleanupItem(

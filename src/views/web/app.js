@@ -265,6 +265,44 @@
     }, 3200);
   }
 
+  function showUndoToast(msg, actionLabel, onAction, variant = 'amber', durationMs = 5200) {
+    const stack = $('toastStack');
+    if (!stack) return;
+    const el = document.createElement('div');
+    el.className = `toast toast--${variant} toast--with-action`;
+    const span = document.createElement('span');
+    span.textContent = msg;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'toast-action-btn';
+    btn.textContent = actionLabel || 'Undo';
+    el.appendChild(span);
+    el.appendChild(btn);
+    stack.appendChild(el);
+
+    let dismissed = false;
+    const dismiss = () => {
+      if (dismissed) return;
+      dismissed = true;
+      el.style.opacity = '0';
+      el.style.transform = 'translateY(8px)';
+      el.style.transition = 'opacity 0.22s ease, transform 0.22s ease';
+      setTimeout(() => el.remove(), 230);
+    };
+
+    const timer = setTimeout(dismiss, durationMs);
+    btn.addEventListener('click', async () => {
+      clearTimeout(timer);
+      btn.disabled = true;
+      btn.textContent = 'Restoring…';
+      try {
+        if (typeof onAction === 'function') await onAction();
+      } finally {
+        dismiss();
+      }
+    });
+  }
+
   // Pure-JS SHA-256 fallback so PKCE S256 also works if user opens over plain HTTP LAN IP
   function sha256FallbackBytes(ascii) {
     const rightRotate = (v, a) => (v >>> a) | (v << (32 - a));
@@ -598,7 +636,18 @@
       $('storageQuotaLabel').textContent = 'Unlimited';
       $('storageFillBar').style.width = used > 0 ? '24%' : '4%';
     }
-    $('storageSplitLabel').textContent = `Originals ${formatBytes(masters)} · Proxies ${formatBytes(proxies)}`;
+    const folderSuffix = (() => {
+      const folder = state.whoami && state.whoami.userFolder ? String(state.whoami.userFolder).trim() : '';
+      const node = state.whoami && state.whoami.nodeId ? String(state.whoami.nodeId).trim() : '';
+      const parts = [];
+      if (folder) parts.push(`Folder: ${folder}`);
+      if (node) parts.push(`Node: ${node}`);
+      return parts.length > 0 ? ` · ${parts.join(' · ')}` : '';
+    })();
+    if (folderSuffix && $('navUserChip')) {
+      $('navUserChip').title = folderSuffix.slice(3);
+    }
+    $('storageSplitLabel').textContent = `Originals ${formatBytes(masters)} · Proxies ${formatBytes(proxies)}${folderSuffix}`;
   }
 
   // ==================== LOGIN FLOW (GOOGLE OAUTH PKCE) ====================
@@ -2703,7 +2752,7 @@
     state.confirmCallback = null;
   }
 
-  async function movePhotosToTrash(hashes) {
+  async function movePhotosToTrash(hashes, { silentToast = false } = {}) {
     if (!hashes || hashes.length === 0) return;
     try {
       const res = await apiFetch('/api/photos/trash', {
@@ -2752,7 +2801,9 @@
       updateProtectedBadge();
       updateFavoriteBadge();
       updateProtectedBannerUI();
-      showToast(`Moved ${moved.size} item(s) to Trash (kept 30 days)`, 'amber');
+      if (!silentToast) {
+        showToast(`Moved ${moved.size} item(s) to Trash (kept 30 days)`, 'amber');
+      }
       toggleSelectionMode(false);
     } catch (err) {
       showToast(err.message || 'Could not move to Trash', 'rose');
@@ -3601,9 +3652,126 @@
     updateOpenFreeMapDarkClass();
     if (!map) return;
     const styleKey = state.mapStyle || 'street';
-    if (mapRuntime.openFreeStyleKey === styleKey) return;
+    if (mapRuntime.openFreeStyleKey === styleKey) {
+      updateOpenFreeMapHeatmap();
+      return;
+    }
     mapRuntime.openFreeStyleKey = styleKey;
     map.setStyle(resolveOpenFreeMapStyleSpec());
+    map.once('styledata', () => {
+      updateOpenFreeMapHeatmap();
+    });
+  }
+
+  function updateOpenFreeMapHeatmap() {
+    const map = mapRuntime.openFreeMap;
+    const heatBtn = $('mapHeatmapBtn');
+    if (heatBtn) {
+      heatBtn.classList.toggle('is-active', Boolean(state.mapHeatmapEnabled));
+      heatBtn.classList.toggle('hidden', state.mapProvider !== 'openfreemap');
+    }
+    if (!map || state.mapProvider !== 'openfreemap') return;
+    if (!map.isStyleLoaded()) {
+      map.once('idle', () => updateOpenFreeMapHeatmap());
+      return;
+    }
+
+    const sourceId = 'photohub-heatmap-source';
+    const layerId = 'photohub-heatmap-layer';
+    const enabled = Boolean(state.mapHeatmapEnabled);
+
+    if (!enabled) {
+      if (map.getLayer(layerId)) map.removeLayer(layerId);
+      if (map.getSource(sourceId)) map.removeSource(sourceId);
+      return;
+    }
+
+    const photos = getActiveMapPhotos();
+    const features = photos
+      .filter((p) => typeof p.gpsLat === 'number' && typeof p.gpsLng === 'number')
+      .map((p) => ({
+        type: 'Feature',
+        properties: { hash: p.hash },
+        geometry: { type: 'Point', coordinates: [p.gpsLng, p.gpsLat] },
+      }));
+    const geojson = { type: 'FeatureCollection', features };
+
+    const existing = map.getSource(sourceId);
+    if (existing && typeof existing.setData === 'function') {
+      existing.setData(geojson);
+    } else {
+      map.addSource(sourceId, { type: 'geojson', data: geojson });
+    }
+
+    if (!map.getLayer(layerId)) {
+      map.addLayer({
+        id: layerId,
+        type: 'heatmap',
+        source: sourceId,
+        maxzoom: 16,
+        paint: {
+          'heatmap-weight': 1,
+          'heatmap-intensity': ['interpolate', ['linear'], ['zoom'], 0, 1, 12, 3],
+          'heatmap-color': [
+            'interpolate',
+            ['linear'],
+            ['heatmap-density'],
+            0, 'rgba(249, 115, 22, 0)',
+            0.2, 'rgba(253, 186, 116, 0.55)',
+            0.45, 'rgba(251, 146, 60, 0.78)',
+            0.7, 'rgba(234, 88, 12, 0.9)',
+            1, 'rgba(194, 65, 12, 0.96)',
+          ],
+          'heatmap-radius': ['interpolate', ['linear'], ['zoom'], 0, 16, 12, 34],
+          'heatmap-opacity': 0.82,
+        },
+      });
+    }
+  }
+
+  function showMapPinHoverCard(cluster) {
+    const card = $('mapPinHoverCard');
+    if (!card || !cluster) return;
+    const samplePhotos = Array.isArray(cluster.photos) ? cluster.photos.slice(0, 4) : [];
+    const label = cluster.label || 'Photo location';
+    const count = cluster.count || samplePhotos.length || 1;
+    card.innerHTML = '';
+
+    const title = document.createElement('div');
+    title.className = 'map-pin-hover-title';
+    title.textContent = `📍 ${label}`;
+    card.appendChild(title);
+
+    const sub = document.createElement('div');
+    sub.className = 'map-pin-hover-sub';
+    sub.textContent = `${count} photo${count === 1 ? '' : 's'} · Click pin to filter`;
+    card.appendChild(sub);
+
+    if (samplePhotos.length > 0) {
+      const grid = document.createElement('div');
+      grid.className = 'map-pin-hover-thumbs';
+      for (const p of samplePhotos) {
+        const img = document.createElement('img');
+        img.alt = p.originalName || '';
+        img.loading = 'lazy';
+        const cached = thumbUrlCache.get(p.hash);
+        if (cached) {
+          img.src = cached;
+        } else {
+          fetchThumbnailObjectUrl(p.hash).then((url) => {
+            if (url) img.src = url;
+          });
+        }
+        grid.appendChild(img);
+      }
+      card.appendChild(grid);
+    }
+    card.classList.remove('hidden');
+  }
+
+  function hideMapPinHoverCard() {
+    const card = $('mapPinHoverCard');
+    if (card) card.classList.add('hidden');
   }
 
   function applyLeafletBaseLayer() {
@@ -3917,8 +4085,11 @@
           state.selectedMapFilter && state.selectedMapFilter.id === c.id
         );
         const pinNode = createPinDomNode(c, isActive);
+        pinNode.addEventListener('mouseenter', () => showMapPinHoverCard(c));
+        pinNode.addEventListener('mouseleave', hideMapPinHoverCard);
         pinNode.addEventListener('click', (e) => {
           e.stopPropagation();
+          hideMapPinHoverCard();
           handleVisualPinClick(c, mapRuntime.openFreeMap.getZoom() || 2);
         });
         const marker = new window.maplibregl.Marker({
@@ -3929,6 +4100,7 @@
           .addTo(mapRuntime.openFreeMap);
         mapRuntime.openFreeMarkers.push(marker);
       }
+      updateOpenFreeMapHeatmap();
       return;
     }
 
@@ -4490,6 +4662,107 @@
       }
       list.appendChild(dt);
       list.appendChild(dd);
+    }
+
+    // Populate inline metadata edit form
+    const dateInput = $('lbMetaDateInput');
+    const locInput = $('lbMetaLocationInput');
+    const latInput = $('lbMetaLatInput');
+    const lngInput = $('lbMetaLngInput');
+    const form = $('lbMetaEditForm');
+    if (form) {
+      form.dataset.hash = photo.hash || '';
+      if (dateInput) {
+        const isoDate =
+          photo.photoDate && /^\d{4}-\d{2}-\d{2}$/.test(photo.photoDate)
+            ? photo.photoDate
+            : photo.takenAt && /^\d{4}-\d{2}-\d{2}/.test(photo.takenAt)
+              ? photo.takenAt.slice(0, 10)
+              : '';
+        dateInput.value = isoDate;
+      }
+      if (locInput) locInput.value = photo.locationLabel || '';
+      if (latInput) latInput.value = typeof photo.gpsLat === 'number' ? String(photo.gpsLat) : '';
+      if (lngInput) lngInput.value = typeof photo.gpsLng === 'number' ? String(photo.gpsLng) : '';
+    }
+  }
+
+  async function handleSaveLightboxMetadata(e) {
+    e.preventDefault();
+    const photo = state.visibleFlatPhotos[state.lightboxIndex];
+    if (!photo) return;
+    const saveBtn = $('lbMetaSaveBtn');
+    const dateVal = ($('lbMetaDateInput')?.value || '').trim();
+    const locVal = ($('lbMetaLocationInput')?.value || '').trim();
+    const latRaw = ($('lbMetaLatInput')?.value || '').trim();
+    const lngRaw = ($('lbMetaLngInput')?.value || '').trim();
+
+    const payload = {
+      locationLabel: locVal || null,
+    };
+    if (dateVal) {
+      payload.photoDate = dateVal;
+    }
+    if (latRaw === '' && lngRaw === '') {
+      if (typeof photo.gpsLat === 'number' || typeof photo.gpsLng === 'number') {
+        payload.gpsLat = null;
+        payload.gpsLng = null;
+      }
+    } else {
+      const lat = Number(latRaw);
+      const lng = Number(lngRaw);
+      if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+        showToast('Enter valid latitude (-90..90) and longitude (-180..180).', 'rose');
+        return;
+      }
+      payload.gpsLat = lat;
+      payload.gpsLng = lng;
+    }
+
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.textContent = 'Saving…';
+    }
+    try {
+      const res = await apiFetch(`/api/photo/${encodeURIComponent(photo.hash)}/metadata`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.photo) {
+        throw new Error(data.error || 'Could not save metadata');
+      }
+      const updated = data.photo;
+      const syncList = (arr) => {
+        if (!Array.isArray(arr)) return;
+        for (let i = 0; i < arr.length; i++) {
+          if (arr[i] && arr[i].hash && arr[i].hash.toLowerCase() === photo.hash.toLowerCase()) {
+            arr[i] = { ...arr[i], ...updated };
+          }
+        }
+      };
+      syncList(state.photos);
+      syncList(state.visibleFlatPhotos);
+      syncList(state.favoritePhotos);
+      syncList(state.protectedPhotos);
+      syncList(state.activeAlbumPhotos);
+      state.photosEtag = null;
+      state.mapData = null;
+
+      renderLightboxInfoPanel(state.visibleFlatPhotos[state.lightboxIndex] || updated);
+      renderGallery();
+      if (state.filterMedia === 'map') {
+        loadPhotoMap({ rescan: false });
+      }
+      showToast('Saved photo date & location!', 'mint');
+    } catch (err) {
+      showToast(err.message || 'Metadata update failed', 'rose');
+    } finally {
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = 'Save Metadata';
+      }
     }
   }
 
@@ -6230,6 +6503,15 @@
       state.mapProvider = state.mapProvider === 'google' ? 'openfreemap' : 'google';
       initAndRenderInteractiveMap({ fitBounds: true });
     });
+    if ($('mapHeatmapBtn')) {
+      $('mapHeatmapBtn').addEventListener('click', () => {
+        state.mapHeatmapEnabled = !state.mapHeatmapEnabled;
+        updateOpenFreeMapHeatmap();
+      });
+    }
+    if ($('lbMetaEditForm')) {
+      $('lbMetaEditForm').addEventListener('submit', handleSaveLightboxMetadata);
+    }
     $('mapRescanBtn').addEventListener('click', () => {
       loadPhotoMap({ rescan: true });
     });
@@ -6345,7 +6627,7 @@
     });
     $('lbDownloadBtn').addEventListener('click', downloadLightboxOriginal);
     $('lbProtectBtn').addEventListener('click', toggleLightboxProtect);
-    $('lbDeleteBtn').addEventListener('click', () => {
+    $('lbDeleteBtn').addEventListener('click', async () => {
       const photo = state.visibleFlatPhotos[state.lightboxIndex];
       if (!photo) return;
       if (state.filterMedia === 'trash' || photo.deletedAt) {
@@ -6359,14 +6641,17 @@
           'Delete Forever'
         );
       } else {
-        openConfirmModal(
-          `Move ${photo.originalName} to Trash?`,
-          'You can restore this item from Trash for up to 30 days.',
+        const hashToTrash = photo.hash;
+        const nameToTrash = photo.originalName || 'Photo';
+        closeLightbox();
+        await movePhotosToTrash([hashToTrash], { silentToast: true });
+        showUndoToast(
+          `Moved "${nameToTrash}" to Trash (30 days)`,
+          'Undo',
           async () => {
-            closeLightbox();
-            await movePhotosToTrash([photo.hash]);
+            await restorePhotosFromTrash([hashToTrash]);
           },
-          'Move to Trash'
+          'amber'
         );
       }
     });
