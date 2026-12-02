@@ -664,9 +664,10 @@
       return parts.length > 0 ? ` · ${parts.join(' · ')}` : '';
     })();
     if (folderSuffix && $('navUserChip')) {
-      $('navUserChip').title = folderSuffix.slice(3);
+      $('navUserChip').title = `Account & Devices · ${folderSuffix.slice(3)}`;
     }
-    $('storageSplitLabel').textContent = `Originals ${formatBytes(masters)} · Proxies ${formatBytes(proxies)}${folderSuffix}`;
+    $('storageSplitLabel').textContent = `Full Quality ${formatBytes(masters)} · Previews ${formatBytes(proxies)}`;
+    $('storageSplitLabel').title = folderSuffix ? folderSuffix.slice(3) : '';
   }
 
   // ==================== LOGIN FLOW (GOOGLE OAUTH PKCE) ====================
@@ -899,7 +900,7 @@
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'btn-soft btn-xs';
-        btn.textContent = 'Revoke';
+        btn.textContent = 'Sign Out';
         btn.addEventListener('click', async () => {
           btn.disabled = true;
           try {
@@ -913,11 +914,11 @@
               signOut(true);
             } else {
               row.remove();
-              showToast('Device session revoked.', 'mint');
+              showToast('Device signed out.', 'mint');
             }
           } catch (err) {
             btn.disabled = false;
-            showToast(err.message || 'Could not revoke session', 'rose');
+            showToast(err.message || 'Could not sign out that device', 'rose');
           }
         });
         row.appendChild(info);
@@ -1056,16 +1057,15 @@
       ? ` · User backend: ${state.serverConfig.gatewayUrl}`
       : '';
     if (isRemoteAssignedSession(state.session)) {
-      const modeLabel = state.directNodeActive ? 'direct' : 'relay';
-      labelEl.textContent = `${nodeId} (${modeLabel})`;
+      labelEl.textContent = 'Connected';
       pillEl.title = state.directNodeActive
-        ? `Connected directly to allocated storage node ${nodeId} (${state.directNodeUrl})${gwSuffix}`
-        : `Connected to allocated storage node ${nodeId} via gateway proxy${gwSuffix}`;
+        ? `Connected directly to ${nodeId} (${state.directNodeUrl})${gwSuffix}`
+        : `Connected to ${nodeId} via gateway${gwSuffix}`;
     } else if (state.serverConfig.hasExternalGateway && nodeId !== 'primary') {
-      labelEl.textContent = `${nodeId} (local)`;
-      pillEl.title = `Connected locally to allocated storage node ${nodeId}${gwSuffix}`;
+      labelEl.textContent = 'Connected';
+      pillEl.title = `Connected locally to ${nodeId}${gwSuffix}`;
     } else {
-      labelEl.textContent = 'Online';
+      labelEl.textContent = 'Connected';
       pillEl.title = `Connected to ${nodeId}${gwSuffix}`;
     }
   }
@@ -1460,7 +1460,7 @@
     if (selAllBtn) selAllBtn.disabled = busy || list.length === 0;
     if (unlockAllBtn) {
       unlockAllBtn.disabled = busy || list.length === 0;
-      if (!busy) unlockAllBtn.textContent = 'Allow Re-Proxy All';
+      if (!busy) unlockAllBtn.textContent = 'Allow Space Saving for All';
     }
   }
 
@@ -2179,7 +2179,7 @@
         $('emptyStateTitle').textContent = 'Empty Album';
         $('emptyStateText').textContent = 'Select photos from All Photos and tap "+ Album" to add them here.';
       } else if (isMapView) {
-        $('emptyStateTitle').textContent = 'No Geo-Tagged Photos Yet';
+        $('emptyStateTitle').textContent = 'No Photo Locations Yet';
         $('emptyStateText').textContent = 'Photos with camera GPS coordinates appear here automatically.';
       } else if (searchActive && state.isSearchingServer) {
         $('emptyStateTitle').textContent = 'Searching Cloud Library…';
@@ -2266,7 +2266,7 @@
             badges.innerHTML += `<span class="tile-badge tile-badge--fav" title="Favorite">♥</span>`;
           }
           if (photo.keepOriginalOnDevice) {
-            badges.innerHTML += `<span class="tile-badge tile-badge--protected" title="Protected Original · Won't auto re-proxy"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" width="13" height="13"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg></span>`;
+            badges.innerHTML += `<span class="tile-badge tile-badge--protected" title="Protected · Stays full quality on your phone"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" width="13" height="13"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg></span>`;
           }
           tile.appendChild(badges);
         }
@@ -2625,8 +2625,8 @@
       if (!state.isMutatingProtection) {
         allowReproxyBtn.textContent =
           protectedSelectedCount > 0 && protectedSelectedCount < count
-            ? `Allow Re-Proxy (${protectedSelectedCount})`
-            : 'Allow Re-Proxy';
+            ? `Allow Shrinking (${protectedSelectedCount})`
+            : 'Allow Shrinking';
       }
     }
     if (protectBtn) {
@@ -2721,7 +2721,7 @@
 
     const flag = Boolean(keepOriginal);
     const total = cleaned.length;
-    const verb = flag ? 'Protecting' : 'Allowing re-proxy';
+    const verb = flag ? 'Protecting' : 'Updating space saving for';
     const allowBtn = $('allowReproxySelectedBtn');
     const protectBtn = $('protectSelectedBtn');
     const unlockAllBtn = $('allowReproxyAllProtectedBtn');
@@ -2827,7 +2827,7 @@
       showToast(
         flag
           ? `Protected ${completedCount} original(s) from auto re-compression.`
-          : `Unlocked ${completedCount} photo(s) — synced with phone to allow re-proxy.`,
+          : `Updated ${completedCount} photo(s) — your phone can now shrink them to save space.`,
         'mint'
       );
     }
@@ -3139,16 +3139,16 @@
       const revBtn = document.createElement('button');
       revBtn.type = 'button';
       revBtn.className = 'btn-danger btn-xs';
-      revBtn.textContent = 'Revoke';
+      revBtn.textContent = 'Stop Sharing';
       revBtn.addEventListener('click', async () => {
         try {
           const res = await apiFetch(`/api/shares/${encodeURIComponent(s.token)}`, { method: 'DELETE' });
-          if (!res.ok) throw new Error('Revoke failed');
+          if (!res.ok) throw new Error('Could not stop sharing');
           state.activeShares = state.activeShares.filter((x) => x.token !== s.token);
           renderManageSharesList();
-          showToast('Share link revoked', 'amber');
+          showToast('Share link turned off', 'amber');
         } catch (err) {
-          showToast(err.message || 'Could not revoke link', 'rose');
+          showToast(err.message || 'Could not turn off link', 'rose');
         }
       });
 
@@ -4267,14 +4267,14 @@
     const brightBtn = document.querySelector('#mapStyleControl [data-map-style="bright"]');
     const positronBtn = document.querySelector('#mapStyleControl [data-map-style="positron"]');
     if (streetBtn) {
-      streetBtn.textContent = state.mapProvider === 'openfreemap' ? 'Liberty' : 'Street';
+      streetBtn.textContent = state.mapProvider === 'openfreemap' ? 'Classic' : 'Street';
     }
     if (brightBtn) {
-      brightBtn.textContent = state.mapProvider === 'openfreemap' ? 'Bright' : 'OSM';
+      brightBtn.textContent = state.mapProvider === 'openfreemap' ? 'Bright' : 'Map';
       brightBtn.classList.toggle('hidden', state.mapProvider === 'google');
     }
     if (positronBtn) {
-      positronBtn.textContent = state.mapProvider === 'google' ? 'Terrain' : 'Minimal';
+      positronBtn.textContent = state.mapProvider === 'google' ? 'Terrain' : 'Clean';
     }
     document.querySelectorAll('#mapStyleControl .seg-btn').forEach((b) => {
       b.classList.toggle('is-active', b.dataset.mapStyle === state.mapStyle);
@@ -4347,9 +4347,7 @@
       true,
       state.mapProvider === 'google'
         ? 'Loading Google Maps…'
-        : state.mapProvider === 'openfreemap'
-          ? 'Loading OpenFreeMap…'
-          : 'Loading interactive map…'
+        : 'Loading map…'
     );
 
     if (state.mapProvider === 'google' && googleKey) {
@@ -4536,7 +4534,7 @@
       data.remainingToScan > 0 ? ` · ${data.remainingToScan} more file(s) ready to Scan GPS` : '';
     $('mapSummaryText').textContent =
       data.geoTaggedCount > 0
-        ? `${data.geoTaggedCount} geo-tagged item(s) across ${clusters.length} location(s) · Zoom in to explore streets or click any photo pin${remainingNote}`
+        ? `${data.geoTaggedCount} photo(s) across ${clusters.length} place(s) · Zoom in or click any photo pin${remainingNote}`
         : `No GPS tags detected yet (${data.totalPhotos || 0} total). Click "Scan GPS" to index existing HEIC, JPEG & video locations.`;
 
     renderMapPlacePills();
@@ -4729,11 +4727,11 @@
     const rows = [
       ['Filename', photo.originalName || '—'],
       ['Date', photo.takenAt ? new Date(photo.takenAt).toLocaleString() : photo.photoDate || 'Undated'],
-      ['Original Size', formatBytes(photo.size)],
-      ['Proxy Size', photo.proxySize ? formatBytes(photo.proxySize) : photo.videoProxySize ? formatBytes(photo.videoProxySize) : 'None'],
+      ['Full-Quality Size', formatBytes(photo.size)],
+      ['Preview Size', photo.proxySize ? formatBytes(photo.proxySize) : photo.videoProxySize ? formatBytes(photo.videoProxySize) : 'None'],
       ['Camera', photo.cameraModel || '—'],
-      ['Location', photo.locationLabel || (typeof photo.gpsLat === 'number' ? `${photo.gpsLat.toFixed(4)}, ${photo.gpsLng.toFixed(4)}` : '—')],
-      ['Verification', `SHA-256 Verified (${String(photo.hash || '').slice(0, 12)}…)`],
+      ['Place', photo.locationLabel || (typeof photo.gpsLat === 'number' ? `${photo.gpsLat.toFixed(4)}, ${photo.gpsLng.toFixed(4)}` : '—')],
+      ['Backup Status', 'Verified Safe'],
     ];
     if (photo.width && photo.height) {
       rows.splice(3, 0, ['Resolution', `${photo.width} × ${photo.height}`]);
@@ -4751,7 +4749,7 @@
       const dd = document.createElement('dd');
       dd.textContent = value;
       if (
-        label === 'Location' &&
+        label === 'Place' &&
         typeof photo.gpsLat === 'number' &&
         typeof photo.gpsLng === 'number'
       ) {
@@ -4859,13 +4857,13 @@
       if (state.filterMedia === 'map') {
         loadPhotoMap({ rescan: false });
       }
-      showToast('Saved photo date & location!', 'mint');
+      showToast('Saved photo date & place!', 'mint');
     } catch (err) {
-      showToast(err.message || 'Metadata update failed', 'rose');
+      showToast(err.message || 'Could not save changes', 'rose');
     } finally {
       if (saveBtn) {
         saveBtn.disabled = false;
-        saveBtn.textContent = 'Save Metadata';
+        saveBtn.textContent = 'Save Changes';
       }
     }
   }
@@ -4963,10 +4961,10 @@
     btn.classList.toggle('hidden', !canToggle);
     if (!canToggle) return;
     btn.classList.toggle('is-original', state.lightboxVideoOriginal);
-    btn.textContent = state.lightboxVideoOriginal ? 'Original' : 'HD Proxy';
+    btn.textContent = state.lightboxVideoOriginal ? 'Full Quality' : 'Fast HD';
     btn.title = state.lightboxVideoOriginal
-      ? 'Playing full-resolution Original · Click for fast HD Proxy (Q)'
-      : 'Playing fast HD Proxy · Click for full-resolution Original (Q)';
+      ? 'Playing Full Quality · Click for Fast HD (Q)'
+      : 'Playing Fast HD · Click for Full Quality (Q)';
   }
 
   function toggleLightboxVideoQuality() {
@@ -4987,8 +4985,8 @@
     const spinner = $('lbSpinner');
     spinner.classList.remove('hidden');
     $('lbSpinnerText').textContent = state.lightboxVideoOriginal
-      ? 'Switching to Original video…'
-      : 'Switching to HD Proxy…';
+      ? 'Switching to Full Quality…'
+      : 'Switching to Fast HD…';
 
     vid.onloadedmetadata = () => {
       if (resumeTime > 0 && Number.isFinite(vid.duration) && resumeTime < vid.duration) {
@@ -5009,7 +5007,7 @@
     vid.src = nextUrl;
     vid.load();
     showToast(
-      state.lightboxVideoOriginal ? 'Switched to Original video quality' : 'Switched to fast HD Proxy',
+      state.lightboxVideoOriginal ? 'Switched to Full Quality video' : 'Switched to Fast HD',
       'mint'
     );
   }
@@ -5075,7 +5073,7 @@
     $('lbShareBtn').classList.toggle('hidden', isTrash);
     $('lbAlbumBtn').classList.toggle('hidden', isTrash);
     $('lbRestoreBtn').classList.toggle('hidden', !isTrash);
-    $('lbProtectBtn').textContent = photo.keepOriginalOnDevice ? 'Allow Re-Proxy' : 'Protect';
+    $('lbProtectBtn').textContent = photo.keepOriginalOnDevice ? 'Allow Shrinking' : 'Protect';
     $('lbDeleteBtn').textContent = isTrash ? 'Delete Forever' : 'Trash';
     renderLightboxInfoPanel(photo);
 
@@ -5304,7 +5302,7 @@
       showToast(
         nextProtected
           ? 'Protected from auto re-compression'
-          : 'Unlocked — synced with phone to allow re-proxy.',
+          : 'Updated — your phone can now shrink this photo to save space.',
         'mint'
       );
     } catch (err) {
@@ -5317,13 +5315,13 @@
     const platformData = {
       ios: {
         title: 'iPhone Auto Backup',
-        sub: 'URLSession.background · Lock-screen safe',
-        share: 'Share Original',
+        sub: 'Backs up quietly · Even when locked',
+        share: 'Send Full Quality',
       },
       android: {
         title: 'Android Auto Backup',
-        sub: 'WorkManager · 3× parallel uploads',
-        share: 'Gallery Share + Picker',
+        sub: 'Fast automatic backup in the background',
+        share: 'Send Full Quality',
       },
     };
 
@@ -5898,7 +5896,7 @@
         throw e;
       }
 
-      uploadState.currentFilename = `${file.name} (verifying SHA-256…)`;
+      uploadState.currentFilename = `${file.name} (checking file…)`;
       renderUploadTray();
       const compRes = await apiFetchUploadWithBackoff(
         `/api/upload/chunked/${encodeURIComponent(uploadId)}/complete`,
@@ -6194,7 +6192,7 @@
     const showOverlay = () => {
       if (state.session) {
         $('dropOverlayTitle').textContent = 'Drop photos & videos to back up';
-        $('dropOverlaySub').textContent = 'Full-resolution originals · SHA-256 verified · Folders supported';
+        $('dropOverlaySub').textContent = 'Saved in full quality · Folders supported';
       } else {
         $('dropOverlayTitle').textContent = 'Sign in to back up photos';
         $('dropOverlaySub').textContent = 'Drop files after signing in with Google';
@@ -6417,10 +6415,10 @@
       const list = state.visibleFlatPhotos.filter((p) => Boolean(p.keepOriginalOnDevice));
       if (list.length === 0) return;
       openConfirmModal(
-        `Allow re-proxy for ${list.length} protected photo(s)?`,
-        'Your phone app will be allowed to compress these restored originals back into lightweight proxies to save local storage. Full-resolution originals stay safely backed up on your server.',
+        `Allow space saving for ${list.length} protected photo(s)?`,
+        'Your phone will be allowed to shrink these photos to save storage space. Full-quality copies stay safely backed up in your cloud.',
         () => batchSetProtectOriginals(list.map((p) => p.hash), false),
-        `Allow Re-Proxy (${list.length})`
+        `Allow Shrinking (${list.length})`
       );
     });
     $('allowReproxySelectedBtn').addEventListener('click', () => {

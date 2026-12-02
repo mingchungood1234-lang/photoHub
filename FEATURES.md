@@ -141,6 +141,7 @@
 
 ## Changelog
 
+- **2026-12-02:** Simplified webpage UI copy (`v21`, `photohub-shell-v21`) into friendly, plain everyday English across the landing page, gallery toolbar, Lightbox, Photo Map, Cleanup, Share Links, and Account modal (replacing technical jargon like `SHA-256`, `URLSession`, `WorkManager`, `Re-Proxy`, `HD Proxy`, `Metadata`, `Geo-Tagged`, and `Revoke` with clear consumer-friendly labels).
 - **2026-12-02:** Implemented **Automated Crash-Safe Metadata Backups & 10-Second Disaster Recovery** ([metadataBackupService.js](src/services/metadataBackupService.js)):
   - Runs automatically every 24h (`METADATA_BACKUP_ENABLED`, `METADATA_BACKUP_INTERVAL_HOURS=24`, `METADATA_BACKUP_KEEP=14`) using SQLite online **`VACUUM INTO`** for all active `hash-index*.sqlite` WAL databases + copies `albums.json`, `shares.json`, `users.json`, and `sessions.json` (excluding regenerable `thumb-cache/` and `.tmp` files) into `<STORAGE_DIR>/.photohub-backups/<timestamp>/` with `manifest.json` and `RESTORE.txt`.
   - Added `/api/admin/backups`, `POST /api/admin/backups/run`, `GET /api/admin/backups/download` (streaming `.zip`), and 1-click **Backup Metadata** + **Download Backup (.zip)** buttons in `/admin`.

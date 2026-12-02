@@ -5993,7 +5993,8 @@ test('59) Phase 2 compliance & security: Sign in with Apple (RS256 JWKS), revoca
   assert.ok(iosContent.includes('SignInWithAppleButton'));
   assert.ok(iosSettings.includes('Delete Account') && iosSettings.includes('deleteAccount()'));
   assert.ok(androidSettings.includes('Delete Account') && androidSettings.includes('deleteAccount()'));
-  assert.ok(webHtml.includes('id="accountSecurityModal"') && webHtml.includes('/privacy') && webSw.includes('photohub-shell-v20'));
+  const swVer59 = /photohub-shell-v(\d+)/.exec(webSw);
+  assert.ok(webHtml.includes('id="accountSecurityModal"') && webHtml.includes('/privacy') && swVer59 && Number(swVer59[1]) >= 20);
 });
 
 test('60) Crash-safe metadata backup (SQLite VACUUM INTO -> /storage/.photohub-backups/), retention rotation, streaming ZIP download & rescan exclusion', async (t) => {
