@@ -17,6 +17,9 @@ function createAdminRoutes({ adminController }) {
   router.post('/generate-missing-proxies', adminController.generateMissingProxies);
   router.post('/migrate-heic-proxies', adminController.migrateHeicProxies);
   router.post('/cleanup-hygiene', adminController.cleanupHygiene);
+  router.get('/backups', adminController.listBackups);
+  router.post('/backups/run', adminController.runBackup);
+  router.get('/backups/download', adminController.downloadBackupZip);
   router.delete('/shares/:token', adminController.revokeShareAdmin);
   router.delete('/chunked-uploads/:uploadId', adminController.abortChunkedUploadAdmin);
 

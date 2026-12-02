@@ -17,6 +17,11 @@ const {
   getCapabilities: getProxyCapabilities,
 } = require('../services/proxyService');
 const { runStorageHygiene } = require('../services/storageHygieneService');
+const {
+  runMetadataBackup,
+  listMetadataBackups,
+  streamBackupZip,
+} = require('../services/metadataBackupService');
 const { gbToBytes } = require('../config/env');
 
 const DASHBOARD_HTML_PATH = path.join(__dirname, '..', 'views', 'adminDashboard.html');
@@ -370,6 +375,47 @@ function createAdminController({
         });
       } catch (err) {
         return res.status(500).json({ success: false, error: err.message });
+      }
+    },
+
+    async listBackups(_req, res) {
+      try {
+        const backups = await listMetadataBackups({ config });
+        return res.json({
+          success: true,
+          total: backups.length,
+          backups,
+        });
+      } catch (err) {
+        return res.status(500).json({ success: false, error: err.message });
+      }
+    },
+
+    async runBackup(req, res) {
+      try {
+        const body = req.body || {};
+        const keepCount = body.keepCount !== undefined ? Number(body.keepCount) : null;
+        const result = await runMetadataBackup({
+          config,
+          contextService,
+          keepCount: Number.isFinite(keepCount) && keepCount >= 1 ? keepCount : null,
+        });
+        return res.json(result);
+      } catch (err) {
+        return res.status(500).json({ success: false, error: err.message });
+      }
+    },
+
+    async downloadBackupZip(req, res) {
+      try {
+        const name = req.query && req.query.name ? String(req.query.name) : null;
+        await streamBackupZip({ res, config, contextService, name });
+      } catch (err) {
+        if (!res.headersSent) {
+          const code = err && err.statusCode ? err.statusCode : 500;
+          return res.status(code).json({ success: false, error: err.message });
+        }
+        res.end();
       }
     },
   };

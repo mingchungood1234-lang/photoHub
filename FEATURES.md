@@ -141,6 +141,9 @@
 
 ## Changelog
 
+- **2026-12-02:** Implemented **Automated Crash-Safe Metadata Backups & 10-Second Disaster Recovery** ([metadataBackupService.js](src/services/metadataBackupService.js)):
+  - Runs automatically every 24h (`METADATA_BACKUP_ENABLED`, `METADATA_BACKUP_INTERVAL_HOURS=24`, `METADATA_BACKUP_KEEP=14`) using SQLite online **`VACUUM INTO`** for all active `hash-index*.sqlite` WAL databases + copies `albums.json`, `shares.json`, `users.json`, and `sessions.json` (excluding regenerable `thumb-cache/` and `.tmp` files) into `<STORAGE_DIR>/.photohub-backups/<timestamp>/` with `manifest.json` and `RESTORE.txt`.
+  - Added `/api/admin/backups`, `POST /api/admin/backups/run`, `GET /api/admin/backups/download` (streaming `.zip`), and 1-click **Backup Metadata** + **Download Backup (.zip)** buttons in `/admin`.
 - **2026-12-01:** Implemented **Phase 2 — Store Compliance & Security Hardening**:
   - **Revocable Device Sessions & Rotating Refresh Tokens (`src/services/sessionStoreService.js`):** Added `sessions.json` device store with `sid` claim, instant per-session revocation (`authMiddleware`), rotating `POST /api/auth/refresh`, `POST /api/auth/logout`, `GET /api/auth/sessions`, and `POST /api/auth/sessions/revoke` (`all: true` or single `sid`).
   - **HttpOnly Web Cookies & Strict CSP (`src/middleware/securityMiddleware.js`, `src/middleware/authMiddleware.js`):** Added `HttpOnly; SameSite=Lax` (`Secure` on HTTPS) `photohub_session` & `photohub_refresh` cookies on auth exchange/refresh/Apple sign-in, cookie fallback in `authMiddleware` and `/api/web-node/*`, and a defense-in-depth `Content-Security-Policy` header.

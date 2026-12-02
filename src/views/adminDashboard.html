@@ -249,6 +249,8 @@
           <button id="genProxiesAllBtn">Generate Missing Proxies</button>
           <button id="rescanAllBtn">Rescan Disks</button>
           <button id="cleanupHygieneBtn">Storage Hygiene</button>
+          <button id="backupMetadataBtn">Backup Metadata</button>
+          <button id="downloadBackupBtn">Download Backup (.zip)</button>
           <button id="exportCsvBtn">Export CSV</button>
           <button id="refreshBtn" class="primary">Refresh</button>
           <button id="logoutBtn" class="hidden">Lock</button>
@@ -851,6 +853,57 @@
       await loadOverview();
     }
 
+    async function triggerMetadataBackup() {
+      const btn = document.getElementById('backupMetadataBtn');
+      if (btn) { btn.disabled = true; btn.textContent = 'Backing up…'; }
+      try {
+        const res = await fetch('/api/admin/backups/run', {
+          method: 'POST',
+          headers: getHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({}),
+        });
+        const out = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          alert(out.error || 'Metadata backup failed');
+          return;
+        }
+        alert(
+          `Metadata snapshot saved to /storage/.photohub-backups/${out.snapshotName}\n` +
+          `• Files backed up: ${out.fileCount || 0} (${fmtBytes(out.totalBytes || 0)})\n` +
+          `• Retention: last ${out.keepCount || 14} snapshot(s)`
+        );
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = 'Backup Metadata'; }
+      }
+    }
+
+    async function downloadMetadataBackupZip() {
+      const btn = document.getElementById('downloadBackupBtn');
+      if (btn) { btn.disabled = true; btn.textContent = 'Preparing ZIP…'; }
+      try {
+        const res = await fetch('/api/admin/backups/download', {
+          method: 'GET',
+          headers: getHeaders(),
+        });
+        if (!res.ok) {
+          const out = await res.json().catch(() => ({}));
+          alert(out.error || 'Could not download backup ZIP');
+          return;
+        }
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `photohub-metadata-backup-${new Date().toISOString().slice(0, 10)}.zip`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = 'Download Backup (.zip)'; }
+      }
+    }
+
     async function revokeShareAdmin(token) {
       if (!confirm('Revoke this public share link immediately?')) return;
       const res = await fetch(`/api/admin/shares/${encodeURIComponent(token)}`, {
@@ -930,6 +983,8 @@
     document.getElementById('refreshBtn').addEventListener('click', loadOverview);
     document.getElementById('rescanAllBtn').addEventListener('click', () => rescanFolder(null));
     document.getElementById('cleanupHygieneBtn').addEventListener('click', triggerHygieneCleanup);
+    document.getElementById('backupMetadataBtn').addEventListener('click', triggerMetadataBackup);
+    document.getElementById('downloadBackupBtn').addEventListener('click', downloadMetadataBackupZip);
     document.getElementById('genProxiesAllBtn').addEventListener('click', () => triggerBackfill(null));
     document.getElementById('exportCsvBtn').addEventListener('click', exportUsersCsv);
     document.getElementById('logoutBtn').addEventListener('click', () => {

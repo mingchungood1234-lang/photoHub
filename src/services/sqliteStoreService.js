@@ -189,6 +189,21 @@ class SqliteHashStore {
     return Boolean(row && row.ok === 1);
   }
 
+  /**
+   * Creates a 100% crash-consistent standalone SQLite snapshot using SQLite's online
+   * `VACUUM INTO` command — safe to call while live uploads/reads are happening.
+   */
+  backupTo(destFilePath) {
+    if (this.closed) {
+      throw new Error('Cannot back up a closed SQLite store');
+    }
+    const escaped = String(destFilePath || '').replace(/'/g, "''");
+    if (!escaped) {
+      throw new Error('Destination backup path is required');
+    }
+    this.db.exec(`VACUUM INTO '${escaped}'`);
+  }
+
   checkpointAndClose() {
     if (this.closed) return;
     this.closed = true;

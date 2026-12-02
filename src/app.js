@@ -65,6 +65,7 @@ const { ProxyQueueService } = require('./services/proxyQueueService');
 const { configureProxyService } = require('./services/proxyService');
 const { ChunkedUploadService } = require('./services/chunkedUploadService');
 const { runStorageHygiene } = require('./services/storageHygieneService');
+const { runMetadataBackup } = require('./services/metadataBackupService');
 const { mountRoutes } = require('./routes');
 
 async function createApp(configOverrides = {}) {
@@ -120,6 +121,8 @@ async function createApp(configOverrides = {}) {
   app.locals.sessionSecret = sessionSecret;
   app.locals.runStorageHygiene = (opts = {}) =>
     runStorageHygiene({ config, contextService, chunkedUploadService, ...opts });
+  app.locals.runMetadataBackup = (opts = {}) =>
+    runMetadataBackup({ config, contextService, ...opts });
 
   // Periodic background storage hygiene sweep (every 6h, `.unref()` so tests/CLI exit immediately)
   const hygieneTimer = setInterval(() => {
@@ -127,6 +130,22 @@ async function createApp(configOverrides = {}) {
   }, 6 * 60 * 60 * 1000);
   if (typeof hygieneTimer.unref === 'function') {
     hygieneTimer.unref();
+  }
+
+  // Automatic daily crash-safe metadata backup (SQLite VACUUM INTO + JSON -> <STORAGE_DIR>/.photohub-backups/)
+  const backupEnabled =
+    String(process.env.METADATA_BACKUP_ENABLED ?? 'true').trim().toLowerCase() !== 'false';
+  const backupIntervalHours = Math.max(
+    1,
+    Number(process.env.METADATA_BACKUP_INTERVAL_HOURS || 24) || 24
+  );
+  if (backupEnabled) {
+    const backupTimer = setInterval(() => {
+      runMetadataBackup({ config, contextService }).catch(() => {});
+    }, backupIntervalHours * 60 * 60 * 1000);
+    if (typeof backupTimer.unref === 'function') {
+      backupTimer.unref();
+    }
   }
 
   // Global request correlation ID, security headers & malformed URL/null-byte protection

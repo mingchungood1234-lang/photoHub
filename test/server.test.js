@@ -5995,3 +5995,93 @@ test('59) Phase 2 compliance & security: Sign in with Apple (RS256 JWKS), revoca
   assert.ok(androidSettings.includes('Delete Account') && androidSettings.includes('deleteAccount()'));
   assert.ok(webHtml.includes('id="accountSecurityModal"') && webHtml.includes('/privacy') && webSw.includes('photohub-shell-v20'));
 });
+
+test('60) Crash-safe metadata backup (SQLite VACUUM INTO -> /storage/.photohub-backups/), retention rotation, streaming ZIP download & rescan exclusion', async (t) => {
+  const ctx = await startTestServer({
+    apiKey: 'backup-test-key',
+    adminKey: 'backup-admin-secret',
+    requireAuth: true,
+    rateLimitEnabled: false,
+  });
+  t.after(() => ctx.cleanup());
+
+  const userHeaders = { Authorization: 'Bearer backup-test-key' };
+  const adminHeaders = { 'X-Admin-Key': 'backup-admin-secret' };
+
+  // 1. Upload a photo + create an album so SQLite index & albums.json are populated
+  const bytes = Buffer.from('BACKUP_VERIFICATION_PHOTO_2026');
+  const hash = crypto.createHash('sha256').update(bytes).digest('hex');
+  const upRes = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: { ...userHeaders, 'Content-Type': 'image/jpeg', 'X-File-Name': 'SAFE_PHOTO.JPG', 'X-File-Sha256': hash, 'X-Skip-Auto-Proxy': '1' },
+    body: bytes,
+  });
+  assert.equal(upRes.status, 200);
+
+  const albRes = await ctx.request('/api/albums', {
+    method: 'POST',
+    headers: { ...userHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'Family Vault', category: 'Family', hashes: [hash] }),
+  });
+  assert.equal(albRes.status, 201);
+
+  // 2. Run 3 snapshots with keepCount=2 and verify auto-rotation keeps only the 2 newest
+  const snap1 = await (await ctx.request('/api/admin/backups/run', {
+    method: 'POST',
+    headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ keepCount: 2 }),
+  })).json();
+  assert.equal(snap1.success, true);
+  assert.ok(snap1.fileCount >= 2);
+  await new Promise((r) => setTimeout(r, 15));
+
+  const snap2 = await (await ctx.request('/api/admin/backups/run', {
+    method: 'POST',
+    headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ keepCount: 2 }),
+  })).json();
+  assert.equal(snap2.success, true);
+  await new Promise((r) => setTimeout(r, 15));
+
+  const snap3 = await (await ctx.request('/api/admin/backups/run', {
+    method: 'POST',
+    headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ keepCount: 2 }),
+  })).json();
+  assert.equal(snap3.success, true);
+  assert.equal(snap3.prunedCount, 1);
+
+  const listBody = await (await ctx.request('/api/admin/backups', { headers: adminHeaders })).json();
+  assert.equal(listBody.success, true);
+  assert.equal(listBody.total, 2);
+  assert.equal(listBody.backups[0].name, snap3.snapshotName);
+
+  // 3. Verify backed-up SQLite snapshot opens cleanly and contains our uploaded photo (disaster recovery check!)
+  const backedUpDir = path.join(ctx.storageDir, '.photohub-backups', snap3.snapshotName);
+  const restoreGuide = await fsp.readFile(path.join(backedUpDir, 'RESTORE.txt'), 'utf8');
+  assert.ok(restoreGuide.includes('10-Second Disaster Recovery'));
+  const backedUpAlbums = JSON.parse(await fsp.readFile(path.join(backedUpDir, 'albums.json'), 'utf8'));
+  assert.ok(Object.values(backedUpAlbums).some((a) => a && a.name === 'Family Vault'));
+  if (ctx.app.locals.hashIndex.storageEngine === 'sqlite') {
+    const { SqliteHashStore } = require('../src/services/sqliteStoreService');
+    const restoredDb = new SqliteHashStore(path.join(backedUpDir, 'hash-index.sqlite'));
+    const restoredRows = restoredDb.loadAll();
+    restoredDb.checkpointAndClose();
+    assert.ok(restoredRows.some(([h, rec]) => h === hash && rec.originalName === 'SAFE_PHOTO.JPG'));
+  }
+
+  // 4. Download streaming ZIP of the latest backup
+  const zipRes = await ctx.request('/api/admin/backups/download', { headers: adminHeaders });
+  assert.equal(zipRes.status, 200);
+  assert.equal(zipRes.buffer.subarray(0, 2).toString('ascii'), 'PK');
+
+  // 5. Verify .photohub-backups is NEVER indexed as user photos during storage rescan
+  await ctx.request('/api/admin/rescan', {
+    method: 'POST',
+    headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  const photosAfterRescan = await (await ctx.request('/api/photos', { headers: userHeaders })).json();
+  assert.equal(photosAfterRescan.total, 1);
+  assert.equal(photosAfterRescan.photos[0].originalName, 'SAFE_PHOTO.JPG');
+});
