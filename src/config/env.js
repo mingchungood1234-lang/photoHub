@@ -178,6 +178,19 @@ function gbToBytes(rawGb) {
   return Math.round(num * 1000 * 1000 * 1000);
 }
 
+function parseTrustProxy(rawValue) {
+  if (rawValue === undefined || rawValue === null || rawValue === '') return 1;
+  if (typeof rawValue === 'boolean') return rawValue;
+  if (typeof rawValue === 'number' && Number.isFinite(rawValue)) return Math.max(0, Math.floor(rawValue));
+  const trimmed = String(rawValue).trim();
+  if (!trimmed) return 1;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'true') return true;
+  if (lower === 'false') return false;
+  if (/^\d+$/.test(trimmed)) return Number(trimmed);
+  return trimmed;
+}
+
 function getConfig(overrides = {}) {
   const rootDir = path.resolve(__dirname, '..', '..');
   const defaultStorage =
@@ -367,6 +380,8 @@ function getConfig(overrides = {}) {
         Number(overrides.rateLimitHeavyMaxPerMin ?? process.env.HEAVY_OP_MAX_PER_MIN ?? 30) || 30
       ),
     },
+    // Express `trust proxy` setting (default 1 hop; use 2 for Cloudflare + Nginx/Caddy, boolean, or 'loopback')
+    trustProxy: parseTrustProxy(overrides.trustProxy ?? process.env.TRUST_PROXY),
     // Optional Sign in with Apple client IDs (comma-separated iOS Bundle ID / Services ID, e.g. com.photohub.compressor)
     appleClientIds: String(overrides.appleClientId ?? process.env.APPLE_CLIENT_ID ?? '')
       .split(/[\s,]+/)

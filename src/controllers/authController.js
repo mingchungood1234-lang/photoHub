@@ -426,9 +426,20 @@ function createAuthController({
             serverUrl: assignedUrl,
             reqBaseUrl,
           });
+          res.setHeader(
+            'Set-Cookie',
+            buildSessionCookieHeaders({
+              token: body.token,
+              refreshToken: body.refreshToken || null,
+              secure: isHttpsRequest(req),
+              accessMaxAge: config.sessionTtlSeconds,
+            })
+          );
           return res.json({
             success: true,
             token: body.token,
+            ...(body.refreshToken ? { refreshToken: body.refreshToken } : {}),
+            ...(body.sid ? { sid: body.sid } : {}),
             serverUrl: assignedUrl,
             nodeId: resolvedNodeId,
             isLocalNode,

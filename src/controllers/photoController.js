@@ -187,48 +187,27 @@ async function sendJsonOptimized(req, res, payload) {
   return res.type('application/json').send(jsonStr);
 }
 
-function sendImmutableMediaFile(
-  res,
-  filePath,
-  { variant = null, masterHash, contentType = null, contentDisposition = null }
-) {
-  if (variant) res.setHeader('X-Photo-Variant', variant);
-  if (masterHash) res.setHeader('X-Master-Sha256', masterHash);
-  if (contentDisposition) res.setHeader('Content-Disposition', contentDisposition);
-
-  const headers = {
-    'Cache-Control': 'private, max-age=31536000, immutable',
-    ...(contentType ? { 'Content-Type': contentType } : {}),
-  };
-
-  return res.sendFile(
-    path.resolve(filePath),
-    {
-      dotfiles: 'allow',
-      acceptRanges: true,
-      cacheControl: false,
-      etag: true,
-      lastModified: true,
-      headers,
-    },
-    (err) => {
-      if (!err) return;
-      if (
-        err.code === 'ECONNABORTED' ||
-        err.code === 'ECONNRESET' ||
-        err.message === 'Request aborted'
-      ) {
-        return;
-      }
-      if (!res.headersSent) {
-        const isNotFound = err.statusCode === 404 || err.code === 'ENOENT';
-        res.status(isNotFound ? 404 : err.statusCode || 500).json({
-          success: false,
-          error: isNotFound ? 'Photo file not found on disk' : err.message,
-        });
-      }
-    }
+/**
+ * Formats an RFC 6266 `Content-Disposition` header with both a safe ASCII fallback
+ * `filename="..."` (stripping quotes, control characters, and path separators) and a
+ * UTF-8 percent-encoded `filename*=UTF-8''...` parameter for international/emoji filenames.
+ */
+function formatContentDisposition(dispositionType, rawFilename) {
+  const type = dispositionType === 'attachment' ? 'attachment' : 'inline';
+  const cleaned = String(rawFilename || 'media.bin')
+    .replace(/[\r\n\0-\x1f\x7f]/g, '')
+    .replace(/[\\/]+/g, '_')
+    .trim() || 'media.bin';
+  const asciiFallback =
+    cleaned
+      .replace(/[^\x20-\x7e]/g, '_')
+      .replace(/["\\;]/g, '_')
+      .replace(/^_+$|^\.+$/g, '') || 'media.bin';
+  const encodedUtf8 = encodeURIComponent(cleaned).replace(
+    /['()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`
   );
+  return `${type}; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`;
 }
 
 /**
@@ -510,7 +489,7 @@ function createPhotoController({ config }) {
     }
   }
 
-  async function deleteRecordFiles({ storageDir, record }) {
+  async function deleteRecordFiles({ storageDir, folderName = null, record }) {
     if (!record) return 0;
 
     if (record.storageType === 's3') {
@@ -555,24 +534,36 @@ function createPhotoController({ config }) {
       }
     }
 
-    // Clean up any cached local SSD grid thumbnails for this photo
+    // Clean up ALL cached local SSD grid thumbnail variants (360px, resized _<px>, _preview.jpg) for this photo
     const canonicalHash = String(record.diskHash || record.hash || '').trim().toLowerCase();
     if (canonicalHash) {
-      const baseDirs = new Set([path.join(storageDir, '.proxies', 'thumbs')]);
+      const baseDirs = new Set([
+        path.join(storageDir, '.proxies', 'thumbs'),
+        getThumbCacheDir(folderName, storageDir),
+      ]);
       if (config && config.dataDir) {
-        const thumbRoot = path.join(config.dataDir, 'thumb-cache');
         const folderGuess = path.relative(config.storageDir || storageDir, storageDir);
-        const safeFolder =
-          folderGuess && !folderGuess.startsWith('..')
-            ? folderGuess.replace(/[^a-zA-Z0-9_-]/g, '_') || '_root_'
-            : '_root_';
-        baseDirs.add(path.join(thumbRoot, safeFolder));
-        baseDirs.add(path.join(thumbRoot, '_root_'));
+        if (folderGuess && !folderGuess.startsWith('..')) {
+          baseDirs.add(getThumbCacheDir(folderGuess, storageDir));
+        }
+        baseDirs.add(getThumbCacheDir('_root_', storageDir));
       }
+      const prefixDot = `${canonicalHash}.`;
+      const prefixUnderscore = `${canonicalHash}_`;
       for (const dir of baseDirs) {
-        await unlinkIfExists(path.join(dir, `${canonicalHash}.webp`)).catch(() => {});
-        await unlinkIfExists(path.join(dir, `${canonicalHash}.jpg`)).catch(() => {});
-        await unlinkIfExists(path.join(dir, `${canonicalHash}_preview.jpg`)).catch(() => {});
+        let entries = [];
+        try {
+          entries = await fsp.readdir(dir);
+        } catch (err) {
+          if (err && err.code === 'ENOENT') continue;
+          entries = [];
+        }
+        for (const entryName of entries) {
+          const lower = String(entryName).toLowerCase();
+          if (lower.startsWith(prefixDot) || lower.startsWith(prefixUnderscore)) {
+            await unlinkIfExists(path.join(dir, entryName)).catch(() => {});
+          }
+        }
       }
     }
 
@@ -1156,8 +1147,15 @@ function createPhotoController({ config }) {
             }
           } else {
             const videoProxyPath = path.join(storageDir, record.videoProxyRelativePath);
-            if (await fileExistsAsync(videoProxyPath)) {
-              return sendImmutableMediaFile(res, videoProxyPath, {
+            let st = null;
+            try {
+              st = await fsp.stat(videoProxyPath);
+            } catch {
+              st = null;
+            }
+            if (st && st.isFile()) {
+              return await streamImmutableFileFast(req, res, videoProxyPath, {
+                stat: st,
                 variant: 'video-proxy',
                 masterHash: lookupResult.masterHash,
                 contentType: 'video/mp4',
@@ -1424,7 +1422,7 @@ function createPhotoController({ config }) {
 
     async emptyTrash(req, res) {
       try {
-        const { hashIndex, storageDir } = req.userContext;
+        const { hashIndex, storageDir, folderName } = req.userContext;
         const rawHashes = req.body && Array.isArray(req.body.hashes) && req.body.hashes.length > 0
           ? req.body.hashes.slice(0, MAX_BATCH_DELETE_COUNT)
           : hashIndex.listTrashed(TRASH_RETENTION_DAYS).map((p) => p.hash);
@@ -1442,7 +1440,7 @@ function createPhotoController({ config }) {
           if (handledCanonical.has(found.canonicalHash)) continue;
           handledCanonical.add(found.canonicalHash);
           try {
-            const bytes = await deleteRecordFiles({ storageDir, record: found.record });
+            const bytes = await deleteRecordFiles({ storageDir, folderName, record: found.record });
             freedBytes += bytes;
             deleted.push(found.canonicalHash);
             for (const k of found.keys) keysToRemove.add(k);
@@ -1538,7 +1536,7 @@ function createPhotoController({ config }) {
 
         const stamp = new Date().toISOString().slice(0, 10);
         res.setHeader('Content-Type', 'application/zip');
-        res.setHeader('Content-Disposition', `attachment; filename="PhotoHub-${stamp}.zip"`);
+        res.setHeader('Content-Disposition', formatContentDisposition('attachment', `PhotoHub-${stamp}.zip`));
         res.setHeader('Cache-Control', 'no-store');
         return streamZipToResponse(res, entries);
       } catch (err) {
@@ -1551,7 +1549,7 @@ function createPhotoController({ config }) {
 
     async deletePhoto(req, res) {
       try {
-        const { hashIndex, storageDir } = req.userContext;
+        const { hashIndex, storageDir, folderName } = req.userContext;
         const found = hashIndex.findMasterRecordKeys(req.params.hash);
         if (!found) {
           return res.status(404).json({
@@ -1562,6 +1560,7 @@ function createPhotoController({ config }) {
 
         const freedBytes = await deleteRecordFiles({
           storageDir,
+          folderName,
           record: found.record,
         });
         await hashIndex.removeKeys(found.keys, { persist: true });
@@ -1649,6 +1648,7 @@ function createPhotoController({ config }) {
           try {
             const bytes = await deleteRecordFiles({
               storageDir,
+              folderName: req.userContext.folderName,
               record: found.record,
             });
             freedBytes += bytes;
@@ -1692,16 +1692,16 @@ function createPhotoController({ config }) {
 
         const { storageDir } = req.userContext;
         const record = lookupResult.record;
-        const safeName = encodeURIComponent(
-          record.originalName || path.basename(record.relativePath || 'media.bin')
-        );
+        const rawDownloadName =
+          record.originalName || path.basename(record.relativePath || 'media.bin');
+        const contentDisposition = formatContentDisposition('inline', rawDownloadName);
         if (record.storageType === 's3') {
           if (
             await serveS3Object(req, res, {
               objectKey: record.relativePath,
               masterHash: lookupResult.masterHash,
               contentType: inferMediaContentType(record.originalName || record.relativePath),
-              contentDisposition: `inline; filename="${safeName}"`,
+              contentDisposition,
             })
           ) {
             return undefined;
@@ -1712,7 +1712,7 @@ function createPhotoController({ config }) {
         return await streamImmutableFileFast(req, res, fullPath, {
           stat: lookupResult.stat || null,
           masterHash: lookupResult.masterHash,
-          contentDisposition: `inline; filename="${safeName}"`,
+          contentDisposition,
         });
       } catch (err) {
         if (!res.headersSent) {

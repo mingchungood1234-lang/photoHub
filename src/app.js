@@ -111,7 +111,7 @@ async function createApp(configOverrides = {}) {
   // Build Express application and parse JSON/binary bodies before route handlers run
   const app = express();
   app.disable('x-powered-by');
-  app.set('trust proxy', 1); // Respect X-Forwarded-* headers when running behind Nginx/Cloudflare/Caddy
+  app.set('trust proxy', config.trustProxy); // Respect X-Forwarded-* headers when running behind Nginx/Cloudflare/Caddy
   app.locals.config = config;
   app.locals.hashIndex = contextService.defaultHashIndex;
   app.locals.folderContexts = contextService.folderContexts;
@@ -538,7 +538,7 @@ async function createApp(configOverrides = {}) {
   // Same-origin Gateway proxy for web gallery users assigned to a remote STORAGE_NODE
   // (eliminates CORS, HTTPS->HTTP mixed-content blocks, and private LAN/Tailscale node reachability issues).
   const WEB_PROXY_ALLOWED_PATH_RE =
-    /^\/(whoami|storage|auth\/sessions(?:\/revoke)?|account(?:\/delete)?|photos(?:\/(?:delete|protect-original|trash|trash\/restore|trash\/empty|download-zip|memories|map|cleanup-suggestions))?|photo\/[^/]+(?:\/(?:preview|video-proxy|protect-original|favorite|metadata))?|proxy\/generate|albums(?:\/[^/]+(?:\/photos(?:\/remove)?)?)?|shares(?:\/[^/]+)?|upload(?:\/chunked\/(?:init|[^/]+(?:\/(?:complete|part\/\d+))?))?|check(?:\/[^/]+)?)$/;
+    /^\/(whoami|storage|auth\/sessions(?:\/revoke)?|account(?:\/delete)?|photos(?:\/(?:delete|protect-original|trash|trash\/restore|trash\/empty|download-zip|memories|map|cleanup-suggestions))?|photo\/[^/]+(?:\/(?:preview|video-proxy|protect-original|favorite|metadata))?|proxy\/(?:generate|register|[^/]+\/video)|albums(?:\/[^/]+(?:\/photos(?:\/remove)?)?)?|shares(?:\/[^/]+)?|upload(?:\/chunked\/(?:init|[^/]+(?:\/(?:complete|part\/\d+))?))?|check(?:\/[^/]+)?)$/;
   app.use(async (req, res, next) => {
     if (!req.path.startsWith('/api/web-node/')) return next();
     const subPath = req.path.slice('/api/web-node'.length);

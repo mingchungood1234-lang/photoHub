@@ -6085,3 +6085,141 @@ test('60) Crash-safe metadata backup (SQLite VACUUM INTO -> /storage/.photohub-b
   assert.equal(photosAfterRescan.total, 1);
   assert.equal(photosAfterRescan.photos[0].originalName, 'SAFE_PHOTO.JPG');
 });
+
+test('61) Hardening pass: resized thumb purge on delete, RFC 6266 Content-Disposition, video-proxy fast streaming (HEAD/304/206/416), /api/web-node/proxy/register allowlist & TRUST_PROXY parsing', async (t) => {
+  // 1. TRUST_PROXY parsing in getConfig()
+  const { getConfig } = require('../src/config/env');
+  assert.equal(getConfig({ trustProxy: undefined }).trustProxy, 1);
+  assert.equal(getConfig({ trustProxy: '2' }).trustProxy, 2);
+  assert.equal(getConfig({ trustProxy: 'false' }).trustProxy, false);
+  assert.equal(getConfig({ trustProxy: 'true' }).trustProxy, true);
+  assert.equal(getConfig({ trustProxy: 'loopback' }).trustProxy, 'loopback');
+
+  const ctx = await startTestServer({
+    apiKey: 'harden-key',
+    requireAuth: true,
+    rateLimitEnabled: false,
+    trustProxy: '2',
+  });
+  t.after(() => ctx.cleanup());
+  assert.equal(ctx.app.get('trust proxy'), 2);
+
+  const headers = { Authorization: 'Bearer harden-key' };
+
+  // 2. Upload a photo with a non-ASCII / emoji filename & verify RFC 6266 Content-Disposition
+  const photoBytes = Buffer.from('HARDENING_PASS_UTF8_FILENAME_PHOTO_2026');
+  const photoHash = crypto.createHash('sha256').update(photoBytes).digest('hex');
+  const intlName = '东京旅行_🌸_2026.jpg';
+  const upRes = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: {
+      ...headers,
+      'Content-Type': 'image/jpeg',
+      'X-File-Name': encodeURIComponent(intlName),
+      'X-File-Sha256': photoHash,
+      'X-Skip-Auto-Proxy': '1',
+    },
+    body: photoBytes,
+  });
+  assert.equal(upRes.status, 200);
+
+  // Set originalName directly to verify unescaped UTF-8 filename handling in downloadMaster
+  const rec = ctx.app.locals.hashIndex.records.get(photoHash);
+  rec.originalName = intlName;
+
+  const dlRes = await ctx.request(`/api/photo/${photoHash}`, { headers });
+  assert.equal(dlRes.status, 200);
+  const cd = String(dlRes.headers['content-disposition'] || '');
+  assert.ok(cd.startsWith('inline; filename="'), `Expected ASCII filename fallback, got: ${cd}`);
+  assert.ok(
+    cd.includes(`filename*=UTF-8''${encodeURIComponent(intlName)}`),
+    `Expected RFC 6266 filename*=UTF-8'' parameter, got: ${cd}`
+  );
+
+  // 3. Seed default + resized thumbnail variants in DATA_DIR/thumb-cache/_root_ and verify DELETE purges ALL of them
+  const thumbDir = path.join(ctx.dataDir, 'thumb-cache', '_root_');
+  await fsp.mkdir(thumbDir, { recursive: true });
+  const thumbFiles = [
+    `${photoHash}.webp`,
+    `${photoHash}.jpg`,
+    `${photoHash}_preview.jpg`,
+    `${photoHash}_480.webp`,
+    `${photoHash}_240.jpg`,
+  ];
+  for (const f of thumbFiles) {
+    await fsp.writeFile(path.join(thumbDir, f), Buffer.from('thumb-bytes'));
+  }
+  const delRes = await ctx.request(`/api/photo/${photoHash}`, { method: 'DELETE', headers });
+  assert.equal(delRes.status, 200);
+  for (const f of thumbFiles) {
+    const exists = await fsp.access(path.join(thumbDir, f)).then(() => true, () => false);
+    assert.equal(exists, false, `Expected thumbnail variant ${f} to be deleted`);
+  }
+
+  // 4. Upload a video + video proxy and verify streamVideoProxy uses streamImmutableFileFast (HEAD, 304, 206, 416)
+  const vidBytes = Buffer.alloc(64, 0x41);
+  const vidHash = crypto.createHash('sha256').update(vidBytes).digest('hex');
+  const upVid = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: {
+      ...headers,
+      'Content-Type': 'video/mp4',
+      'X-File-Name': 'CLIP_FAST.MP4',
+      'X-File-Sha256': vidHash,
+      'X-Skip-Auto-Proxy': '1',
+    },
+    body: vidBytes,
+  });
+  assert.equal(upVid.status, 200);
+
+  const proxyVideoBytes = Buffer.from('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ');
+  const proxyVidRes = await ctx.request(`/api/proxy/${vidHash}/video`, {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'video/mp4' },
+    body: proxyVideoBytes,
+  });
+  assert.equal(proxyVidRes.status, 200);
+
+  // HEAD request
+  const headRes = await ctx.request(`/api/photo/${vidHash}/video-proxy`, { method: 'HEAD', headers });
+  assert.equal(headRes.status, 200);
+  assert.equal(headRes.headers['accept-ranges'], 'bytes');
+  assert.equal(Number(headRes.headers['content-length']), proxyVideoBytes.length);
+  const vpEtag = headRes.headers.etag;
+  assert.ok(vpEtag, 'Expected ETag on video-proxy');
+
+  // If-None-Match -> 304 Not Modified
+  const notModRes = await ctx.request(`/api/photo/${vidHash}/video-proxy`, {
+    headers: { ...headers, 'If-None-Match': vpEtag },
+  });
+  assert.equal(notModRes.status, 304);
+
+  // Valid Range -> 206 Partial Content
+  const rangeRes = await ctx.request(`/api/photo/${vidHash}/video-proxy`, {
+    headers: { ...headers, Range: 'bytes=0-9' },
+  });
+  assert.equal(rangeRes.status, 206);
+  assert.equal(rangeRes.buffer.toString('utf8'), '0123456789');
+  assert.equal(rangeRes.headers['content-range'], `bytes 0-9/${proxyVideoBytes.length}`);
+
+  // Invalid Range -> 416 Range Not Satisfiable
+  const badRangeRes = await ctx.request(`/api/photo/${vidHash}/video-proxy`, {
+    headers: { ...headers, Range: 'bytes=9999-10000' },
+  });
+  assert.equal(badRangeRes.status, 416);
+
+  // 5. /api/web-node/proxy/register passes WEB_PROXY_ALLOWED_PATH_RE (returns 401 unauth instead of 404 unsupported)
+  const webNodeRegRes = await ctx.request('/api/web-node/proxy/register', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  assert.equal(webNodeRegRes.status, 401, 'Expected 401 (auth check), not 404 (blocked by allowlist)');
+
+  // 6. Verify frontend fixes in src/views/web/app.js
+  const webJs = await fsp.readFile(path.join(__dirname, '..', 'src', 'views', 'web', 'app.js'), 'utf8');
+  assert.equal(webJs.includes('fetchThumbnailObjectUrl('), false, 'Undefined fetchThumbnailObjectUrl must be removed');
+  assert.equal(webJs.includes('escapeHtml('), false, 'Undefined escapeHtml must be removed');
+  assert.ok(webJs.includes('function renderErrorBanner('), 'Safe renderErrorBanner helper must exist');
+  assert.ok(webJs.includes('mapHeatmapEnabled: false'), 'mapHeatmapEnabled must be initialized in state');
+});

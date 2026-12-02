@@ -84,6 +84,7 @@
     mapProvider: 'openfreemap', // 'openfreemap' | 'leaflet' | 'google'
     mapProviderUserChosen: false,
     mapStyle: 'street', // 'street' (Liberty) | 'bright' | 'positron' | 'satellite' | 'osm'
+    mapHeatmapEnabled: false,
     mapHasFittedOnce: false,
     cleanupReport: null,
     cleanupTab: 'similar',
@@ -557,10 +558,28 @@
     return res;
   }
 
+  function renderErrorBanner(container, message, className = 'error-banner') {
+    if (!container) return;
+    container.textContent = '';
+    const el = document.createElement('div');
+    el.className = className;
+    el.textContent = String(message || 'An unexpected error occurred.');
+    container.appendChild(el);
+  }
+
   function mediaUrlWithAuth(path) {
     const base = apiUrlFor(path);
-    const token = state.session && state.session.token;
+    const session = state.session;
+    const token = session && session.token;
     if (!token) return base;
+    // Same-origin /api/* and /api/web-node/* requests automatically carry the HttpOnly
+    // `photohub_session` cookie set on login/exchange — avoid leaking long-lived JWTs in
+    // <video src> query strings unless streaming cross-origin directly from a storage node
+    // or using a legacy pre-cookie session.
+    const isSameOrigin = base.startsWith(`${window.location.origin}/`) || base.startsWith('/');
+    if (isSameOrigin && session.cookieAuth === true) {
+      return base;
+    }
     const sep = base.includes('?') ? '&' : '?';
     return `${base}${sep}apiKey=${encodeURIComponent(token)}`;
   }
@@ -782,6 +801,7 @@
         nodeId: data.nodeId || 'primary',
         isLocalNode: data.isLocalNode !== false,
         useGatewayProxy: data.isLocalNode === false,
+        cookieAuth: true,
         authMode: 'google',
         user: data.user || null,
       });
@@ -905,7 +925,12 @@
         list.appendChild(row);
       }
     } catch (err) {
-      list.innerHTML = `<div class="muted-text" style="padding:8px 0;">${escapeHtml(err.message || 'Could not load sessions')}</div>`;
+      list.textContent = '';
+      const errEl = document.createElement('div');
+      errEl.className = 'muted-text';
+      errEl.style.padding = '8px 0';
+      errEl.textContent = (err && err.message) || 'Could not load sessions';
+      list.appendChild(errEl);
     }
   }
 
@@ -925,6 +950,9 @@
     state.protectedPhotos = [];
     state.protectedCount = 0;
     state.protectedLoadedOnce = false;
+    state.favoritePhotos = [];
+    state.favoriteCount = 0;
+    state.favoriteLoadedOnce = false;
     state.trashPhotos = [];
     state.trashCount = 0;
     state.years = [];
@@ -934,19 +962,12 @@
     state.mapData = null;
     state.selectedMapClusterId = null;
     state.selectedMapFilter = null;
+    state.mapHeatmapEnabled = false;
     state.mapHasFittedOnce = false;
     clearActiveMapMarkers();
     state.activeShares = [];
     state.cleanupReport = null;
     state.photosEtag = null;
-    state.protectedPhotos = [];
-    state.protectedCount = 0;
-    state.protectedLoadedOnce = false;
-    state.favoritePhotos = [];
-    state.favoriteCount = 0;
-    state.favoriteLoadedOnce = false;
-    state.trashPhotos = [];
-    state.trashCount = 0;
     state.isMutatingProtection = false;
     state.selectedHashes.clear();
     state.lastSelectedIndex = -1;
@@ -3042,7 +3063,7 @@
       state.activeShares = Array.isArray(data.shares) ? data.shares : [];
       renderManageSharesList();
     } catch (err) {
-      list.innerHTML = `<div class="error-banner">${err.message || 'Failed to load links'}</div>`;
+      renderErrorBanner(list, (err && err.message) || 'Failed to load links');
     }
   }
 
@@ -3831,8 +3852,8 @@
         if (cached) {
           img.src = cached;
         } else {
-          fetchThumbnailObjectUrl(p.hash).then((url) => {
-            if (url) img.src = url;
+          fetchThumbUrl(p.hash).then((url) => {
+            if (url && img.isConnected) img.src = url;
           });
         }
         grid.appendChild(img);
@@ -4547,7 +4568,7 @@
       }
       renderCleanupStudio();
     } catch (err) {
-      $('cleanupContent').innerHTML = `<div class="error-banner">${err.message || 'Could not run cleanup scan'}</div>`;
+      renderErrorBanner($('cleanupContent'), (err && err.message) || 'Could not run cleanup scan');
     }
   }
 
@@ -4612,7 +4633,12 @@
 
           const foot = document.createElement('div');
           foot.className = 'cleanup-foot';
-          foot.innerHTML = `<span>${formatBytes(p.size)}</span><span>${typeof p.blurScore === 'number' ? '⚡' + Math.round(p.blurScore) : ''}</span>`;
+          const sizeSpan = document.createElement('span');
+          sizeSpan.textContent = formatBytes(p.size);
+          const blurSpan = document.createElement('span');
+          blurSpan.textContent = typeof p.blurScore === 'number' ? `⚡${Math.round(p.blurScore)}` : '';
+          foot.appendChild(sizeSpan);
+          foot.appendChild(blurSpan);
           card.appendChild(foot);
 
           card.addEventListener('click', () => {
@@ -4653,7 +4679,12 @@
 
         const foot = document.createElement('div');
         foot.className = 'cleanup-foot';
-        foot.innerHTML = `<span>${formatBytes(p.size)}</span><span>${p.photoDate || ''}</span>`;
+        const sizeSpan = document.createElement('span');
+        sizeSpan.textContent = formatBytes(p.size);
+        const dateSpan = document.createElement('span');
+        dateSpan.textContent = p.photoDate || '';
+        foot.appendChild(sizeSpan);
+        foot.appendChild(dateSpan);
         card.appendChild(foot);
 
         card.addEventListener('click', () => {
@@ -6252,7 +6283,6 @@
       if (state.session) switchView('gallery');
       else openLoginModal();
     });
-    $('navUserChip').addEventListener('click', () => switchView('gallery'));
     $('navSignOutBtn').addEventListener('click', () => signOut(true));
     if ($('navUserChip')) {
       $('navUserChip').addEventListener('click', openAccountSecurityModal);
