@@ -493,7 +493,7 @@ private struct MapPhotoPinBadge: View {
             }
         }
         .task(id: cluster.coverHash) {
-            if let data = LocalProxyStore.shared.previewData(forMasterHash: cluster.coverHash),
+            if let data = LocalProxyStore.shared.previewData(forHash: cluster.coverHash),
                let img = UIImage(data: data) {
                 thumb = img
                 return
@@ -573,7 +573,7 @@ private struct MapClusterGridTile: View {
             }
         }
         .task(id: photo.hash) {
-            if let data = LocalProxyStore.shared.previewData(forMasterHash: photo.hash),
+            if let data = LocalProxyStore.shared.previewData(forHash: photo.hash),
                let img = UIImage(data: data) {
                 image = img
                 return

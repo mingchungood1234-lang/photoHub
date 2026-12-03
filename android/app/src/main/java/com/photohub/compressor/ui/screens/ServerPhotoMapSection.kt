@@ -168,7 +168,7 @@ fun ServerPhotoMapSection(
         for (cluster in visualClusters) {
             val coverPhoto = cluster.photos.firstOrNull()
             if (coverPhoto != null && viewModel.getCachedThumbnail(coverPhoto.hash) == null) {
-                viewModel.loadThumbnailIfNeeded(coverPhoto)
+                viewModel.loadGridThumbnail(coverPhoto)
             }
             val thumbBmp = viewModel.getCachedThumbnail(cluster.coverHash)
             val pinBmp = createMapPinBitmap(thumbBmp, cluster.count)
@@ -221,7 +221,7 @@ fun ServerPhotoMapSection(
                 ) {
                     items(cluster.photos, key = { it.hash }) { photo ->
                         LaunchedEffect(photo.hash) {
-                            viewModel.loadThumbnailIfNeeded(photo)
+                            viewModel.loadGridThumbnail(photo)
                         }
                         val bmp = remember(photo.hash, uiState.thumbnailCacheVersion) {
                             viewModel.getCachedThumbnail(photo.hash)
