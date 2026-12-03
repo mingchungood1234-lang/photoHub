@@ -50,10 +50,13 @@ struct MapVisualCluster: Identifiable, Equatable {
             let x = ((lng + 180.0) / 360.0) * worldSize
             let y = ((1.0 - log(tan(latRad) + 1.0 / cos(latRad)) / .pi) / 2.0) * worldSize
             let key = "\(zoom):\(Int(floor(x / cellPx))):\(Int(floor(y / cellPx)))"
-            if buckets[key] == nil {
+            var bucket: Bucket
+            if let existing = buckets[key] {
+                bucket = existing
+            } else {
                 order.append(key)
                 let fallbackLabel = String(format: "%.3f, %.3f", lat, lng)
-                buckets[key] = Bucket(
+                bucket = Bucket(
                     id: key,
                     minLat: lat,
                     maxLat: lat,
@@ -63,13 +66,14 @@ struct MapVisualCluster: Identifiable, Equatable {
                     label: (p.locationLabel?.isEmpty == false ? p.locationLabel! : fallbackLabel)
                 )
             }
-            buckets[key]?.latSum += lat
-            buckets[key]?.lngSum += lng
-            buckets[key]?.minLat = min(buckets[key]!.minLat, lat)
-            buckets[key]?.maxLat = max(buckets[key]!.maxLat, lat)
-            buckets[key]?.minLng = min(buckets[key]!.minLng, lng)
-            buckets[key]?.maxLng = max(buckets[key]!.maxLng, lng)
-            buckets[key]?.photos.append(p)
+            bucket.latSum += lat
+            bucket.lngSum += lng
+            bucket.minLat = min(bucket.minLat, lat)
+            bucket.maxLat = max(bucket.maxLat, lat)
+            bucket.minLng = min(bucket.minLng, lng)
+            bucket.maxLng = max(bucket.maxLng, lng)
+            bucket.photos.append(p)
+            buckets[key] = bucket
         }
 
         return order.compactMap { key in
