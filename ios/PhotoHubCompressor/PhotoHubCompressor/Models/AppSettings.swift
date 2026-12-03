@@ -237,8 +237,18 @@ final class AppSettings: ObservableObject {
     @AppStorage("notifyWhenBackgroundUploadFinishes") var notifyWhenBackgroundUploadFinishes: Bool = true
     @AppStorage("morningReminderHour") var morningReminderHour: Int = 8
     @AppStorage("candidateSortMode") var candidateSortModeRaw: String = CandidateSortMode.largestVideosFirst.rawValue
-    @AppStorage("cachedServerSpaceSavedBytes") var cachedServerSpaceSavedBytes: Int64 = 0
     @AppStorage("cachedServerProxiedCount") var cachedServerProxiedCount: Int = 0
+
+    private static let cachedServerSpaceSavedKey = "cachedServerSpaceSavedBytes"
+
+    @Published var cachedServerSpaceSavedBytes: Int64 {
+        didSet {
+            UserDefaults.standard.set(
+                NSNumber(value: cachedServerSpaceSavedBytes),
+                forKey: Self.cachedServerSpaceSavedKey
+            )
+        }
+    }
 
     @Published private(set) var authToken: String
     @Published private(set) var assignedServerURLString: String
@@ -249,6 +259,10 @@ final class AppSettings: ObservableObject {
     @Published var serverStorage: ServerStorageInfo?
 
     init() {
+        self.cachedServerSpaceSavedBytes = max(
+            0,
+            (UserDefaults.standard.object(forKey: Self.cachedServerSpaceSavedKey) as? NSNumber)?.int64Value ?? 0
+        )
         self.authToken = KeychainStore.get(SessionKeys.authToken) ?? ""
         self.assignedServerURLString = KeychainStore.get(SessionKeys.assignedServerURL) ?? ""
         self.assignedNodeId = KeychainStore.get(SessionKeys.assignedNodeId) ?? "primary"
