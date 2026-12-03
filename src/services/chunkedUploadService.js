@@ -18,7 +18,6 @@ const {
   assertWithinQuota,
   assertMinimumFreeDisk,
   sanitizeFilename,
-  parseDateFolder,
   finalizeStagedUpload,
 } = require('./storageService');
 

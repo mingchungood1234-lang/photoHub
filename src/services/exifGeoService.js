@@ -1284,18 +1284,12 @@ async function readMediaExifMetadata(fullPath) {
   }
 }
 
-// Backward-compatible alias
-async function readJpegExifMetadata(fullPath) {
-  return readMediaExifMetadata(fullPath);
-}
-
 module.exports = {
   EXIF_SCHEMA_VERSION,
   parseTiffExifFromBuffer,
   parseJpegExifFromBuffer,
   parseMediaExifFromBuffer,
   readMediaExifMetadata,
-  readJpegExifMetadata,
   normalizeGpsCoords,
   parseIso6709String,
   reverseGeocodeOffline,

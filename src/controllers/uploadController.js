@@ -15,7 +15,6 @@ const {
   storeAndVerifyStream,
   assertWithinQuota,
   sanitizeFilename,
-  parseDateFolder,
   resolveCaptureDate,
 } = require('../services/storageService');
 const {
@@ -135,22 +134,10 @@ function createUploadController({ config, contextService, proxyQueue = null, chu
           return res.status(200).json(result);
         }
 
-        let buffer = null;
-        let originalName = '';
-        let mimeType = '';
-
-        if (Array.isArray(req.files) && req.files.length > 0) {
-          const file = req.files[0];
-          buffer = file.buffer;
-          originalName = file.originalname;
-          mimeType = file.mimetype;
-        } else if (Buffer.isBuffer(req.body) && req.body.length > 0) {
-          buffer = req.body;
-          originalName = safeDecodeURIComponent(req.headers['x-file-name'] || '');
-          mimeType = String(
-            req.headers['content-type'] || 'application/octet-stream'
-          );
-        }
+        const file = Array.isArray(req.files) && req.files.length > 0 ? req.files[0] : null;
+        const buffer = file ? file.buffer : null;
+        const originalName = file ? file.originalname : '';
+        const mimeType = file ? file.mimetype : '';
 
         if (!buffer || buffer.length === 0) {
           return res.status(400).json({
@@ -161,8 +148,7 @@ function createUploadController({ config, contextService, proxyQueue = null, chu
           });
         }
 
-        const bodyFields =
-          req.body && !Buffer.isBuffer(req.body) ? req.body : {};
+        const bodyFields = req.body && typeof req.body === 'object' ? req.body : {};
         const photoDate =
           bodyFields.photoDate ||
           req.headers['x-photo-date'] ||

@@ -15,6 +15,21 @@ const { parseCookieHeader, SESSION_COOKIE_NAME } = require('../services/sessionS
 
 const MAX_AUTH_TOKEN_LENGTH = 4096;
 
+function extractRequestCredential(req) {
+  if (!req) return '';
+  const headers = req.headers || {};
+  const query = req.query || {};
+  const authHeader = String(headers.authorization || '').trim();
+  const bearerToken = authHeader.startsWith('Bearer ')
+    ? authHeader.slice(7).trim()
+    : '';
+  const cookies = parseCookieHeader(headers.cookie);
+  const cookieToken = String(cookies[SESSION_COOKIE_NAME] || '').trim();
+  return String(
+    headers['x-api-key'] || query.apiKey || bearerToken || cookieToken || ''
+  ).trim();
+}
+
 function findUserFolderTimingSafe(userKeyMap, providedKey) {
   if (!providedKey || !userKeyMap || userKeyMap.size === 0) return null;
   let matchedFolder = null;
@@ -36,15 +51,7 @@ function findUserFolderTimingSafe(userKeyMap, providedKey) {
 function createAuthMiddleware({ config, sessionSecret, contextService, sessionStore = null }) {
   return async function authMiddleware(req, res, next) {
     try {
-      const authHeader = String(req.headers.authorization || '').trim();
-      const bearerToken = authHeader.startsWith('Bearer ')
-        ? authHeader.slice(7).trim()
-        : '';
-      const cookies = parseCookieHeader(req.headers.cookie);
-      const cookieToken = String(cookies[SESSION_COOKIE_NAME] || '').trim();
-      const providedKey = String(
-        req.headers['x-api-key'] || req.query.apiKey || bearerToken || cookieToken || ''
-      ).trim();
+      const providedKey = extractRequestCredential(req);
       if (providedKey.length > MAX_AUTH_TOKEN_LENGTH) {
         return res.status(401).json({
           success: false,
@@ -166,4 +173,8 @@ function createAuthMiddleware({ config, sessionSecret, contextService, sessionSt
   };
 }
 
-module.exports = { createAuthMiddleware };
+module.exports = {
+  createAuthMiddleware,
+  extractRequestCredential,
+  findUserFolderTimingSafe,
+};

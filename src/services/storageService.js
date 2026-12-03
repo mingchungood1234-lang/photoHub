@@ -460,6 +460,277 @@ async function detectUploadedProxyMaster({ originalName, headBuf, tailBuf, hashI
  * verifies its SHA-256 on disk, and updates the HashIndex.
  * Works regardless of whether the Apple Shortcut includes a Delete step or Hash step.
  */
+function normalizeClientHashAndCheckStrict(expectedHash, actualHash, strictChecksum) {
+  const cleanClientHash =
+    expectedHash && typeof expectedHash === 'string'
+      ? expectedHash.trim().toLowerCase()
+      : '';
+
+  if (strictChecksum && cleanClientHash && actualHash !== cleanClientHash) {
+    const err = new Error(
+      `Checksum mismatch: expected ${cleanClientHash}, got ${actualHash}`
+    );
+    err.statusCode = 422;
+    throw err;
+  }
+  return cleanClientHash;
+}
+
+async function checkProxyAndDuplicate({
+  actualHash,
+  cleanClientHash,
+  strictChecksum,
+  originalName,
+  headBuf,
+  tailBuf,
+  hashIndex,
+}) {
+  // 1. Proxy guard: never store a known proxy hash or PhotoHub-tagged compressed proxy as a new master original
+  const proxyCheck = await hashIndex.lookup(actualHash, { allowStatFastPath: true });
+  if (proxyCheck.status === 'proxy' && proxyCheck.record) {
+    return {
+      success: true,
+      backedUp: true,
+      canDelete: false,
+      canReplaceWithProxy: false,
+      checksumVerified: false,
+      isDuplicate: true,
+      isProxy: true,
+      status: 'existing_proxy',
+      message: 'Uploaded bytes match an existing compressed proxy; master is already stored.',
+      hash: actualHash,
+      masterHash: proxyCheck.masterHash,
+      serverSha256: proxyCheck.masterHash,
+      savedPath: proxyCheck.record.relativePath,
+      originalName: proxyCheck.record.originalName,
+      size: proxyCheck.record.size,
+    };
+  }
+
+  const taggedProxyMaster = await detectUploadedProxyMaster({
+    originalName,
+    headBuf,
+    tailBuf,
+    hashIndex,
+  });
+  if (taggedProxyMaster && taggedProxyMaster.record) {
+    return {
+      success: true,
+      backedUp: true,
+      canDelete: false,
+      canReplaceWithProxy: false,
+      checksumVerified: false,
+      isDuplicate: true,
+      isProxy: true,
+      status: 'existing_proxy',
+      message: 'Uploaded file is a PhotoHub compressed proxy; full original is already stored.',
+      hash: actualHash,
+      masterHash: taggedProxyMaster.masterHash,
+      serverSha256: taggedProxyMaster.masterHash,
+      savedPath: taggedProxyMaster.record.relativePath,
+      originalName: taggedProxyMaster.record.originalName,
+      size: taggedProxyMaster.record.size,
+    };
+  }
+
+  // 2. Duplicate check: check both actual uploaded file hash and optional client hash
+  const existingRecord =
+    (await hashIndex.verifyExisting(actualHash)) ||
+    (!strictChecksum && cleanClientHash
+      ? await hashIndex.verifyExisting(cleanClientHash)
+      : null);
+
+  if (existingRecord) {
+    // Also alias cleanClientHash if not yet recorded so future /api/check/:hash calls hit immediately
+    if (cleanClientHash && cleanClientHash !== existingRecord.hash) {
+      await hashIndex.set(cleanClientHash, existingRecord);
+    }
+    const isProtectedOriginal = Boolean(existingRecord.keepOriginalOnDevice);
+    return {
+      success: true,
+      backedUp: true,
+      canDelete: !isProtectedOriginal,
+      canReplaceWithProxy: !isProtectedOriginal,
+      isProtectedOriginal,
+      keepOriginalOnDevice: isProtectedOriginal,
+      checksumVerified: true,
+      isDuplicate: true,
+      status: 'duplicate_verified',
+      message: 'Photo already exists on server and passed disk verification.',
+      hash: actualHash,
+      serverSha256: actualHash,
+      savedPath: existingRecord.relativePath,
+      originalName: existingRecord.originalName,
+      size: existingRecord.size,
+      photoDate: existingRecord.photoDate,
+    };
+  }
+
+  return null;
+}
+
+function buildUploadResult(record, { actualHash, storageType = null }) {
+  const isS3 = storageType === 's3';
+  const result = {
+    success: true,
+    backedUp: true,
+    canDelete: true,
+    canReplaceWithProxy: true,
+    checksumVerified: true,
+    isDuplicate: false,
+    status: 'stored_verified',
+    message: isS3
+      ? 'Photo backed up and verified in S3 object storage.'
+      : 'Photo backed up and verified on disk.',
+    hash: actualHash,
+    serverSha256: actualHash,
+    savedPath: record.relativePath,
+    originalName: record.originalName,
+    size: record.size,
+    photoDate: record.photoDate,
+    locationLabel: record.locationLabel || null,
+    gpsLat: record.gpsLat,
+    gpsLng: record.gpsLng,
+  };
+  if (isS3) {
+    result.storageType = 's3';
+  }
+  return result;
+}
+
+async function storeToS3AndIndex({
+  s3Config,
+  folderName,
+  year,
+  dateFolder,
+  takenAt,
+  exifMeta,
+  geo,
+  safeName,
+  mimeType,
+  actualHash,
+  cleanClientHash,
+  totalBytes,
+  hashIndex,
+  uploadToS3,
+}) {
+  const objectKey = buildS3ObjectKey({
+    folderName,
+    year,
+    dateFolder,
+    hash: actualHash,
+    fileName: safeName,
+    prefix: s3Config.prefix,
+  });
+
+  await uploadToS3(objectKey, mimeType || 'application/octet-stream');
+
+  const head = await headS3Object({ s3Config, objectKey });
+  if (head.exists && head.size > 0 && head.size !== totalBytes) {
+    const err = new Error('S3 verification failed: stored object size mismatch');
+    err.statusCode = 502;
+    throw err;
+  }
+
+  const entryData = {
+    hash: actualHash,
+    diskHash: actualHash,
+    storageType: 's3',
+    relativePath: objectKey,
+    originalName: safeName,
+    size: totalBytes,
+    mtimeMs: Date.now(),
+    photoDate: dateFolder,
+    takenAt: takenAt || (exifMeta && exifMeta.takenAt) || null,
+    cameraModel: geo.cameraModel,
+    gpsLat: geo.gpsLat,
+    gpsLng: geo.gpsLng,
+    locationLabel: geo.locationLabel,
+    _exifScanned: true,
+    _exifVersion: EXIF_SCHEMA_VERSION,
+    uploadedAt: new Date().toISOString(),
+  };
+
+  const record = await hashIndex.set(actualHash, entryData);
+  if (cleanClientHash && cleanClientHash !== actualHash) {
+    await hashIndex.set(cleanClientHash, entryData);
+  }
+
+  return buildUploadResult(record, { actualHash, storageType: 's3' });
+}
+
+async function verifyDiskAndIndex({
+  storageDir,
+  year,
+  dateFolder,
+  dateObj,
+  takenAt,
+  exifMeta,
+  geo,
+  safeName,
+  actualHash,
+  cleanClientHash,
+  totalBytes,
+  hashIndex,
+  commitToDisk,
+}) {
+  const targetDir = await ensureTargetDateDir(storageDir, year, dateFolder);
+  const { finalFileName, targetPath } = await resolveUniqueTargetPath(targetDir, safeName, actualHash);
+
+  await commitToDisk(targetDir, targetPath, finalFileName);
+
+  // Preserve original photo timestamp on the file if supported
+  try {
+    await fsp.utimes(targetPath, dateObj, dateObj);
+  } catch {
+    // Ignore timestamp errors on FUSE/gdrive filesystems
+  }
+
+  // Read back the saved file from disk and verify SHA-256 & byte size
+  const writtenStat = await fsp.stat(targetPath);
+  const diskHash = await computeFileSha256(targetPath);
+
+  if (writtenStat.size !== totalBytes || diskHash !== actualHash) {
+    await fsp.unlink(targetPath).catch(() => {});
+    const err = new Error('Disk verification failed after writing file');
+    err.statusCode = 500;
+    throw err;
+  }
+
+  const relativePath = path
+    .relative(storageDir, targetPath)
+    .split(path.sep)
+    .join('/');
+
+  const entryData = {
+    hash: actualHash,
+    diskHash: actualHash,
+    relativePath,
+    originalName: finalFileName,
+    size: writtenStat.size,
+    mtimeMs: writtenStat.mtimeMs,
+    photoDate: dateFolder,
+    takenAt: takenAt || (exifMeta && exifMeta.takenAt) || null,
+    cameraModel: geo.cameraModel,
+    gpsLat: geo.gpsLat,
+    gpsLng: geo.gpsLng,
+    locationLabel: geo.locationLabel,
+    _exifScanned: true,
+    _exifVersion: EXIF_SCHEMA_VERSION,
+    uploadedAt: new Date().toISOString(),
+  };
+
+  const record = await hashIndex.set(actualHash, entryData);
+
+  // If iOS Shortcut generated a pre-transcode hash (e.g. HEIC hash before iOS converted to JPEG),
+  // index that client hash too so /api/check/:hash recognizes it on future runs!
+  if (cleanClientHash && cleanClientHash !== actualHash) {
+    await hashIndex.set(cleanClientHash, entryData);
+  }
+
+  return buildUploadResult(record, { actualHash });
+}
+
 async function storeAndVerifyPhoto({
   buffer,
   originalName,
@@ -485,115 +756,32 @@ async function storeAndVerifyPhoto({
   }
 
   const actualHash = computeBufferSha256(buffer);
-  const cleanClientHash =
-    expectedHash && typeof expectedHash === 'string'
-      ? expectedHash.trim().toLowerCase()
-      : '';
-
-  if (strictChecksum && cleanClientHash && actualHash !== cleanClientHash) {
-    const err = new Error(
-      `Checksum mismatch: expected ${cleanClientHash}, got ${actualHash}`
-    );
-    err.statusCode = 422;
-    throw err;
-  }
+  const cleanClientHash = normalizeClientHashAndCheckStrict(expectedHash, actualHash, strictChecksum);
 
   return withUploadHashLock(`${storageDir}|${actualHash}`, async () => {
-    // 1. Proxy guard: never store a known proxy hash or PhotoHub-tagged compressed proxy as a new master original
-    const proxyCheck = await hashIndex.lookup(actualHash, { allowStatFastPath: true });
-    if (proxyCheck.status === 'proxy' && proxyCheck.record) {
-      return {
-        success: true,
-        backedUp: true,
-        canDelete: false,
-        canReplaceWithProxy: false,
-        checksumVerified: false,
-        isDuplicate: true,
-        isProxy: true,
-        status: 'existing_proxy',
-        message: 'Uploaded bytes match an existing compressed proxy; master is already stored.',
-        hash: actualHash,
-        masterHash: proxyCheck.masterHash,
-        serverSha256: proxyCheck.masterHash,
-        savedPath: proxyCheck.record.relativePath,
-        originalName: proxyCheck.record.originalName,
-        size: proxyCheck.record.size,
-      };
-    }
-
-    const headSample = buffer.subarray(0, Math.min(buffer.length, 256 * 1024));
-    const tailSample =
+    const headBuf = buffer.subarray(0, Math.min(buffer.length, 256 * 1024));
+    const tailBuf =
       buffer.length > 256 * 1024
         ? buffer.subarray(Math.max(256 * 1024, buffer.length - 256 * 1024))
         : Buffer.alloc(0);
-    const taggedProxyMaster = await detectUploadedProxyMaster({
+
+    const earlyResult = await checkProxyAndDuplicate({
+      actualHash,
+      cleanClientHash,
+      strictChecksum,
       originalName,
-      headBuf: headSample,
-      tailBuf: tailSample,
+      headBuf,
+      tailBuf,
       hashIndex,
     });
-    if (taggedProxyMaster && taggedProxyMaster.record) {
-      return {
-        success: true,
-        backedUp: true,
-        canDelete: false,
-        canReplaceWithProxy: false,
-        checksumVerified: false,
-        isDuplicate: true,
-        isProxy: true,
-        status: 'existing_proxy',
-        message: 'Uploaded file is a PhotoHub compressed proxy; full original is already stored.',
-        hash: actualHash,
-        masterHash: taggedProxyMaster.masterHash,
-        serverSha256: taggedProxyMaster.masterHash,
-        savedPath: taggedProxyMaster.record.relativePath,
-        originalName: taggedProxyMaster.record.originalName,
-        size: taggedProxyMaster.record.size,
-      };
-    }
-
-    // 2. Duplicate check: check both actual uploaded file hash and optional client hash
-    const existingRecord =
-      (await hashIndex.verifyExisting(actualHash)) ||
-      (!strictChecksum && cleanClientHash
-        ? await hashIndex.verifyExisting(cleanClientHash)
-        : null);
-
-    if (existingRecord) {
-      // Also alias cleanClientHash if not yet recorded so future /api/check/:hash calls hit immediately
-      if (cleanClientHash && cleanClientHash !== existingRecord.hash) {
-        await hashIndex.set(cleanClientHash, existingRecord);
-      }
-      const isProtectedOriginal = Boolean(existingRecord.keepOriginalOnDevice);
-      return {
-        success: true,
-        backedUp: true,
-        canDelete: !isProtectedOriginal,
-        canReplaceWithProxy: !isProtectedOriginal,
-        isProtectedOriginal,
-        keepOriginalOnDevice: isProtectedOriginal,
-        checksumVerified: true,
-        isDuplicate: true,
-        status: 'duplicate_verified',
-        message:
-          'Photo already exists on server and passed disk verification.',
-        hash: actualHash,
-        serverSha256: actualHash,
-        savedPath: existingRecord.relativePath,
-        originalName: existingRecord.originalName,
-        size: existingRecord.size,
-        photoDate: existingRecord.photoDate,
-      };
-    }
+    if (earlyResult) return earlyResult;
 
     const useS3 = Boolean(s3Config && isS3Configured(s3Config));
-
     assertWithinQuota(hashIndex, quotaBytes, buffer.length);
     if (!useS3) {
       await assertMinimumFreeDisk(storageDir, minFreeDiskBytes, buffer.length);
     }
 
-    // 2. Extract EXIF/GPS/date metadata (JPEG, HEIC/HEIF, MOV/MP4, PNG, WebP, TIFF) and determine date folder
     const exifMeta = parseMediaExifFromBuffer(buffer);
     const { year, dateFolder, dateObj, takenAt } = resolveCaptureDate({
       exifMeta,
@@ -605,149 +793,41 @@ async function storeAndVerifyPhoto({
     const safeName = sanitizeFilename(originalName, mimeType, actualHash);
 
     if (useS3) {
-      const objectKey = buildS3ObjectKey({
+      return storeToS3AndIndex({
+        s3Config,
         folderName,
         year,
         dateFolder,
-        hash: actualHash,
-        fileName: safeName,
-        prefix: s3Config.prefix,
+        takenAt,
+        exifMeta,
+        geo,
+        safeName,
+        mimeType,
+        actualHash,
+        cleanClientHash,
+        totalBytes: buffer.length,
+        hashIndex,
+        uploadToS3: (objectKey, contentType) =>
+          putS3Buffer({ s3Config, objectKey, buffer, contentType }),
       });
-
-      await putS3Buffer({
-        s3Config,
-        objectKey,
-        buffer,
-        contentType: mimeType || 'application/octet-stream',
-      });
-
-      const head = await headS3Object({ s3Config, objectKey });
-      if (head.exists && head.size > 0 && head.size !== buffer.length) {
-        const err = new Error('S3 verification failed: stored object size mismatch');
-        err.statusCode = 502;
-        throw err;
-      }
-
-      const entryData = {
-        hash: actualHash,
-        diskHash: actualHash,
-        storageType: 's3',
-        relativePath: objectKey,
-        originalName: safeName,
-        size: buffer.length,
-        mtimeMs: Date.now(),
-        photoDate: dateFolder,
-        takenAt: takenAt || (exifMeta && exifMeta.takenAt) || null,
-        cameraModel: geo.cameraModel,
-        gpsLat: geo.gpsLat,
-        gpsLng: geo.gpsLng,
-        locationLabel: geo.locationLabel,
-        _exifScanned: true,
-        _exifVersion: EXIF_SCHEMA_VERSION,
-        uploadedAt: new Date().toISOString(),
-      };
-
-      const record = await hashIndex.set(actualHash, entryData);
-      if (cleanClientHash && cleanClientHash !== actualHash) {
-        await hashIndex.set(cleanClientHash, entryData);
-      }
-
-      return {
-        success: true,
-        backedUp: true,
-        canDelete: true,
-        canReplaceWithProxy: true,
-        checksumVerified: true,
-        isDuplicate: false,
-        storageType: 's3',
-        status: 'stored_verified',
-        message: 'Photo backed up and verified in S3 object storage.',
-        hash: actualHash,
-        serverSha256: actualHash,
-        savedPath: record.relativePath,
-        originalName: record.originalName,
-        size: record.size,
-        photoDate: record.photoDate,
-        locationLabel: record.locationLabel || null,
-        gpsLat: record.gpsLat,
-        gpsLng: record.gpsLng,
-      };
     }
 
-    const targetDir = await ensureTargetDateDir(storageDir, year, dateFolder);
-    const { finalFileName, targetPath } = await resolveUniqueTargetPath(targetDir, safeName, actualHash);
-
-    // 3. Write to storage (supports both local Linux/Windows disks and Ubuntu gdrive FUSE mounts)
-    await writePhotoFile(targetDir, targetPath, finalFileName, buffer);
-
-    // Preserve original photo timestamp on the file if supported
-    try {
-      await fsp.utimes(targetPath, dateObj, dateObj);
-    } catch {
-      // Ignore timestamp errors on FUSE/gdrive filesystems
-    }
-
-    // 4. Read back the saved file from disk and verify SHA-256 & byte size
-    const writtenStat = await fsp.stat(targetPath);
-    const diskHash = await computeFileSha256(targetPath);
-
-    if (writtenStat.size !== buffer.length || diskHash !== actualHash) {
-      await fsp.unlink(targetPath).catch(() => {});
-      const err = new Error('Disk verification failed after writing file');
-      err.statusCode = 500;
-      throw err;
-    }
-
-    const relativePath = path
-      .relative(storageDir, targetPath)
-      .split(path.sep)
-      .join('/');
-
-    const entryData = {
-      hash: actualHash,
-      diskHash: actualHash,
-      relativePath,
-      originalName: finalFileName,
-      size: writtenStat.size,
-      mtimeMs: writtenStat.mtimeMs,
-      photoDate: dateFolder,
-      takenAt: takenAt || (exifMeta && exifMeta.takenAt) || null,
-      cameraModel: geo.cameraModel,
-      gpsLat: geo.gpsLat,
-      gpsLng: geo.gpsLng,
-      locationLabel: geo.locationLabel,
-      _exifScanned: true,
-      _exifVersion: EXIF_SCHEMA_VERSION,
-      uploadedAt: new Date().toISOString(),
-    };
-
-    const record = await hashIndex.set(actualHash, entryData);
-
-    // If iOS Shortcut generated a pre-transcode hash (e.g. HEIC hash before iOS converted to JPEG),
-    // index that client hash too so /api/check/:hash recognizes it on future runs!
-    if (cleanClientHash && cleanClientHash !== actualHash) {
-      await hashIndex.set(cleanClientHash, entryData);
-    }
-
-    return {
-      success: true,
-      backedUp: true,
-      canDelete: true,
-      canReplaceWithProxy: true,
-      checksumVerified: true,
-      isDuplicate: false,
-      status: 'stored_verified',
-      message: 'Photo backed up and verified on disk.',
-      hash: actualHash,
-      serverSha256: actualHash,
-      savedPath: record.relativePath,
-      originalName: record.originalName,
-      size: record.size,
-      photoDate: record.photoDate,
-      locationLabel: record.locationLabel || null,
-      gpsLat: record.gpsLat,
-      gpsLng: record.gpsLng,
-    };
+    return verifyDiskAndIndex({
+      storageDir,
+      year,
+      dateFolder,
+      dateObj,
+      takenAt,
+      exifMeta,
+      geo,
+      safeName,
+      actualHash,
+      cleanClientHash,
+      totalBytes: buffer.length,
+      hashIndex,
+      commitToDisk: (targetDir, targetPath, finalFileName) =>
+        writePhotoFile(targetDir, targetPath, finalFileName, buffer),
+    });
   });
 }
 
@@ -777,104 +857,25 @@ async function finalizeStagedUpload({
   s3Config = null,
   folderName = null,
 }) {
-  const cleanClientHash =
-    expectedHash && typeof expectedHash === 'string'
-      ? expectedHash.trim().toLowerCase()
-      : '';
-
-  if (strictChecksum && cleanClientHash && actualHash !== cleanClientHash) {
-    const err = new Error(
-      `Checksum mismatch: expected ${cleanClientHash}, got ${actualHash}`
-    );
-    err.statusCode = 422;
-    throw err;
-  }
+  const cleanClientHash = normalizeClientHashAndCheckStrict(expectedHash, actualHash, strictChecksum);
 
   return withUploadHashLock(`${storageDir}|${actualHash}`, async () => {
-    const proxyCheck = await hashIndex.lookup(actualHash, { allowStatFastPath: true });
-    if (proxyCheck.status === 'proxy' && proxyCheck.record) {
-      await fsp.unlink(stagingPath).catch(() => {});
-      return {
-        success: true,
-        backedUp: true,
-        canDelete: false,
-        canReplaceWithProxy: false,
-        checksumVerified: false,
-        isDuplicate: true,
-        isProxy: true,
-        status: 'existing_proxy',
-        message: 'Uploaded bytes match an existing compressed proxy; master is already stored.',
-        hash: actualHash,
-        masterHash: proxyCheck.masterHash,
-        serverSha256: proxyCheck.masterHash,
-        savedPath: proxyCheck.record.relativePath,
-        originalName: proxyCheck.record.originalName,
-        size: proxyCheck.record.size,
-      };
-    }
-
     const { head, tail } = await readHeadAndTailSamples(stagingPath);
-    const taggedProxyMaster = await detectUploadedProxyMaster({
+    const earlyResult = await checkProxyAndDuplicate({
+      actualHash,
+      cleanClientHash,
+      strictChecksum,
       originalName,
       headBuf: head,
       tailBuf: tail,
       hashIndex,
     });
-    if (taggedProxyMaster && taggedProxyMaster.record) {
+    if (earlyResult) {
       await fsp.unlink(stagingPath).catch(() => {});
-      return {
-        success: true,
-        backedUp: true,
-        canDelete: false,
-        canReplaceWithProxy: false,
-        checksumVerified: false,
-        isDuplicate: true,
-        isProxy: true,
-        status: 'existing_proxy',
-        message: 'Uploaded file is a PhotoHub compressed proxy; full original is already stored.',
-        hash: actualHash,
-        masterHash: taggedProxyMaster.masterHash,
-        serverSha256: taggedProxyMaster.masterHash,
-        savedPath: taggedProxyMaster.record.relativePath,
-        originalName: taggedProxyMaster.record.originalName,
-        size: taggedProxyMaster.record.size,
-      };
-    }
-
-    const existingRecord =
-      (await hashIndex.verifyExisting(actualHash)) ||
-      (!strictChecksum && cleanClientHash
-        ? await hashIndex.verifyExisting(cleanClientHash)
-        : null);
-
-    if (existingRecord) {
-      await fsp.unlink(stagingPath).catch(() => {});
-      if (cleanClientHash && cleanClientHash !== existingRecord.hash) {
-        await hashIndex.set(cleanClientHash, existingRecord);
-      }
-      const isProtectedOriginal = Boolean(existingRecord.keepOriginalOnDevice);
-      return {
-        success: true,
-        backedUp: true,
-        canDelete: !isProtectedOriginal,
-        canReplaceWithProxy: !isProtectedOriginal,
-        isProtectedOriginal,
-        keepOriginalOnDevice: isProtectedOriginal,
-        checksumVerified: true,
-        isDuplicate: true,
-        status: 'duplicate_verified',
-        message: 'Photo already exists on server and passed disk verification.',
-        hash: actualHash,
-        serverSha256: actualHash,
-        savedPath: existingRecord.relativePath,
-        originalName: existingRecord.originalName,
-        size: existingRecord.size,
-        photoDate: existingRecord.photoDate,
-      };
+      return earlyResult;
     }
 
     const useS3 = Boolean(s3Config && isS3Configured(s3Config));
-
     assertWithinQuota(hashIndex, quotaBytes, totalBytes);
     if (!useS3) {
       await assertMinimumFreeDisk(storageDir, minFreeDiskBytes, totalBytes);
@@ -893,151 +894,52 @@ async function finalizeStagedUpload({
     const safeName = sanitizeFilename(originalName, mimeType, actualHash);
 
     if (useS3) {
-      const objectKey = buildS3ObjectKey({
+      return storeToS3AndIndex({
+        s3Config,
         folderName,
         year,
         dateFolder,
-        hash: actualHash,
-        fileName: safeName,
-        prefix: s3Config.prefix,
+        takenAt,
+        exifMeta,
+        geo,
+        safeName,
+        mimeType,
+        actualHash,
+        cleanClientHash,
+        totalBytes,
+        hashIndex,
+        uploadToS3: async (objectKey, contentType) => {
+          try {
+            await uploadFileToS3({ s3Config, objectKey, filePath: stagingPath, contentType });
+          } finally {
+            await fsp.unlink(stagingPath).catch(() => {});
+          }
+        },
       });
-
-      try {
-        await uploadFileToS3({
-          s3Config,
-          objectKey,
-          filePath: stagingPath,
-          contentType: mimeType || 'application/octet-stream',
-        });
-      } finally {
-        await fsp.unlink(stagingPath).catch(() => {});
-      }
-
-      const headCheck = await headS3Object({ s3Config, objectKey });
-      if (headCheck.exists && headCheck.size > 0 && headCheck.size !== totalBytes) {
-        const err = new Error('S3 verification failed: stored object size mismatch');
-        err.statusCode = 502;
-        throw err;
-      }
-
-      const entryData = {
-        hash: actualHash,
-        diskHash: actualHash,
-        storageType: 's3',
-        relativePath: objectKey,
-        originalName: safeName,
-        size: totalBytes,
-        mtimeMs: Date.now(),
-        photoDate: dateFolder,
-        takenAt: takenAt || (exifMeta && exifMeta.takenAt) || null,
-        cameraModel: geo.cameraModel,
-        gpsLat: geo.gpsLat,
-        gpsLng: geo.gpsLng,
-        locationLabel: geo.locationLabel,
-        _exifScanned: true,
-        _exifVersion: EXIF_SCHEMA_VERSION,
-        uploadedAt: new Date().toISOString(),
-      };
-
-      const record = await hashIndex.set(actualHash, entryData);
-      if (cleanClientHash && cleanClientHash !== actualHash) {
-        await hashIndex.set(cleanClientHash, entryData);
-      }
-
-      return {
-        success: true,
-        backedUp: true,
-        canDelete: true,
-        canReplaceWithProxy: true,
-        checksumVerified: true,
-        isDuplicate: false,
-        storageType: 's3',
-        status: 'stored_verified',
-        message: 'Photo backed up and verified in S3 object storage.',
-        hash: actualHash,
-        serverSha256: actualHash,
-        savedPath: record.relativePath,
-        originalName: record.originalName,
-        size: record.size,
-        photoDate: record.photoDate,
-        locationLabel: record.locationLabel || null,
-        gpsLat: record.gpsLat,
-        gpsLng: record.gpsLng,
-      };
     }
 
-    const targetDir = await ensureTargetDateDir(storageDir, year, dateFolder);
-    const { finalFileName, targetPath } = await resolveUniqueTargetPath(targetDir, safeName, actualHash);
-
-    try {
-      await renameWithRetry(stagingPath, targetPath);
-    } catch {
-      await fsp.copyFile(stagingPath, targetPath);
-      await fsp.unlink(stagingPath).catch(() => {});
-    }
-
-    try {
-      await fsp.utimes(targetPath, dateObj, dateObj);
-    } catch {
-      // Ignore timestamp errors on FUSE mounts
-    }
-
-    const writtenStat = await fsp.stat(targetPath);
-    const diskHash = await computeFileSha256(targetPath);
-    if (writtenStat.size !== totalBytes || diskHash !== actualHash) {
-      await fsp.unlink(targetPath).catch(() => {});
-      const err = new Error('Disk verification failed after writing file');
-      err.statusCode = 500;
-      throw err;
-    }
-
-    const relativePath = path
-      .relative(storageDir, targetPath)
-      .split(path.sep)
-      .join('/');
-
-    const entryData = {
-      hash: actualHash,
-      diskHash: actualHash,
-      relativePath,
-      originalName: finalFileName,
-      size: writtenStat.size,
-      mtimeMs: writtenStat.mtimeMs,
-      photoDate: dateFolder,
-      takenAt: takenAt || (exifMeta && exifMeta.takenAt) || null,
-      cameraModel: geo.cameraModel,
-      gpsLat: geo.gpsLat,
-      gpsLng: geo.gpsLng,
-      locationLabel: geo.locationLabel,
-      _exifScanned: true,
-      _exifVersion: EXIF_SCHEMA_VERSION,
-      uploadedAt: new Date().toISOString(),
-    };
-
-    const record = await hashIndex.set(actualHash, entryData);
-    if (cleanClientHash && cleanClientHash !== actualHash) {
-      await hashIndex.set(cleanClientHash, entryData);
-    }
-
-    return {
-      success: true,
-      backedUp: true,
-      canDelete: true,
-      canReplaceWithProxy: true,
-      checksumVerified: true,
-      isDuplicate: false,
-      status: 'stored_verified',
-      message: 'Photo backed up and verified on disk.',
-      hash: actualHash,
-      serverSha256: actualHash,
-      savedPath: record.relativePath,
-      originalName: record.originalName,
-      size: record.size,
-      photoDate: record.photoDate,
-      locationLabel: record.locationLabel || null,
-      gpsLat: record.gpsLat,
-      gpsLng: record.gpsLng,
-    };
+    return verifyDiskAndIndex({
+      storageDir,
+      year,
+      dateFolder,
+      dateObj,
+      takenAt,
+      exifMeta,
+      geo,
+      safeName,
+      actualHash,
+      cleanClientHash,
+      totalBytes,
+      hashIndex,
+      commitToDisk: async (_targetDir, targetPath) => {
+        try {
+          await renameWithRetry(stagingPath, targetPath);
+        } catch {
+          await fsp.copyFile(stagingPath, targetPath);
+          await fsp.unlink(stagingPath).catch(() => {});
+        }
+      },
+    });
   });
 }
 

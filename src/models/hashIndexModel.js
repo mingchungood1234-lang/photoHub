@@ -52,34 +52,6 @@ function formatLocalYmd(date) {
   return formatYmd(date.getFullYear(), date.getMonth() + 1, date.getDate());
 }
 
-function parseExifDateString(str) {
-  const m = String(str || '').match(
-    /^(\d{4}):(\d{2}):(\d{2})[T\s](\d{2}):(\d{2}):(\d{2})/
-  );
-  if (!m) return null;
-  const y = Number(m[1]);
-  const mo = Number(m[2]);
-  const d = Number(m[3]);
-  const hh = Number(m[4]);
-  const mm = Number(m[5]);
-  const ss = Number(m[6]);
-  if (!isValidYmd(y, mo, d) || hh > 23 || mm > 59 || ss > 59) return null;
-  const dt = new Date(y, mo - 1, d, hh, mm, ss);
-  if (Number.isNaN(dt.getTime())) return null;
-  return {
-    day: formatYmd(y, mo, d),
-    takenAt: dt.toISOString(),
-  };
-}
-
-/**
- * Lightweight dependency-free reader for EXIF/GPS DateTimeOriginal/Camera/GPS across
- * JPEG, HEIC/HEIF/AVIF, MOV/MP4, PNG, WebP, and TIFF/DNG delegated to `exifGeoService.js`.
- */
-async function readJpegExifDateTime(fullPath) {
-  return readMediaExifMetadata(fullPath);
-}
-
 function extractDateFromFilename(fileName) {
   const base = String(fileName || '');
   const dtMatch = base.match(
@@ -149,7 +121,7 @@ function extractDateFromRelPath(relPath) {
 
 async function inferDiskMediaDates(relPath, fileName, stat, fullPath) {
   const pathInfo = extractDateFromRelPath(relPath);
-  const exif = await readJpegExifDateTime(fullPath);
+  const exif = await readMediaExifMetadata(fullPath);
   const fileDate = extractDateFromFilename(fileName);
   const mtimeDay = formatLocalYmd(stat.mtime);
 
@@ -644,7 +616,7 @@ class HashIndex {
    * Pass `withStat: true` to receive `{ record, stat }` so streaming callers avoid a duplicate `fsp.stat`.
    */
   async verifyExisting(rawHash, { allowStatFastPath = false, withStat = false } = {}) {
-    if (!rawHash || typeof rawHash !== 'string') return withStat ? null : null;
+    if (!rawHash || typeof rawHash !== 'string') return null;
     const hash = rawHash.trim().toLowerCase();
     const record = this.records.get(hash);
     if (!record) return null;

@@ -575,6 +575,52 @@ function createPhotoController({ config }) {
     );
   }
 
+  async function purgeFoundRecords({ hashIndex, storageDir, folderName = null, foundList }) {
+    const keysToRemove = new Set();
+    const handledCanonical = new Set();
+    const deleted = [];
+    const failed = [];
+    let freedBytes = 0;
+
+    for (const found of foundList) {
+      if (!found || !found.record) continue;
+      if (handledCanonical.has(found.canonicalHash)) continue;
+      handledCanonical.add(found.canonicalHash);
+      try {
+        const bytes = await deleteRecordFiles({ storageDir, folderName, record: found.record });
+        freedBytes += bytes;
+        deleted.push(found.canonicalHash);
+        for (const k of found.keys) keysToRemove.add(k);
+      } catch (err) {
+        failed.push({ hash: found.canonicalHash, error: err.message || 'Delete failed' });
+      }
+    }
+
+    if (keysToRemove.size > 0) {
+      await hashIndex.removeKeys(Array.from(keysToRemove), { persist: true });
+    }
+
+    return { deleted, failed, freedBytes };
+  }
+
+  async function purgeHashes({ hashIndex, storageDir, folderName = null, hashes, requireTrashed = false }) {
+    const foundList = [];
+    const missing = [];
+    for (const raw of hashes) {
+      const norm = String(raw || '').trim().toLowerCase();
+      if (!norm) continue;
+      const found = hashIndex.findMasterRecordKeys(norm);
+      if (!found || !found.record) {
+        missing.push(norm);
+        continue;
+      }
+      if (requireTrashed && !found.record.deletedAt) continue;
+      foundList.push(found);
+    }
+    const result = await purgeFoundRecords({ hashIndex, storageDir, folderName, foundList });
+    return { ...result, missing };
+  }
+
   const lastTrashPurgeByIndex = new WeakMap();
 
   async function purgeExpiredTrashIfDue(hashIndex, storageDir, force = false) {
@@ -586,21 +632,8 @@ function createPhotoController({ config }) {
     const expired = hashIndex.getExpiredTrashRecords(TRASH_RETENTION_MS);
     if (expired.length === 0) return 0;
 
-    const keysToRemove = new Set();
-    let purgedCount = 0;
-    for (const found of expired) {
-      try {
-        await deleteRecordFiles({ storageDir, record: found.record });
-        for (const k of found.keys) keysToRemove.add(k);
-        purgedCount += 1;
-      } catch {
-        // retry on next cycle
-      }
-    }
-    if (keysToRemove.size > 0) {
-      await hashIndex.removeKeys(Array.from(keysToRemove), { persist: true });
-    }
-    return purgedCount;
+    const { deleted } = await purgeFoundRecords({ hashIndex, storageDir, foundList: expired });
+    return deleted.length;
   }
 
   return {
@@ -1446,31 +1479,13 @@ function createPhotoController({ config }) {
           ? req.body.hashes.slice(0, MAX_BATCH_DELETE_COUNT)
           : hashIndex.listTrashed(TRASH_RETENTION_DAYS).map((p) => p.hash);
 
-        const keysToRemove = new Set();
-        const handledCanonical = new Set();
-        const deleted = [];
-        const failed = [];
-        let freedBytes = 0;
-
-        for (const raw of rawHashes) {
-          const norm = String(raw || '').trim().toLowerCase();
-          const found = hashIndex.findMasterRecordKeys(norm);
-          if (!found || !found.record || !found.record.deletedAt) continue;
-          if (handledCanonical.has(found.canonicalHash)) continue;
-          handledCanonical.add(found.canonicalHash);
-          try {
-            const bytes = await deleteRecordFiles({ storageDir, folderName, record: found.record });
-            freedBytes += bytes;
-            deleted.push(found.canonicalHash);
-            for (const k of found.keys) keysToRemove.add(k);
-          } catch (err) {
-            failed.push({ hash: found.canonicalHash, error: err.message || 'Delete failed' });
-          }
-        }
-
-        if (keysToRemove.size > 0) {
-          await hashIndex.removeKeys(Array.from(keysToRemove), { persist: true });
-        }
+        const { deleted, failed, freedBytes } = await purgeHashes({
+          hashIndex,
+          storageDir,
+          folderName,
+          hashes: rawHashes,
+          requireTrashed: true,
+        });
 
         const counts = hashIndex.getCategoryCounts();
         return res.json({
@@ -1577,17 +1592,20 @@ function createPhotoController({ config }) {
           });
         }
 
-        const freedBytes = await deleteRecordFiles({
+        const { deleted, failed, freedBytes } = await purgeFoundRecords({
+          hashIndex,
           storageDir,
           folderName,
-          record: found.record,
+          foundList: [found],
         });
-        await hashIndex.removeKeys(found.keys, { persist: true });
+        if (failed.length > 0) {
+          throw new Error(failed[0].error || 'Delete failed');
+        }
 
         return res.json({
           success: true,
           hash: found.canonicalHash,
-          deleted: [found.canonicalHash],
+          deleted,
           freedBytes,
           storage: hashIndex.getStorageUsage(),
         });
@@ -1601,7 +1619,7 @@ function createPhotoController({ config }) {
 
     async deletePhotosBatch(req, res) {
       try {
-        const { hashIndex, storageDir } = req.userContext;
+        const { hashIndex, storageDir, folderName } = req.userContext;
         const rawHashes =
           req.body && Array.isArray(req.body.hashes) ? req.body.hashes : null;
         if (!rawHashes) {
@@ -1646,46 +1664,12 @@ function createPhotoController({ config }) {
           });
         }
 
-        const keysToRemove = new Set();
-        const handledCanonical = new Set();
-        const deleted = [];
-        const missing = [];
-        const failed = [];
-        let freedBytes = 0;
-
-        for (const normHash of cleaned) {
-          const found = hashIndex.findMasterRecordKeys(normHash);
-          if (!found) {
-            missing.push(normHash);
-            continue;
-          }
-          if (handledCanonical.has(found.canonicalHash)) {
-            continue;
-          }
-          handledCanonical.add(found.canonicalHash);
-
-          try {
-            const bytes = await deleteRecordFiles({
-              storageDir,
-              folderName: req.userContext.folderName,
-              record: found.record,
-            });
-            freedBytes += bytes;
-            deleted.push(found.canonicalHash);
-            for (const k of found.keys) {
-              keysToRemove.add(k);
-            }
-          } catch (err) {
-            failed.push({
-              hash: found.canonicalHash,
-              error: err.message || 'Delete failed',
-            });
-          }
-        }
-
-        if (keysToRemove.size > 0) {
-          await hashIndex.removeKeys(Array.from(keysToRemove), { persist: true });
-        }
+        const { deleted, missing, failed, freedBytes } = await purgeHashes({
+          hashIndex,
+          storageDir,
+          folderName,
+          hashes: cleaned,
+        });
 
         return res.json({
           success: failed.length === 0,
