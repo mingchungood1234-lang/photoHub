@@ -421,15 +421,19 @@ class UserDirectory {
       subscriptionStatus,
       subscriptionInterval,
       subscriptionExpiresAt,
+      walletBalanceSen,
+      paygLastBilledDate,
       billingCustomerId,
       billingSubscriptionId,
+      stripeCustomerId,
+      stripeSubscriptionId,
     } = {}
   ) {
     const key = String(userIdOrEmail || '').trim();
     const record = this.getBySub(key) || this.getByEmail(key);
     if (!record) return null;
 
-    const VALID_PLANS = new Set(['free', 'plus', 'pro', 'ultra', 'custom']);
+    const VALID_PLANS = new Set(['free', 'plus', 'pro', 'ultra', 'payg', 'custom']);
     const VALID_STATUSES = new Set(['none', 'active', 'canceling', 'expired']);
 
     if (resetToDefault === true) {
@@ -443,11 +447,16 @@ class UserDirectory {
       if (plan !== undefined) {
         const cleanPlan = String(plan || 'free').trim().toLowerCase();
         if (!VALID_PLANS.has(cleanPlan)) {
-          const err = new Error('Invalid plan. Must be one of: free, plus, pro, ultra, custom.');
+          const err = new Error('Invalid plan. Must be one of: free, plus, pro, ultra, payg, custom.');
           err.statusCode = 400;
           throw err;
         }
         record.plan = cleanPlan;
+        if (cleanPlan === 'payg' && quotaBytes === undefined && unlimited !== true) {
+          // PAYG computes dynamic quota from walletBalanceSen; clear any fixed override
+          delete record.quotaBytesOverride;
+          record.quotaBytes = null;
+        }
       } else if (!record.plan) {
         record.plan = 'free';
       }
@@ -503,17 +512,69 @@ class UserDirectory {
         record.subscriptionExpiresAt = null;
       }
 
-      if (billingCustomerId !== undefined) {
-        record.billingCustomerId = billingCustomerId ? String(billingCustomerId) : null;
+      if (walletBalanceSen !== undefined) {
+        record.walletBalanceSen = Math.max(0, Math.round(Number(walletBalanceSen) || 0));
+      } else if (record.walletBalanceSen === undefined) {
+        record.walletBalanceSen = 0;
       }
-      if (billingSubscriptionId !== undefined) {
-        record.billingSubscriptionId = billingSubscriptionId ? String(billingSubscriptionId) : null;
+
+      if (paygLastBilledDate !== undefined) {
+        record.paygLastBilledDate = paygLastBilledDate ? String(paygLastBilledDate).slice(0, 10) : null;
+      } else if (record.paygLastBilledDate === undefined) {
+        record.paygLastBilledDate = null;
+      }
+
+      const nextCust = stripeCustomerId !== undefined ? stripeCustomerId : billingCustomerId;
+      if (nextCust !== undefined) {
+        const val = nextCust ? String(nextCust) : null;
+        record.billingCustomerId = val;
+        record.stripeCustomerId = val;
+      }
+      const nextSub = stripeSubscriptionId !== undefined ? stripeSubscriptionId : billingSubscriptionId;
+      if (nextSub !== undefined) {
+        const val = nextSub ? String(nextSub) : null;
+        record.billingSubscriptionId = val;
+        record.stripeSubscriptionId = val;
       }
     }
 
     this.usersBySub.set(record.sub, record);
     await this.persist();
     return record;
+  }
+
+  async adjustUserWallet(identifier, deltaSen, meta = {}) {
+    const key = String(identifier || '').trim();
+    const record = this.getBySub(key) || this.getByEmail(key);
+    if (!record) return null;
+
+    const current = Math.max(0, Math.round(Number(record.walletBalanceSen) || 0));
+    const delta = Math.round(Number(deltaSen) || 0);
+    const nextBalance = Math.max(0, current + delta);
+    record.walletBalanceSen = nextBalance;
+
+    if (meta.paygLastBilledDate !== undefined) {
+      record.paygLastBilledDate = meta.paygLastBilledDate
+        ? String(meta.paygLastBilledDate).slice(0, 10)
+        : null;
+    }
+    if (meta.activatePayg && nextBalance > 0) {
+      record.plan = 'payg';
+      delete record.quotaBytesOverride;
+      record.quotaBytes = null;
+      record.subscriptionStatus = 'active';
+      record.subscriptionInterval = null;
+      record.subscriptionExpiresAt = null;
+    }
+
+    this.usersBySub.set(record.sub, record);
+    await this.persist();
+    return {
+      user: record,
+      previousBalanceSen: current,
+      walletBalanceSen: nextBalance,
+      actualDeltaSen: nextBalance - current,
+    };
   }
 
   async updateAssignedNode(subOrEmail, { nodeId, assignedUrl }) {

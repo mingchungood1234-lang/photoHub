@@ -3961,3 +3961,163 @@ html[data-theme="dark"] {
     grid-template-columns: 1fr;
   }
 }
+
+
+/* ==================== PAYG WALLET & COST ESTIMATOR ==================== */
+
+.payg-card {
+  margin-top: 22px;
+  padding: 22px 24px;
+  border-radius: 22px;
+  background: var(--card);
+  border: 1.5px solid var(--border);
+  text-align: left;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.06);
+}
+
+.payg-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+
+.payg-card-head h3 {
+  margin: 8px 0 4px;
+  font-size: 1.2rem;
+  font-weight: 800;
+}
+
+.payg-cost-box {
+  min-width: 220px;
+  padding: 14px 16px;
+  border-radius: 16px;
+  background: var(--canvas);
+  border: 1px solid var(--border);
+  text-align: right;
+}
+
+.payg-cost-label {
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.payg-cost-val {
+  font-size: 1.75rem;
+  font-weight: 800;
+  color: var(--orange);
+  line-height: 1.15;
+  margin-top: 2px;
+}
+
+.payg-cost-val span {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--muted);
+  margin-left: 2px;
+}
+
+.payg-compare-pill {
+  margin-top: 6px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: var(--mint);
+}
+
+.payg-slider-row {
+  margin-top: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.payg-slider-labels {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 0.84rem;
+}
+
+.payg-slider-row input[type="range"] {
+  width: 100%;
+  accent-color: var(--orange);
+  cursor: pointer;
+}
+
+.payg-topup-row {
+  margin-top: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.payg-topup-btns {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.billing-payg-panel {
+  margin-top: 12px;
+  padding: 14px 16px;
+  border-radius: 16px;
+  background: var(--canvas);
+  border: 1px solid var(--border);
+  text-align: left;
+}
+
+.billing-payg-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.billing-wallet-pill {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  padding: 6px 12px;
+  border-radius: 12px;
+  background: rgba(16, 185, 129, 0.12);
+  border: 1px solid rgba(16, 185, 129, 0.28);
+}
+
+.billing-wallet-pill span {
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.billing-wallet-pill strong {
+  font-size: 1.05rem;
+  font-weight: 800;
+  color: var(--mint);
+}
+
+.payg-custom-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.payg-custom-row input {
+  width: 140px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--ink);
+  font-size: 0.8rem;
+}

@@ -7576,9 +7576,9 @@ test('67) Direct-to-S3 HeadObject confirm, 302 redirect, webpage billing/Stripe 
   const whoPro = await (await ctx.request('/api/whoami', { headers: userHeaders })).json();
   assert.equal(whoPro.storage.plan, 'pro');
   assert.equal(whoPro.storage.subscriptionStatus, 'active');
-  assert.equal(whoPro.storage.quotaBytes, 500 * 1024 * 1024 * 1024);
+  assert.equal(whoPro.storage.quotaBytes, 600 * 1024 * 1024 * 1024);
 
-  // Stripe HMAC webhook: create a second order for Ultra, verify invalid sig -> 401, valid sig -> 200, replay -> idempotent
+  // Stripe HMAC webhook: create a second order for Ultra, verify invalid sig -> 400, valid sig -> 200, replay -> idempotent
   const ultraCheckout = await (
     await ctx.request('/api/billing/checkout', {
       method: 'POST',
@@ -7611,7 +7611,7 @@ test('67) Direct-to-S3 HeadObject confirm, 302 redirect, webpage billing/Stripe 
     headers: { 'Content-Type': 'application/json', 'Stripe-Signature': `t=${ts},v1=deadbeef` },
     body: stripePayload,
   });
-  assert.equal(badWebhook.status, 401);
+  assert.equal(badWebhook.status, 400);
 
   const okWebhook = await ctx.request('/api/billing/webhook/stripe', {
     method: 'POST',
@@ -7634,7 +7634,7 @@ test('67) Direct-to-S3 HeadObject confirm, 302 redirect, webpage billing/Stripe 
 
   const whoUltra = await (await ctx.request('/api/whoami', { headers: userHeaders })).json();
   assert.equal(whoUltra.storage.plan, 'ultra');
-  assert.equal(whoUltra.storage.quotaBytes, 1024 * 1024 * 1024 * 1024);
+  assert.equal(whoUltra.storage.quotaBytes, 2048 * 1024 * 1024 * 1024);
 
   // Cancel renewal keeps paid quota until expiry
   const cancelRes = await ctx.request('/api/billing/cancel', {
@@ -7645,7 +7645,7 @@ test('67) Direct-to-S3 HeadObject confirm, 302 redirect, webpage billing/Stripe 
   assert.equal(cancelRes.status, 200);
   const whoCanceling = await (await ctx.request('/api/whoami', { headers: userHeaders })).json();
   assert.equal(whoCanceling.storage.subscriptionStatus, 'canceling');
-  assert.equal(whoCanceling.storage.quotaBytes, 1024 * 1024 * 1024 * 1024);
+  assert.equal(whoCanceling.storage.quotaBytes, 2048 * 1024 * 1024 * 1024);
 
   // 6. Verify /api/web-node/* allowlist accepts presign, confirm, and billing/* (returns 401 unauth, NOT 404)
   for (const [method, p] of [
@@ -7657,4 +7657,228 @@ test('67) Direct-to-S3 HeadObject confirm, 302 redirect, webpage billing/Stripe 
     const r = await ctx.request(p, { method });
     assert.equal(r.status, 401, `Expected 401 (allowed by web-node proxy), not 404 for ${method} ${p}`);
   }
+});
+
+
+test('68) MYR pricing catalog, PAYG wallet top-up/dynamic quota/daily billing sweep/depletion, Stripe subscription.deleted & Admin wallet credits', async (t) => {
+  const stripeWebhookSecret = 'whsec_test_payg_68';
+  const adminKey = 'admin-secret-68';
+  const ctx = await startTestServer({
+    requireAuth: true,
+    adminKey,
+    googleClientId: 'mock-google-client-68',
+    googleClientSecret: 'mock-google-secret-68',
+    defaultQuotaBytes: 0,
+    freeTierQuotaBytes: 20 * 1024 * 1024 * 1024, // 20 GiB free
+    billingProvider: 'manual',
+    billingCurrency: 'MYR',
+    paygRateSenPerGbMonth: 4.5,
+    paygMaxQuotaGb: 5120,
+    paygMinRunwayDays: 3,
+    stripeWebhookSecret,
+    rateLimitEnabled: false,
+    exchangeGoogleCodeForProfile: async () => ({
+      sub: 'sub-payg-68',
+      email: 'payg68@example.com',
+      name: 'PAYG User',
+      picture: '',
+    }),
+  });
+  t.after(() => ctx.cleanup());
+
+  const signStripe = (payloadStr) => {
+    const ts = Math.floor(Date.now() / 1000);
+    const sig = crypto
+      .createHmac('sha256', stripeWebhookSecret)
+      .update(`${ts}.${payloadStr}`)
+      .digest('hex');
+    return `t=${ts},v1=${sig}`;
+  };
+
+  // Sign in via Google OAuth PKCE
+  const verifier = 'pkce-verifier-68-abcdefghijklmnopqrstuvwxyz0123456789';
+  const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+  const startRes = await ctx.request(
+    `/api/auth/google/start?code_challenge=${encodeURIComponent(challenge)}&redirect_uri=${encodeURIComponent('photohub://auth/callback')}`,
+    { redirect: 'manual' }
+  );
+  const stateParam = new URL(startRes.headers.location).searchParams.get('state');
+  const cbRes = await ctx.request(
+    `/api/auth/google/callback?code=mock-code-68&state=${encodeURIComponent(stateParam)}`,
+    { redirect: 'manual' }
+  );
+  const exchangeCode = new URL(cbRes.headers.location).searchParams.get('code');
+  const { token } = await (
+    await ctx.request('/api/auth/exchange', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: exchangeCode, codeVerifier: verifier }),
+    })
+  ).json();
+  const userHeaders = { Authorization: `Bearer ${token}` };
+  const adminHeaders = { 'X-Admin-Key': adminKey, 'Content-Type': 'application/json' };
+
+  // 1. Verify default MYR catalog & PAYG config
+  const plansData = await (await ctx.request('/api/billing/plans')).json();
+  assert.equal(plansData.currency, 'MYR');
+  const plusPlan = plansData.plans.find((p) => p.id === 'plus');
+  const proPlan = plansData.plans.find((p) => p.id === 'pro');
+  const ultraPlan = plansData.plans.find((p) => p.id === 'ultra');
+  assert.equal(plusPlan.quotaGb, 200);
+  assert.equal(plusPlan.monthlyPriceCents, 890);
+  assert.equal(proPlan.quotaGb, 600);
+  assert.equal(proPlan.monthlyPriceCents, 1690);
+  assert.equal(ultraPlan.quotaGb, 2048);
+  assert.equal(ultraPlan.monthlyPriceCents, 3690);
+  assert.equal(plansData.payg.freeGb, 20);
+  assert.equal(plansData.payg.rateSenPerGbMonth, 4.5);
+
+  // 2. PAYG top-up below minimum RM 10 rejected with 400
+  const tooSmall = await ctx.request('/api/billing/checkout', {
+    method: 'POST',
+    headers: { ...userHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ planId: 'payg', topUpAmountSen: 500 }),
+  });
+  assert.equal(tooSmall.status, 400);
+
+  // 3. PAYG RM 10 (1000 sen) top-up via checkout + Stripe webhook credits wallet & expands dynamic quota
+  const topUpOrder = await (
+    await ctx.request('/api/billing/checkout', {
+      method: 'POST',
+      headers: { ...userHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ planId: 'payg', topUpAmountSen: 1000 }),
+    })
+  ).json();
+  assert.equal(topUpOrder.kind, 'payg_topup');
+
+  const topUpWebhookBody = JSON.stringify({
+    id: 'evt_payg_topup_68',
+    type: 'checkout.session.completed',
+    data: {
+      object: {
+        id: 'cs_payg_68',
+        client_reference_id: topUpOrder.orderId,
+        customer: 'cus_payg_68',
+        metadata: { orderId: topUpOrder.orderId, kind: 'payg_topup' },
+      },
+    },
+  });
+  const topUpHookRes = await ctx.request('/api/billing/webhook/stripe', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Stripe-Signature': signStripe(topUpWebhookBody) },
+    body: topUpWebhookBody,
+  });
+  assert.equal(topUpHookRes.status, 200);
+
+  const whoPayg = await (await ctx.request('/api/whoami', { headers: userHeaders })).json();
+  assert.equal(whoPayg.storage.plan, 'payg');
+  assert.equal(whoPayg.storage.walletBalanceSen, 1000);
+  assert.ok(
+    whoPayg.storage.quotaBytes > 20 * 1024 * 1024 * 1024,
+    'RM 10 PAYG wallet must expand dynamic quota above 20 GiB'
+  );
+
+  // 4. Idempotent daily PAYG billing sweep: simulate 120 GiB used (100 GiB billable above 20 GiB)
+  // Daily rate = 4.5 / 30 = 0.15 sen/GB-day -> 100 GB * 0.15 = 15 sen/day
+  const folderCtx = ctx.app.locals.folderContexts.get(whoPayg.userFolder);
+  assert.ok(folderCtx && folderCtx.hashIndex);
+  const origGetUsage = folderCtx.hashIndex.getStorageUsage.bind(folderCtx.hashIndex);
+  folderCtx.hashIndex.getStorageUsage = () => ({
+    ...origGetUsage(),
+    usedBytes: 120 * 1024 * 1024 * 1024,
+  });
+
+  const sweep1 = await ctx.app.locals.runPaygDailyBillingSweep({ today: '2026-12-03' });
+  assert.equal(sweep1.usersBilled, 1);
+  assert.equal(sweep1.totalDeductedSen, 15);
+
+  // Re-running on the same UTC date must be strictly idempotent (0 deducted)
+  const sweep1Again = await ctx.app.locals.runPaygDailyBillingSweep({ today: '2026-12-03' });
+  assert.equal(sweep1Again.usersBilled, 0);
+  assert.equal(sweep1Again.totalDeductedSen, 0);
+
+  const statusAfterSweep = await (await ctx.request('/api/billing/status', { headers: userHeaders })).json();
+  assert.equal(statusAfterSweep.walletBalanceSen, 985);
+  assert.ok(statusAfterSweep.ledger.some((e) => e.kind === 'payg_daily_deduction' && e.amountSen === -15));
+
+  // 5. Admin adjusts wallet to 0 -> quota immediately reverts to 20 GiB Free, over-quota upload returns 507, reads still work
+  const drainRes = await ctx.request('/api/admin/users/sub-payg-68/quota', {
+    method: 'PATCH',
+    headers: adminHeaders,
+    body: JSON.stringify({ walletCreditDeltaSen: -985, note: 'Test drain' }),
+  });
+  assert.equal(drainRes.status, 200);
+  const whoDrained = await (await ctx.request('/api/whoami', { headers: userHeaders })).json();
+  assert.equal(whoDrained.storage.walletBalanceSen, 0);
+  assert.equal(whoDrained.storage.quotaBytes, 20 * 1024 * 1024 * 1024);
+  assert.equal(whoDrained.storage.isOverQuota, true);
+
+  const blockedUpload = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: { ...userHeaders, 'Content-Type': 'image/jpeg', 'X-File-Name': 'OVER_PAYG.JPG' },
+    body: Buffer.alloc(64, 0x33),
+  });
+  assert.equal(blockedUpload.status, 507);
+  assert.equal((await blockedUpload.json()).upgradeRequired, true);
+  assert.equal((await ctx.request('/api/photos', { headers: userHeaders })).status, 200);
+  folderCtx.hashIndex.getStorageUsage = origGetUsage;
+
+  // 6. Stripe customer.subscription.deleted reverts a fixed subscription back to 20 GiB Free
+  const subOrder = await (
+    await ctx.request('/api/billing/checkout', {
+      method: 'POST',
+      headers: { ...userHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ planId: 'plus', interval: 'monthly' }),
+    })
+  ).json();
+  const subPaidBody = JSON.stringify({
+    id: 'evt_sub_paid_68',
+    type: 'checkout.session.completed',
+    data: {
+      object: {
+        id: 'cs_sub_68',
+        client_reference_id: subOrder.orderId,
+        customer: 'cus_sub_68',
+        subscription: 'sub_live_68',
+        metadata: { orderId: subOrder.orderId },
+      },
+    },
+  });
+  assert.equal(
+    (
+      await ctx.request('/api/billing/webhook/stripe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Stripe-Signature': signStripe(subPaidBody) },
+        body: subPaidBody,
+      })
+    ).status,
+    200
+  );
+  assert.equal(
+    (await (await ctx.request('/api/whoami', { headers: userHeaders })).json()).storage.quotaBytes,
+    200 * 1024 * 1024 * 1024
+  );
+
+  const subDelBody = JSON.stringify({
+    id: 'evt_sub_deleted_68',
+    type: 'customer.subscription.deleted',
+    data: { object: { id: 'sub_live_68', customer: 'cus_sub_68', status: 'canceled' } },
+  });
+  assert.equal(
+    (
+      await ctx.request('/api/billing/webhook/stripe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Stripe-Signature': signStripe(subDelBody) },
+        body: subDelBody,
+      })
+    ).status,
+    200
+  );
+  const whoReverted = await (await ctx.request('/api/whoami', { headers: userHeaders })).json();
+  assert.equal(whoReverted.storage.plan, 'free');
+  assert.equal(whoReverted.storage.subscriptionStatus, 'expired');
+  assert.equal(whoReverted.storage.quotaBytes, 20 * 1024 * 1024 * 1024);
+
+  // 7. Verify /api/web-node/billing/topup allowlist (401 unauth, not 404)
+  assert.equal((await ctx.request('/api/web-node/billing/topup', { method: 'POST' })).status, 401);
 });

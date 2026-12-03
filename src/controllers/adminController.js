@@ -105,6 +105,8 @@ function createAdminController({
           row.subscriptionStatus = (userRec && userRec.subscriptionStatus) || 'none';
           row.subscriptionInterval = (userRec && userRec.subscriptionInterval) || null;
           row.subscriptionExpiresAt = (userRec && userRec.subscriptionExpiresAt) || null;
+          row.walletBalanceSen = Math.max(0, Math.round(Number(userRec && userRec.walletBalanceSen) || 0));
+          row.paygLastBilledDate = (userRec && userRec.paygLastBilledDate) || null;
           row.effectiveQuotaBytes = row.quotaBytes !== undefined ? row.quotaBytes : null;
           row.isOverQuota = Boolean(row.quotaBytes && row.quotaBytes > 0 && row.usedBytes >= row.quotaBytes);
           if (ctx && ctx.hashIndex) {
@@ -183,7 +185,7 @@ function createAdminController({
           },
           billing: {
             provider: billingService ? billingService.getActiveProvider() : 'manual',
-            currency: (config.billing && config.billing.currency) || 'USD',
+            currency: (config.billing && config.billing.currency) || 'MYR',
             pendingCount: pendingBillingOrdersCount,
             orders: billingOrders,
           },
@@ -429,25 +431,70 @@ function createAdminController({
             });
           }
           updatePayload.quotaBytes = parsedGb === 0 ? null : gbToBytes(parsedGb);
-        } else if (
-          body.plan === undefined &&
-          body.subscriptionExpiresAt === undefined &&
-          body.subscriptionStatus === undefined
+        }
+
+        const hasWalletDelta =
+          body.walletCreditDeltaSen !== undefined &&
+          body.walletCreditDeltaSen !== null &&
+          Number(body.walletCreditDeltaSen) !== 0;
+
+        if (
+          Object.keys(updatePayload).length === 0 &&
+          !hasWalletDelta
         ) {
           return res.status(400).json({
             success: false,
             error:
-              'Provide at least one of "plan", "quotaGb", "quotaBytes", "unlimited", "resetToDefault", or "subscriptionExpiresAt".',
+              'Provide at least one of "plan", "quotaGb", "quotaBytes", "unlimited", "resetToDefault", "walletCreditDeltaSen", or "subscriptionExpiresAt".',
           });
         }
 
-        const updated = await userDirectory.updateUserQuota(target, updatePayload);
-        if (!updated) {
-          return res.status(404).json({
-            success: false,
-            error: 'User record not found in users.json.',
-          });
+        let updated = null;
+        if (Object.keys(updatePayload).length > 0) {
+          updated = await userDirectory.updateUserQuota(target, updatePayload);
+          if (!updated) {
+            return res.status(404).json({
+              success: false,
+              error: 'User record not found in users.json.',
+            });
+          }
         }
+
+        if (hasWalletDelta) {
+          const deltaSen = Math.round(Number(body.walletCreditDeltaSen));
+          if (!Number.isFinite(deltaSen)) {
+            return res.status(400).json({
+              success: false,
+              error: '"walletCreditDeltaSen" must be an integer number of sen/cents.',
+            });
+          }
+          const existingBefore = updated || userDirectory.getBySub(target) || userDirectory.getByEmail(target);
+          if (!existingBefore) {
+            return res.status(404).json({
+              success: false,
+              error: 'User record not found in users.json.',
+            });
+          }
+          const shouldActivatePayg =
+            body.plan === 'payg' ||
+            (body.plan === undefined && deltaSen > 0 && (!existingBefore.plan || existingBefore.plan === 'free'));
+          const adj = await userDirectory.adjustUserWallet(target, deltaSen, {
+            activatePayg: shouldActivatePayg,
+          });
+          updated = adj ? adj.user : existingBefore;
+          if (billingService && typeof billingService.recordLedgerEntry === 'function') {
+            await billingService.recordLedgerEntry({
+              userSub: updated.sub,
+              userEmail: updated.email || '',
+              kind: 'admin_adjustment',
+              planId: updated.plan || 'payg',
+              amountSen: adj ? adj.actualDeltaSen : deltaSen,
+              status: 'paid',
+              note: body.note ? String(body.note).slice(0, 200) : 'Admin wallet adjustment',
+            });
+          }
+        }
+
         const effectiveQuotaBytes = contextService.getQuotaBytesForContext({
           folderName: updated.folderName,
           email: updated.email,

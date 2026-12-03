@@ -25,8 +25,14 @@
     whoami: null,
     billing: {
       provider: 'manual',
-      currency: 'USD',
+      currency: 'MYR',
       plans: [],
+      payg: {
+        freeGb: 20,
+        rateSenPerGbMonth: 4.5,
+        minTopUpSen: 1000,
+        topUpPresetsSen: [1000, 2500, 5000],
+      },
       interval: 'monthly',
       status: null,
       orders: [],
@@ -647,7 +653,7 @@
 
   function formatPlanLabel(planId) {
     const id = String(planId || 'free').toLowerCase();
-    const map = { free: 'Free', plus: 'Plus', pro: 'Pro', ultra: 'Ultra', custom: 'Custom' };
+    const map = { free: 'Free', plus: 'Plus', pro: 'Pro', ultra: 'Ultra', payg: 'PAYG', custom: 'Custom' };
     return map[id] || id.charAt(0).toUpperCase() + id.slice(1);
   }
 
@@ -686,15 +692,19 @@
     fillBar.classList.toggle('is-danger', !isUnlimited && (isOver || pctRaw >= 95));
     fillBar.classList.toggle('is-warn', !isUnlimited && !isOver && pctRaw >= 80 && pctRaw < 95);
 
+    const walletSen = Math.max(0, Number(storage.walletBalanceSen) || 0);
     const quotaShort = isUnlimited ? 'Unlimited' : formatBytes(quota);
-    const pillText = `${planName} · ${quotaShort}`;
+    const pillText =
+      planId === 'payg'
+        ? `PAYG · ${formatPlanPrice(walletSen, state.billing.currency, { allowZero: true })} credit`
+        : `${planName} · ${quotaShort}`;
     if (planBadge) {
       planBadge.textContent = isOver ? `${pillText} · Full` : pillText;
       planBadge.classList.toggle('plan-pill--paid', planId !== 'free' && !isOver);
       planBadge.classList.toggle('plan-pill--danger', isOver);
     }
     if (upgradeBtn) {
-      upgradeBtn.textContent = planId === 'free' || isOver ? 'Upgrade' : 'Manage Plan';
+      upgradeBtn.textContent = planId === 'payg' ? 'Top Up' : planId === 'free' || isOver ? 'Upgrade / Top Up' : 'Manage Plan';
     }
     if (accountPlanSummary) {
       accountPlanSummary.textContent = `${pillText} · ${formatBytes(used)} used`;
@@ -727,19 +737,54 @@
       .replace(/'/g, '&#39;');
   }
 
-  function formatPlanPrice(cents, currency) {
-    const cur = String(currency || state.billing.currency || 'USD').toUpperCase();
-    const amount = (Number(cents) || 0) / 100;
-    if (amount <= 0) return 'Free';
+  function formatPlanPrice(cents, currency, { allowZero = false } = {}) {
+    const cur = String(currency || state.billing.currency || 'MYR').toUpperCase();
+    const rawNum = Number(cents) || 0;
+    const sign = rawNum < 0 ? '-' : '';
+    const amount = Math.abs(rawNum) / 100;
+    if (amount === 0 && !allowZero) return 'Free';
+    if (cur === 'MYR') {
+      return `${sign}RM ${amount.toFixed(amount % 1 === 0 && !allowZero ? 0 : 2)}`;
+    }
     try {
-      return new Intl.NumberFormat(undefined, {
-        style: 'currency',
-        currency: cur,
-        minimumFractionDigits: amount % 1 === 0 ? 0 : 2,
-        maximumFractionDigits: 2,
-      }).format(amount);
+      return (
+        sign +
+        new Intl.NumberFormat(undefined, {
+          style: 'currency',
+          currency: cur,
+          minimumFractionDigits: amount % 1 === 0 && !allowZero ? 0 : 2,
+          maximumFractionDigits: 2,
+        }).format(amount)
+      );
     } catch {
-      return `${cur} ${amount.toFixed(2)}`;
+      return `${sign}${cur} ${amount.toFixed(2)}`;
+    }
+  }
+
+  function updatePaygEstimator(gbValue) {
+    const payg = state.billing.payg || { freeGb: 20, rateSenPerGbMonth: 4.5 };
+    const gb = Math.max(20, Math.round(Number(gbValue) || 150));
+    const billableGb = Math.max(0, gb - (Number(payg.freeGb) || 20));
+    const monthlySen = Math.round(billableGb * (Number(payg.rateSenPerGbMonth) || 4.5));
+    const cur = state.billing.currency || 'MYR';
+
+    if ($('paygEstimatorGbLabel')) {
+      $('paygEstimatorGbLabel').textContent = gb >= 1000 ? `${(gb / 1000).toFixed(gb % 1000 === 0 ? 0 : 2)} TB (${gb} GB)` : `${gb} GB`;
+    }
+    if ($('paygEstimatorBillableLabel')) {
+      $('paygEstimatorBillableLabel').textContent =
+        billableGb > 0
+          ? `${billableGb} GB billable (first ${payg.freeGb} GB free)`
+          : `Covered 100% by your free ${payg.freeGb} GB tier!`;
+    }
+    if ($('paygEstimatorCost')) {
+      $('paygEstimatorCost').innerHTML = `${safeHtml(formatPlanPrice(monthlySen, cur, { allowZero: true }))}<span>/mo</span>`;
+    }
+    if ($('paygEstimatorCompare')) {
+      let icloudLabel = 'iCloud+ 50 GB (RM 4.90/mo)';
+      if (gb > 200) icloudLabel = 'iCloud+ 2 TB (RM 44.90/mo)';
+      else if (gb > 50) icloudLabel = 'iCloud+ 200 GB (RM 14.90/mo)';
+      $('paygEstimatorCompare').textContent = `vs. ${icloudLabel}`;
     }
   }
 
@@ -764,9 +809,13 @@
       const data = await res.json().catch(() => null);
       if (!data || !data.success || !Array.isArray(data.plans)) return;
       state.billing.provider = data.provider || 'manual';
-      state.billing.currency = data.currency || 'USD';
+      state.billing.currency = data.currency || 'MYR';
       state.billing.plans = data.plans;
+      if (data.payg) state.billing.payg = data.payg;
       renderAllPricingGrids();
+      if ($('paygEstimatorSlider')) {
+        updatePaygEstimator($('paygEstimatorSlider').value);
+      }
     } catch {
       // Non-fatal: landing page remains usable even if offline
     }
@@ -937,6 +986,27 @@
       }
     }
 
+    const walletSen = Math.max(
+      0,
+      Number((status && status.walletBalanceSen) ?? (storage && storage.walletBalanceSen)) || 0
+    );
+    const estBurnSen = Math.max(0, Number(status && status.estimatedMonthlyBurnSen) || 0);
+    const estDays = status ? status.estimatedDaysRemaining : null;
+    if ($('billingWalletBalance')) {
+      $('billingWalletBalance').textContent = formatPlanPrice(walletSen, state.billing.currency, { allowZero: true });
+    }
+    if ($('billingWalletRunway')) {
+      if (walletSen <= 0) {
+        $('billingWalletRunway').textContent = 'First 20 GB free · Top up RM 10+ to unlock dynamic PAYG storage up to 5 TB';
+      } else if (estBurnSen <= 0) {
+        $('billingWalletRunway').textContent = 'Currently within your 20 GB free allowance (RM 0.00/mo burn)';
+      } else {
+        const burnStr = formatPlanPrice(estBurnSen, state.billing.currency, { allowZero: true });
+        const daysStr = estDays !== null && estDays !== undefined ? ` · ~${estDays} days remaining` : '';
+        $('billingWalletRunway').textContent = `Est. burn ${burnStr}/mo at current usage${daysStr}`;
+      }
+    }
+
     const ordersSec = $('billingOrdersSection');
     const ordersList = $('billingOrdersList');
     const orders = state.billing.orders || [];
@@ -946,15 +1016,24 @@
       } else {
         ordersSec.classList.remove('hidden');
         ordersList.innerHTML = orders
-          .slice(0, 5)
+          .slice(0, 8)
           .map((o) => {
             const dt = o.createdAt ? new Date(o.createdAt).toLocaleDateString() : '';
-            const price = formatPlanPrice(o.amountCents, o.currency);
+            const sen = o.amountSen !== undefined ? o.amountSen : o.amountCents;
+            const price = formatPlanPrice(sen, o.currency, { allowZero: true });
+            const kindLabel =
+              o.kind === 'payg_daily_deduction'
+                ? 'Daily PAYG Usage'
+                : o.kind === 'payg_topup'
+                  ? 'PAYG Wallet Top-Up'
+                  : o.kind === 'admin_adjustment'
+                    ? 'Admin Wallet Adjustment'
+                    : `${o.planName || o.planId} (${o.interval || 'monthly'})`;
             return `
               <div class="manage-item">
                 <div>
-                  <strong>${safeHtml(o.planName || o.planId)} (${safeHtml(o.interval)})</strong>
-                  <div class="muted-text" style="font-size:12px;">${safeHtml(o.orderId)} · ${safeHtml(price)} · ${safeHtml(dt)}</div>
+                  <strong>${safeHtml(kindLabel)}</strong>
+                  <div class="muted-text" style="font-size:12px;">${safeHtml(o.note || o.orderId)} · ${safeHtml(price)} · ${safeHtml(dt)}</div>
                 </div>
                 <span class="plan-pill ${o.status === 'paid' ? 'plan-pill--paid' : o.status === 'rejected' ? 'plan-pill--danger' : ''}">${safeHtml(o.status)}</span>
               </div>
@@ -1046,6 +1125,59 @@
       showToast('Upgrade request submitted!', 'mint');
     } catch (err) {
       showToast(err.message || 'Could not start checkout.', 'rose');
+    } finally {
+      state.billing.checkoutBusy = false;
+      renderAllPricingGrids();
+    }
+  }
+
+  async function startPaygTopUp(topUpAmountSen) {
+    const cleanSen = Math.round(Number(topUpAmountSen) || 0);
+    if (!Number.isFinite(cleanSen) || cleanSen < 1000) {
+      showToast('Minimum PAYG wallet top-up is RM 10.', 'amber');
+      return;
+    }
+    if (!state.session) {
+      try {
+        sessionStorage.setItem(
+          PENDING_PLAN_STORAGE_KEY,
+          JSON.stringify({ planId: 'payg', topUpAmountSen: cleanSen })
+        );
+      } catch {}
+      openLoginModal();
+      return;
+    }
+
+    state.billing.checkoutBusy = true;
+    renderAllPricingGrids();
+    try {
+      const res = await apiFetch('/api/billing/checkout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          planId: 'payg',
+          topUpAmountSen: cleanSen,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Could not start PAYG top-up checkout.');
+      }
+      if (data.checkoutUrl) {
+        showToast('Redirecting to secure Stripe checkout…', 'mint');
+        window.location.assign(data.checkoutUrl);
+        return;
+      }
+      const refId = safeHtml(data.orderId || '');
+      const amt = safeHtml(formatPlanPrice(cleanSen, state.billing.currency, { allowZero: true }));
+      await loadBillingStatus();
+      openBillingModal(
+        `<strong>PAYG Top-Up Request Recorded (${amt})</strong> · Reference: <code>${refId}</code><br/>An admin can approve this top-up immediately from <code>/admin</code>.`,
+        false
+      );
+      showToast('PAYG top-up request submitted!', 'mint');
+    } catch (err) {
+      showToast(err.message || 'Could not start PAYG top-up.', 'rose');
     } finally {
       state.billing.checkoutBusy = false;
       renderAllPricingGrids();
@@ -7367,6 +7499,29 @@
         const btn = e.target.closest('[data-choose-plan]');
         if (!btn || btn.disabled) return;
         startPlanCheckout(btn.dataset.choosePlan);
+      });
+    }
+    if ($('paygEstimatorSlider')) {
+      $('paygEstimatorSlider').addEventListener('input', (e) => updatePaygEstimator(e.target.value));
+      updatePaygEstimator($('paygEstimatorSlider').value);
+    }
+    for (const wrapId of ['landingPaygTopUpBtns', 'modalPaygTopUpBtns']) {
+      const wrap = $(wrapId);
+      if (!wrap) continue;
+      wrap.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-payg-topup]');
+        if (!btn || btn.disabled) return;
+        startPaygTopUp(Number(btn.dataset.paygTopup));
+      });
+    }
+    if ($('billingCustomTopUpBtn')) {
+      $('billingCustomTopUpBtn').addEventListener('click', () => {
+        const rm = Number($('billingCustomTopUpInput')?.value || 0);
+        if (!Number.isFinite(rm) || rm < 10) {
+          showToast('Enter at least RM 10 to top up your PAYG wallet.', 'amber');
+          return;
+        }
+        startPaygTopUp(Math.round(rm * 100));
       });
     }
     $('navSignInBtn').addEventListener('click', () => openLoginModal());

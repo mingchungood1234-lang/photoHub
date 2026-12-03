@@ -1,11 +1,18 @@
 /**
- * SUBSCRIPTION BILLING CONTROLLER
+ * BILLING, PAYG WALLET & SUBSCRIPTION CONTROLLER
  *
- * Handles `/api/billing/plans` (public), `/api/billing/status`, `/api/billing/checkout`,
- * `/api/billing/cancel` (authenticated), and `/api/billing/webhook/:provider` (HMAC-verified).
+ * Endpoints:
+ *   - GET  /api/billing/plans              (public)
+ *   - GET  /api/billing/status             (authenticated)
+ *   - POST /api/billing/checkout           (authenticated — fixed plan or PAYG top-up)
+ *   - POST /api/billing/topup              (authenticated — alias for PAYG top-up)
+ *   - POST /api/billing/webhook/:provider  (public raw-body HMAC verified)
+ *   - POST /api/billing/cancel             (authenticated)
  */
 
-function createBillingController({ billingService, contextService }) {
+const GIB = 1024 * 1024 * 1024;
+
+function createBillingController({ config, billingService, contextService }) {
   return {
     getPlans(_req, res) {
       const catalog = billingService.getPlansCatalog();
@@ -18,45 +25,66 @@ function createBillingController({ billingService, contextService }) {
     async getStatus(req, res) {
       try {
         const storage = await contextService.buildStorageSummary(req.userContext);
-        const orders = billingService.listOrdersForUser({
-          sub: req.userContext.sub,
-          email: req.userContext.email,
+        const ledger = billingService.listOrdersForUser({
+          sub: req.userContext && req.userContext.sub,
+          email: req.userContext && req.userContext.email,
         });
+        const catalog = billingService.getPlansCatalog();
+        const freeBytes = Math.max(0, Number(config.freeTierQuotaBytes) || 20 * GIB);
+        const usedBytes = Math.max(0, Number(storage.usedBytes) || 0);
+        const billableGb = Math.max(0, usedBytes - freeBytes) / GIB;
+        const rate = catalog.payg.rateSenPerGbMonth;
+        const estimatedMonthlyBurnSen = billableGb > 0 ? Math.max(1, Math.ceil(billableGb * rate)) : 0;
+        const walletBalanceSen = Math.max(0, Number(storage.walletBalanceSen) || 0);
+        const dailyBurnSen = billableGb > 0 ? (billableGb * rate) / 30 : 0;
+        const estimatedDaysRemaining =
+          walletBalanceSen <= 0
+            ? 0
+            : dailyBurnSen > 0
+              ? Math.floor(walletBalanceSen / dailyBurnSen)
+              : null;
+
         return res.json({
           success: true,
-          provider: billingService.getActiveProvider(),
+          provider: catalog.provider,
+          billingProvider: catalog.provider,
+          currency: catalog.currency,
           plan: storage.plan,
-          quotaBytes: storage.quotaBytes,
-          usedBytes: storage.usedBytes,
-          reservedBytes: storage.reservedBytes,
-          remainingBytes: storage.remainingBytes,
-          isOverQuota: storage.isOverQuota,
           subscriptionStatus: storage.subscriptionStatus,
           subscriptionInterval: storage.subscriptionInterval,
           subscriptionExpiresAt: storage.subscriptionExpiresAt,
-          orders,
+          walletBalanceSen,
+          paygRateSenPerGbMonth: rate,
+          estimatedMonthlyBurnSen,
+          estimatedDaysRemaining,
+          storage,
+          payg: catalog.payg,
+          plans: catalog.plans,
+          ledger,
+          orders: ledger,
         });
       } catch (err) {
-        return res.status(err.statusCode || 500).json({
-          success: false,
-          error: err.message,
-        });
+        return res.status(500).json({ success: false, error: err.message });
       }
     },
 
     async createCheckout(req, res) {
       try {
-        const { planId, interval = 'monthly' } = req.body || {};
+        const body = req.body || {};
+        const planId = body.planId || (req.path.endsWith('/topup') ? 'payg' : '');
+        const interval = body.interval || 'monthly';
+        const topUpAmountSen = body.topUpAmountSen ?? body.amountSen ?? null;
         const returnBaseUrl = contextService.resolveRequestBaseUrl(req);
-        const session = await billingService.createCheckoutSession({
+        const result = await billingService.createCheckoutSession({
           userCtx: req.userContext,
           planId,
           interval,
+          topUpAmountSen,
           returnBaseUrl,
         });
         return res.json({
           success: true,
-          ...session,
+          ...result,
         });
       } catch (err) {
         return res.status(err.statusCode || 500).json({
@@ -68,7 +96,7 @@ function createBillingController({ billingService, contextService }) {
 
     async handleWebhook(req, res) {
       try {
-        const provider = req.params.provider;
+        const provider = String((req.params && req.params.provider) || '').trim().toLowerCase();
         const rawBody = Buffer.isBuffer(req.body)
           ? req.body
           : Buffer.from(typeof req.body === 'string' ? req.body : JSON.stringify(req.body || {}), 'utf8');
@@ -91,6 +119,20 @@ function createBillingController({ billingService, contextService }) {
             received: true,
             duplicate: result.duplicate,
             orderId: event.orderId,
+          });
+        }
+
+        if (
+          event.type === 'invoice.paid' ||
+          event.type === 'subscription.deleted' ||
+          event.type === 'subscription.updated'
+        ) {
+          const result = await billingService.handleSubscriptionLifecycleEvent(event);
+          return res.json({
+            success: true,
+            received: true,
+            duplicate: result.duplicate,
+            type: event.type,
           });
         }
 

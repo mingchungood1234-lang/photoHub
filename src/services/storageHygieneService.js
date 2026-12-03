@@ -147,11 +147,105 @@ function collectKnownS3KeysFromContexts(contexts) {
   return keys;
 }
 
+async function runPaygDailyBillingSweep({
+  config,
+  contextService,
+  userDirectory = null,
+  billingService = null,
+  today = null,
+} = {}) {
+  const billingDate = String(today || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  const freeBytes = Math.max(
+    0,
+    Number(config && config.freeTierQuotaBytes) || 20 * 1024 * 1024 * 1024
+  );
+  const rateSenPerGbMonth = Math.max(
+    0.1,
+    Number(config && config.billing && config.billing.paygRateSenPerGbMonth) || 4.5
+  );
+  const dailyRateSenPerGb = rateSenPerGbMonth / 30;
+
+  let usersScanned = 0;
+  let usersBilled = 0;
+  let totalDeductedSen = 0;
+  let walletsDepleted = 0;
+
+  if (!userDirectory || !contextService) {
+    return { billingDate, usersScanned, usersBilled, totalDeductedSen, walletsDepleted };
+  }
+
+  for (const user of userDirectory.listAll()) {
+    if (!user || !user.sub) continue;
+    const walletBalanceSen = Math.max(0, Math.round(Number(user.walletBalanceSen) || 0));
+    if (user.plan !== 'payg' && walletBalanceSen <= 0) continue;
+    usersScanned += 1;
+
+    // Strictly idempotent per UTC YYYY-MM-DD
+    if (user.paygLastBilledDate === billingDate) continue;
+
+    let hashIndex = null;
+    if (!user.folderName || user.folderName === '__ROOT__' || user.folderName === '/') {
+      hashIndex = contextService.defaultHashIndex;
+    } else {
+      const ctx = await contextService.getOrCreateFolderContext(user.folderName).catch(() => null);
+      hashIndex = ctx ? ctx.hashIndex : null;
+    }
+    if (!hashIndex) continue;
+
+    const usage = hashIndex.getStorageUsage();
+    const usedBytes = Math.max(0, Number(usage && usage.usedBytes) || 0);
+    const billableBytes = Math.max(0, usedBytes - freeBytes);
+
+    if (billableBytes <= 0 || walletBalanceSen <= 0) {
+      await userDirectory.adjustUserWallet(user.sub, 0, { paygLastBilledDate: billingDate });
+      continue;
+    }
+
+    const billableGb = billableBytes / (1024 * 1024 * 1024);
+    const dailyChargeSen = Math.max(1, Math.ceil(billableGb * dailyRateSenPerGb));
+    const actualDeductedSen = Math.min(walletBalanceSen, dailyChargeSen);
+
+    const adj = await userDirectory.adjustUserWallet(user.sub, -actualDeductedSen, {
+      paygLastBilledDate: billingDate,
+    });
+    usersBilled += 1;
+    totalDeductedSen += actualDeductedSen;
+    if (adj && adj.walletBalanceSen <= 0) {
+      walletsDepleted += 1;
+    }
+
+    if (billingService && typeof billingService.recordLedgerEntry === 'function') {
+      await billingService
+        .recordLedgerEntry({
+          userSub: user.sub,
+          userEmail: user.email || '',
+          kind: 'payg_daily_deduction',
+          planId: 'payg',
+          amountSen: -actualDeductedSen,
+          status: 'paid',
+          note: `Daily PAYG storage (${billableGb.toFixed(2)} GB above 20 GB free on ${billingDate})`,
+          billingDate,
+        })
+        .catch(() => {});
+    }
+  }
+
+  return {
+    billingDate,
+    usersScanned,
+    usersBilled,
+    totalDeductedSen,
+    walletsDepleted,
+  };
+}
+
 async function runStorageHygiene({
   config,
   contextService,
   chunkedUploadService = null,
   pendingS3UploadStore = null,
+  userDirectory = null,
+  billingService = null,
   minTempAgeMs = DEFAULT_MIN_TEMP_AGE_MS,
   chunkTtlMs = DEFAULT_CHUNK_TTL_MS,
   s3OrphanMaxAgeMs = null,
@@ -368,6 +462,15 @@ async function runStorageHygiene({
     }
   }
 
+  const paygBilling = userDirectory
+    ? await runPaygDailyBillingSweep({
+        config,
+        contextService,
+        userDirectory,
+        billingService,
+      }).catch(() => null)
+    : null;
+
   return {
     removedTempFiles,
     removedOrphanThumbs,
@@ -375,9 +478,10 @@ async function runStorageHygiene({
     s3OrphansDeleted,
     s3OrphansReclaimedBytes,
     freedBytes,
+    paygBilling,
     scannedFolders: contexts.length,
     ranAt: new Date().toISOString(),
   };
 }
 
-module.exports = { runStorageHygiene };
+module.exports = { runStorageHygiene, runPaygDailyBillingSweep };

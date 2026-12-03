@@ -492,23 +492,48 @@ function getConfig(overrides = {}) {
         1024 *
         1024,
     },
-    billing: {
-      provider: String(overrides.billingProvider ?? process.env.BILLING_PROVIDER ?? 'manual')
+    billing: (() => {
+      const stripeSecretKey = String(overrides.stripeSecretKey ?? process.env.STRIPE_SECRET_KEY ?? '').trim();
+      const rawProvider = String(overrides.billingProvider ?? process.env.BILLING_PROVIDER ?? '')
         .trim()
-        .toLowerCase(),
-      currency: String(overrides.billingCurrency ?? process.env.BILLING_CURRENCY ?? 'USD')
-        .trim()
-        .toUpperCase(),
-      plansJson: overrides.billingPlansJson ?? process.env.BILLING_PLANS_JSON ?? '',
-      stripeSecretKey: String(overrides.stripeSecretKey ?? process.env.STRIPE_SECRET_KEY ?? '').trim(),
-      stripeWebhookSecret: String(overrides.stripeWebhookSecret ?? process.env.STRIPE_WEBHOOK_SECRET ?? '').trim(),
-      chipApiKey: String(overrides.chipApiKey ?? process.env.CHIP_API_KEY ?? '').trim(),
-      chipBrandId: String(overrides.chipBrandId ?? process.env.CHIP_BRAND_ID ?? '').trim(),
-      chipWebhookSecret: String(overrides.chipWebhookSecret ?? process.env.CHIP_WEBHOOK_SECRET ?? '').trim(),
-      billplzApiKey: String(overrides.billplzApiKey ?? process.env.BILLPLZ_API_KEY ?? '').trim(),
-      billplzCollectionId: String(overrides.billplzCollectionId ?? process.env.BILLPLZ_COLLECTION_ID ?? '').trim(),
-      billplzXSignatureKey: String(overrides.billplzXSignatureKey ?? process.env.BILLPLZ_X_SIGNATURE_KEY ?? '').trim(),
-    },
+        .toLowerCase();
+      const provider = rawProvider || (stripeSecretKey ? 'stripe' : 'manual');
+      const paygRateRaw = Number(
+        overrides.paygRateSenPerGbMonth ?? process.env.PAYG_RATE_SEN_PER_GB_MONTH ?? 4.5
+      );
+      const paygMaxGbRaw = Number(
+        overrides.paygMaxQuotaGb ?? process.env.PAYG_MAX_QUOTA_GB ?? 5120
+      );
+      const paygRunwayRaw = Number(
+        overrides.paygMinRunwayDays ?? process.env.PAYG_MIN_RUNWAY_DAYS ?? 3
+      );
+      return {
+        provider,
+        currency: String(overrides.billingCurrency ?? process.env.BILLING_CURRENCY ?? 'MYR')
+          .trim()
+          .toUpperCase(),
+        plansJson: overrides.billingPlansJson ?? process.env.BILLING_PLANS_JSON ?? '',
+        paygRateSenPerGbMonth: Number.isFinite(paygRateRaw) && paygRateRaw > 0 ? paygRateRaw : 4.5,
+        paygMaxQuotaGb: Number.isFinite(paygMaxGbRaw) && paygMaxGbRaw > 0 ? Math.floor(paygMaxGbRaw) : 5120,
+        paygMinRunwayDays: Number.isFinite(paygRunwayRaw) && paygRunwayRaw >= 1 ? Math.floor(paygRunwayRaw) : 3,
+        stripeSecretKey,
+        stripeWebhookSecret: String(overrides.stripeWebhookSecret ?? process.env.STRIPE_WEBHOOK_SECRET ?? '').trim(),
+        stripePrices: {
+          plus_monthly: String(overrides.stripePricePlusMonthly ?? process.env.STRIPE_PRICE_PLUS_MONTHLY ?? '').trim(),
+          plus_yearly: String(overrides.stripePricePlusYearly ?? process.env.STRIPE_PRICE_PLUS_YEARLY ?? '').trim(),
+          pro_monthly: String(overrides.stripePriceProMonthly ?? process.env.STRIPE_PRICE_PRO_MONTHLY ?? '').trim(),
+          pro_yearly: String(overrides.stripePriceProYearly ?? process.env.STRIPE_PRICE_PRO_YEARLY ?? '').trim(),
+          ultra_monthly: String(overrides.stripePriceUltraMonthly ?? process.env.STRIPE_PRICE_ULTRA_MONTHLY ?? '').trim(),
+          ultra_yearly: String(overrides.stripePriceUltraYearly ?? process.env.STRIPE_PRICE_ULTRA_YEARLY ?? '').trim(),
+        },
+        chipApiKey: String(overrides.chipApiKey ?? process.env.CHIP_API_KEY ?? '').trim(),
+        chipBrandId: String(overrides.chipBrandId ?? process.env.CHIP_BRAND_ID ?? '').trim(),
+        chipWebhookSecret: String(overrides.chipWebhookSecret ?? process.env.CHIP_WEBHOOK_SECRET ?? '').trim(),
+        billplzApiKey: String(overrides.billplzApiKey ?? process.env.BILLPLZ_API_KEY ?? '').trim(),
+        billplzCollectionId: String(overrides.billplzCollectionId ?? process.env.BILLPLZ_COLLECTION_ID ?? '').trim(),
+        billplzXSignatureKey: String(overrides.billplzXSignatureKey ?? process.env.BILLPLZ_X_SIGNATURE_KEY ?? '').trim(),
+      };
+    })(),
     // Hardware-accelerated video proxy transcoding (NVIDIA NVENC on GPU storage nodes, auto CPU fallback on VPS)
     videoTranscode: (() => {
       const rawMode = String(overrides.videoHwaccel ?? process.env.VIDEO_HWACCEL ?? 'auto')

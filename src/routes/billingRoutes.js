@@ -18,6 +18,7 @@ function createProtectedBillingRoutes({ billingController }) {
   const router = express.Router();
   router.get('/status', billingController.getStatus);
   router.post('/checkout', billingController.createCheckout);
+  router.post('/topup', billingController.createCheckout);
   router.post('/cancel', billingController.cancelSubscription);
   return router;
 }

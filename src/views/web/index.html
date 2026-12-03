@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/web/styles.css?v=24" />
+  <link rel="stylesheet" href="/web/styles.css?v=25" />
 </head>
 <body>
   <!-- Animated Sunny Boot Splash Screen -->
@@ -299,6 +299,39 @@
           </div>
         </div>
         <div id="landingPlansGrid" class="pricing-grid"></div>
+
+        <!-- Dedicated Pay-As-You-Go Wallet Card with Interactive Cost Estimator -->
+        <div id="landingPaygCard" class="payg-card">
+          <div class="payg-card-head">
+            <div>
+              <span class="plan-pill plan-pill--paid">Pay-As-You-Go Wallet · No Monthly Commitment</span>
+              <h3>Only Pay for What You Use Above 20 GB</h3>
+              <p class="plan-desc" id="paygRateCopy">First 20 GB is always free. Top up once and pay RM 0.045 / GB-month (~0.15 sen/GB-day) billed daily — scales up to 5 TB automatically.</p>
+            </div>
+            <div class="payg-cost-box">
+              <div class="payg-cost-label">Estimated Monthly Cost</div>
+              <div class="payg-cost-val" id="paygEstimatorCost">RM 5.85<span>/mo</span></div>
+              <div class="payg-compare-pill" id="paygEstimatorCompare">vs. iCloud+ 200 GB (RM 14.90/mo)</div>
+            </div>
+          </div>
+
+          <div class="payg-slider-row">
+            <div class="payg-slider-labels">
+              <span>Library Size: <strong id="paygEstimatorGbLabel">150 GB</strong></span>
+              <span class="muted-text" id="paygEstimatorBillableLabel">130 GB billable (first 20 GB free)</span>
+            </div>
+            <input type="range" id="paygEstimatorSlider" min="20" max="2000" step="10" value="150" aria-label="Estimate monthly PAYG storage cost" />
+          </div>
+
+          <div class="payg-topup-row">
+            <span class="muted-text" style="font-size:0.82rem;font-weight:700;">Quick Top-Up (Card · FPX · GrabPay):</span>
+            <div class="payg-topup-btns" id="landingPaygTopUpBtns">
+              <button type="button" class="btn-soft btn-sm" data-payg-topup="1000">Top Up RM 10</button>
+              <button type="button" class="btn-primary btn-sm" data-payg-topup="2500">Top Up RM 25</button>
+              <button type="button" class="btn-soft btn-sm" data-payg-topup="5000">Top Up RM 50</button>
+            </div>
+          </div>
+        </div>
       </section>
     </section>
 
@@ -876,10 +909,35 @@
 
       <div id="billingOrderNotice" class="billing-notice hidden"></div>
 
+      <!-- PAYG Storage Wallet Top-Up Panel -->
+      <div id="billingPaygPanel" class="billing-payg-panel">
+        <div class="billing-payg-top">
+          <div>
+            <strong>Pay-As-You-Go Storage Wallet</strong>
+            <div class="muted-text" id="billingWalletRunway" style="font-size:0.78rem;margin-top:2px;">First 20 GB free · RM 0.045 / GB-month above 20 GB</div>
+          </div>
+          <div class="billing-wallet-pill">
+            <span>Balance</span>
+            <strong id="billingWalletBalance">RM 0.00</strong>
+          </div>
+        </div>
+        <div class="payg-topup-row" style="margin-top:10px;">
+          <div class="payg-topup-btns" id="modalPaygTopUpBtns">
+            <button type="button" class="btn-soft btn-xs" data-payg-topup="1000">+ RM 10</button>
+            <button type="button" class="btn-primary btn-xs" data-payg-topup="2500">+ RM 25</button>
+            <button type="button" class="btn-soft btn-xs" data-payg-topup="5000">+ RM 50</button>
+          </div>
+          <div class="payg-custom-row">
+            <input type="number" id="billingCustomTopUpInput" min="10" step="1" placeholder="Custom RM (min 10)" />
+            <button type="button" class="btn-soft btn-xs" id="billingCustomTopUpBtn">Top Up</button>
+          </div>
+        </div>
+      </div>
+
       <div id="billingPlansGrid" class="pricing-grid pricing-grid--modal"></div>
 
       <div id="billingOrdersSection" class="billing-orders-section hidden">
-        <strong style="font-size:13px;">Recent Plan Orders</strong>
+        <strong style="font-size:13px;">Recent Billing &amp; Wallet Ledger</strong>
         <div id="billingOrdersList" class="manage-list" style="margin-top:8px;"></div>
       </div>
     </div>
@@ -898,6 +956,6 @@
     </div>
   </footer>
 
-  <script src="/web/app.js?v=24" defer></script>
+  <script src="/web/app.js?v=25" defer></script>
 </body>
 </html>

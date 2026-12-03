@@ -73,7 +73,7 @@ const { configureProxyService } = require('./services/proxyService');
 const { ChunkedUploadService } = require('./services/chunkedUploadService');
 const { QuotaReservationService } = require('./services/quotaReservationService');
 const { PendingS3UploadStore } = require('./services/pendingS3UploadStore');
-const { runStorageHygiene } = require('./services/storageHygieneService');
+const { runStorageHygiene, runPaygDailyBillingSweep } = require('./services/storageHygieneService');
 const { runMetadataBackup } = require('./services/metadataBackupService');
 const { mountRoutes } = require('./routes');
 
@@ -149,18 +149,30 @@ async function createApp(configOverrides = {}) {
       contextService,
       chunkedUploadService,
       pendingS3UploadStore,
+      userDirectory,
+      billingService,
+      ...opts,
+    });
+  app.locals.runPaygDailyBillingSweep = (opts = {}) =>
+    runPaygDailyBillingSweep({
+      config,
+      contextService,
+      userDirectory,
+      billingService,
       ...opts,
     });
   app.locals.runMetadataBackup = (opts = {}) =>
     runMetadataBackup({ config, contextService, ...opts });
 
-  // Periodic background storage hygiene sweep (every 6h, `.unref()` so tests/CLI exit immediately)
+  // Periodic background storage hygiene & daily PAYG billing sweep (every 6h, `.unref()` so tests/CLI exit immediately)
   const hygieneTimer = setInterval(() => {
     runStorageHygiene({
       config,
       contextService,
       chunkedUploadService,
       pendingS3UploadStore,
+      userDirectory,
+      billingService,
     }).catch(() => {});
   }, 6 * 60 * 60 * 1000);
   if (typeof hygieneTimer.unref === 'function') {
@@ -581,7 +593,7 @@ async function createApp(configOverrides = {}) {
   // Same-origin Gateway proxy for web gallery users assigned to a remote STORAGE_NODE
   // (eliminates CORS, HTTPS->HTTP mixed-content blocks, and private LAN/Tailscale node reachability issues).
   const WEB_PROXY_ALLOWED_PATH_RE =
-    /^\/(whoami|storage|auth\/sessions(?:\/revoke)?|account(?:\/delete)?|billing\/(?:plans|status|checkout|cancel)|photos(?:\/(?:delete|protect-original|trash|trash\/restore|trash\/empty|download-zip|memories|map|cleanup-suggestions))?|photo\/[^/]+(?:\/(?:preview|video-proxy|protect-original|favorite|metadata))?|proxy\/(?:generate|register|[^/]+\/video)|albums(?:\/[^/]+(?:\/photos(?:\/remove)?)?)?|shares(?:\/[^/]+)?|upload(?:\/(?:presign|confirm|chunked\/(?:init|[^/]+(?:\/(?:complete|part\/\d+))?)))?|check(?:\/[^/]+)?)$/;
+    /^\/(whoami|storage|auth\/sessions(?:\/revoke)?|account(?:\/delete)?|billing\/(?:plans|status|checkout|topup|cancel)|photos(?:\/(?:delete|protect-original|trash|trash\/restore|trash\/empty|download-zip|memories|map|cleanup-suggestions))?|photo\/[^/]+(?:\/(?:preview|video-proxy|protect-original|favorite|metadata))?|proxy\/(?:generate|register|[^/]+\/video)|albums(?:\/[^/]+(?:\/photos(?:\/remove)?)?)?|shares(?:\/[^/]+)?|upload(?:\/(?:presign|confirm|chunked\/(?:init|[^/]+(?:\/(?:complete|part\/\d+))?)))?|check(?:\/[^/]+)?)$/;
   app.use(async (req, res, next) => {
     if (!req.path.startsWith('/api/web-node/')) return next();
     const subPath = req.path.slice('/api/web-node'.length);

@@ -266,9 +266,12 @@ function createContextService(config, { userDirectory = null, quotaReservationSe
     const expMs = subscriptionExpiresAt ? Date.parse(subscriptionExpiresAt) : NaN;
     const isSubscriptionExpired =
       storedPlan !== 'free' &&
+      storedPlan !== 'payg' &&
       Boolean(subscriptionExpiresAt) &&
       Number.isFinite(expMs) &&
       expMs <= Date.now();
+    const walletBalanceSen = Math.max(0, Math.round(Number(record && record.walletBalanceSen) || 0));
+    const paygLastBilledDate = (record && record.paygLastBilledDate) || null;
     const effectivePlan = isSubscriptionExpired ? 'free' : storedPlan;
     const subscriptionStatus = isSubscriptionExpired ? 'expired' : storedStatus;
     return {
@@ -279,6 +282,8 @@ function createContextService(config, { userDirectory = null, quotaReservationSe
       subscriptionInterval,
       subscriptionExpiresAt,
       isSubscriptionExpired,
+      walletBalanceSen,
+      paygLastBilledDate,
     };
   }
 
@@ -288,14 +293,29 @@ function createContextService(config, { userDirectory = null, quotaReservationSe
         ? Math.max(0, Number(config.defaultQuotaBytes) || 0)
         : Math.max(0, Number(config.freeTierQuotaBytes) || 0);
 
-    const { record, plan, isSubscriptionExpired } = getUserPlanInfo(userCtx);
+    const { record, plan, isSubscriptionExpired, walletBalanceSen } = getUserPlanInfo(userCtx);
 
     // Explicit unlimited override (`quotaBytesOverride === 0`) when not expired
     if (record && !isSubscriptionExpired && record.quotaBytesOverride === 0) {
       return 0;
     }
 
-    // 1. Active paid user's explicit quotaBytes
+    // 1. Prepaid Pay-As-You-Go (PAYG) Storage Wallet
+    if (record && plan === 'payg') {
+      if (walletBalanceSen <= 0) {
+        return freeFallback;
+      }
+      const billingCfg = config.billing || {};
+      const rate = Math.max(0.1, Number(billingCfg.paygRateSenPerGbMonth) || 4.5);
+      const minRunwayDays = Math.max(1, Number(billingCfg.paygMinRunwayDays) || 3);
+      const maxQuotaGb = Math.max(1, Number(billingCfg.paygMaxQuotaGb) || 5120);
+      const runwayGb = Math.floor((walletBalanceSen / (rate / 30)) / minRunwayDays);
+      const monthlyFloorGb = Math.floor(walletBalanceSen / rate);
+      const billableGb = Math.min(maxQuotaGb, Math.max(runwayGb, monthlyFloorGb));
+      return freeFallback + billableGb * 1024 * 1024 * 1024;
+    }
+
+    // 2. Active paid fixed-tier user's explicit quotaBytes
     if (record && plan !== 'free' && !isSubscriptionExpired) {
       const paidOverride =
         record.quotaBytesOverride !== undefined && record.quotaBytesOverride !== null
@@ -366,7 +386,14 @@ function createContextService(config, { userDirectory = null, quotaReservationSe
   async function buildStorageSummary(userCtx) {
     const usage = userCtx.hashIndex.getStorageUsage();
     const quotaBytes = getQuotaBytesForContext(userCtx);
-    const { plan, subscriptionStatus, subscriptionInterval, subscriptionExpiresAt } = getUserPlanInfo(userCtx);
+    const {
+      plan,
+      subscriptionStatus,
+      subscriptionInterval,
+      subscriptionExpiresAt,
+      walletBalanceSen,
+      paygLastBilledDate,
+    } = getUserPlanInfo(userCtx);
     const scopeKey = (userCtx && userCtx.folderName) || '__ROOT__';
     const reservedBytes = quotaReservationService
       ? quotaReservationService.getReservedBytes(scopeKey)
@@ -375,9 +402,13 @@ function createContextService(config, { userDirectory = null, quotaReservationSe
     const remainingBytes =
       quotaBytes > 0 ? Math.max(0, quotaBytes - usage.usedBytes - reservedBytes) : diskFreeBytes;
     const isOverQuota = quotaBytes > 0 && usage.usedBytes >= quotaBytes;
+    const paygRateSenPerGbMonth = Number((config.billing && config.billing.paygRateSenPerGbMonth) || 4.5);
     return {
       plan,
       subscriptionStatus,
+      walletBalanceSen,
+      paygLastBilledDate,
+      paygRateSenPerGbMonth,
       subscriptionInterval,
       subscriptionExpiresAt,
       isOverQuota,
