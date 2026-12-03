@@ -15,6 +15,11 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { execFile } = require('child_process');
+const {
+  isDngFilename,
+  isDngSource,
+  extractDngEmbeddedJpeg,
+} = require('./dngPreviewService');
 
 let sharpModule = null;
 try {
@@ -37,11 +42,14 @@ let cachedFfprobeAvailable = null;
 let cachedNvencAvailable = null;
 let cachedHeifConvertAvailable = null;
 let cachedZscaleTonemapAvailable = null;
+let cachedDcrawBin = undefined;
 let ffmpegProbePromise = null;
 let ffprobeProbePromise = null;
 let nvencProbePromise = null;
 let heifConvertProbePromise = null;
 let zscaleTonemapProbePromise = null;
+let dcrawProbePromise = null;
+const warnedDngSources = new Set();
 let transcodeSettings = {
   hwaccel: 'auto', // 'auto' | 'nvenc' | 'cpu'
   nvencPreset: 'p4',
@@ -485,11 +493,155 @@ function makeFallbackError(message) {
   return err;
 }
 
-async function generateImageProxyWithSharp(sourcePath, maxPixelSize, qualityPercent) {
+async function getDcrawBinary() {
+  if (cachedDcrawBin !== undefined) {
+    return cachedDcrawBin;
+  }
+  if (!dcrawProbePromise) {
+    dcrawProbePromise = (async () => {
+      const probeBin = (bin, args) =>
+        new Promise((resolve) => {
+          execFile(bin, args, { timeout: 2500 }, (err) => {
+            resolve(!err || err.code !== 'ENOENT');
+          });
+        });
+      if (await probeBin('dcraw_emu', ['-h'])) {
+        cachedDcrawBin = 'dcraw_emu';
+      } else if (await probeBin('dcraw', ['-i'])) {
+        cachedDcrawBin = 'dcraw';
+      } else {
+        cachedDcrawBin = null;
+      }
+      dcrawProbePromise = null;
+      return cachedDcrawBin;
+    })();
+  }
+  return dcrawProbePromise;
+}
+
+async function decodeDngWithDcraw(sourcePath) {
+  if (!sourcePath || typeof sourcePath !== 'string') return null;
+  const bin = await getDcrawBinary();
+  if (!bin) return null;
+  const workDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'photohub-dng-'));
+  try {
+    if (bin === 'dcraw_emu') {
+      const outTiff = path.join(workDir, 'out.tiff');
+      await new Promise((resolve, reject) => {
+        execFile(
+          'dcraw_emu',
+          ['-w', '-T', '-Z', outTiff, sourcePath],
+          { timeout: 30000, maxBuffer: 2 * 1024 * 1024 },
+          (err) => (err ? reject(err) : resolve())
+        );
+      });
+      if (fs.existsSync(outTiff)) {
+        const buf = await fsp.readFile(outTiff);
+        if (buf && buf.length > 0) return { buffer: buf, orientation: null, hasExifOrientation: true };
+      }
+      return null;
+    }
+    const buf = await new Promise((resolve, reject) => {
+      execFile(
+        'dcraw',
+        ['-c', '-w', '-T', sourcePath],
+        { timeout: 30000, encoding: 'buffer', maxBuffer: 48 * 1024 * 1024 },
+        (err, stdout) => (err ? reject(err) : resolve(stdout))
+      );
+    });
+    if (Buffer.isBuffer(buf) && buf.length > 0) {
+      return { buffer: buf, orientation: null, hasExifOrientation: true };
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    await fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/**
+ * Extracts a color-accurate preview buffer from a DNG file/buffer using embedded JPEG previews
+ * (or optional `dcraw_emu`/`dcraw` demosaicing). Never falls back to raw `sharp`/`libtiff`.
+ */
+async function decodeDngToPreviewBuffer({ sourcePath = null, sourceBuffer = null, originalName = '' } = {}) {
+  const embedded = await extractDngEmbeddedJpeg({ sourcePath, sourceBuffer });
+  if (embedded && Buffer.isBuffer(embedded.buffer) && embedded.buffer.length > 0) {
+    return embedded;
+  }
+
+  let dcrawPath = sourcePath;
+  let tmpDir = null;
+  try {
+    if (!dcrawPath && Buffer.isBuffer(sourceBuffer) && sourceBuffer.length > 0 && (await getDcrawBinary())) {
+      tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'photohub-dng-buf-'));
+      dcrawPath = path.join(tmpDir, 'in.dng');
+      await fsp.writeFile(dcrawPath, sourceBuffer);
+    }
+    if (dcrawPath) {
+      const demosaiced = await decodeDngWithDcraw(dcrawPath);
+      if (demosaiced && Buffer.isBuffer(demosaiced.buffer) && demosaiced.buffer.length > 0) {
+        return demosaiced;
+      }
+    }
+  } finally {
+    if (tmpDir) await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+
+  const warnKey = String(originalName || sourcePath || 'buffer');
+  if (!warnedDngSources.has(warnKey)) {
+    if (warnedDngSources.size > 200) warnedDngSources.clear();
+    warnedDngSources.add(warnKey);
+    console.warn(`[proxy] Skipping DNG preview for "${path.basename(warnKey)}": no embedded JPEG preview or RAW demosaicer available.`);
+  }
+  return null;
+}
+
+function applySharpOrientationAndColor(pipeline, { orientation = null, hasExifOrientation = true } = {}) {
+  let out = pipeline;
+  if (hasExifOrientation || !orientation || orientation === 1) {
+    out = out.rotate();
+  } else {
+    switch (orientation) {
+      case 2:
+        out = out.flop();
+        break;
+      case 3:
+        out = out.rotate(180);
+        break;
+      case 4:
+        out = out.flip();
+        break;
+      case 5:
+        out = out.rotate(90).flop();
+        break;
+      case 6:
+        out = out.rotate(90);
+        break;
+      case 7:
+        out = out.rotate(270).flop();
+        break;
+      case 8:
+        out = out.rotate(270);
+        break;
+      default:
+        out = out.rotate();
+        break;
+    }
+  }
+  return out.toColorspace('srgb');
+}
+
+async function generateImageProxyWithSharp(
+  sourceInput,
+  maxPixelSize,
+  qualityPercent,
+  orientationOpts = { orientation: null, hasExifOrientation: true }
+) {
   if (!sharpModule) {
     throw makeFallbackError('sharp is not available on this server');
   }
-  const metadata = await sharpModule(sourcePath).metadata();
+  const metadata = await sharpModule(sourceInput).metadata();
   const longest = Math.max(metadata.width || 0, metadata.height || 0);
   let targetMax = maxPixelSize > 0 ? maxPixelSize : 1440;
   if (maxPixelSize <= 0) {
@@ -502,8 +654,7 @@ async function generateImageProxyWithSharp(sourcePath, maxPixelSize, qualityPerc
   }
 
   return sharpGate(() =>
-    sharpModule(sourcePath)
-      .rotate()
+    applySharpOrientationAndColor(sharpModule(sourceInput), orientationOpts)
       .resize({
         width: targetMax,
         height: targetMax,
@@ -663,46 +814,61 @@ async function generateServerSideProxy({
     }
   }
 
-  // Image proxy: try sharp first (fast libvips), then libheif (`heif-convert`) for iPhone HEIC/HEIF,
-  // then fallback to ffmpeg if sharp/libheif cannot decode container.
+  // Image proxy: for DNG RAW files, extract embedded JPEG preview (or dcraw) and NEVER fall back
+  // to raw sharp/libtiff or ffmpeg which decode raw Bayer planes as green images.
   const imgName = `${normMaster}.jpg`;
   const imgPath = path.join(proxiesDir, imgName);
   const imgTmp = `${imgPath}.tmp.jpg`;
 
   let imgBuf = null;
-  try {
-    imgBuf = await generateImageProxyWithSharp(sourcePath, maxPx, qualityPercent);
-  } catch (sharpErr) {
-    if (await hasHeifConvert()) {
-      const decodedHeic = await convertHeicFileToJpegBuffer(sourcePath, qualityPercent);
-      if (decodedHeic && decodedHeic.length > 0) {
-        if (sharpModule) {
-          imgBuf = await generateImageProxyWithSharp(decodedHeic, maxPx, qualityPercent).catch(
-            () => decodedHeic
-          );
-        } else {
-          imgBuf = decodedHeic;
+  if (await isDngSource({ sourcePath, originalName })) {
+    const dngPreview = await decodeDngToPreviewBuffer({ sourcePath, originalName });
+    if (!dngPreview || !dngPreview.buffer) {
+      throw makeFallbackError('DNG has no embedded JPEG preview and no RAW demosaicer available');
+    }
+    if (sharpModule) {
+      imgBuf = await generateImageProxyWithSharp(dngPreview.buffer, maxPx, qualityPercent, {
+        orientation: dngPreview.orientation,
+        hasExifOrientation: dngPreview.hasExifOrientation,
+      }).catch(() => dngPreview.buffer);
+    } else {
+      imgBuf = dngPreview.buffer;
+    }
+  } else {
+    try {
+      imgBuf = await generateImageProxyWithSharp(sourcePath, maxPx, qualityPercent);
+    } catch (sharpErr) {
+      if (await hasHeifConvert()) {
+        const decodedHeic = await convertHeicFileToJpegBuffer(sourcePath, qualityPercent);
+        if (decodedHeic && decodedHeic.length > 0) {
+          if (sharpModule) {
+            imgBuf = await generateImageProxyWithSharp(decodedHeic, maxPx, qualityPercent).catch(
+              () => decodedHeic
+            );
+          } else {
+            imgBuf = decodedHeic;
+          }
         }
       }
-    }
-    if (!imgBuf && (await hasFfmpeg())) {
-      const targetW = maxPx > 0 ? maxPx : 1440;
-      try {
-        await runFfmpeg([
-          '-y',
-          '-i', sourcePath,
-          '-frames:v', '1',
-          '-vf', `scale='min(${targetW},iw)':-2`,
-          '-q:v', '3',
-          imgTmp,
-        ], 30000);
-        imgBuf = await fsp.readFile(imgTmp);
-      } catch (ffErr) {
-        await fsp.unlink(imgTmp).catch(() => {});
-        throw makeFallbackError(ffErr.message || sharpErr.message);
+      if (!imgBuf && (await hasFfmpeg())) {
+        const targetW = maxPx > 0 ? maxPx : 1440;
+        try {
+          await runFfmpeg([
+            '-y',
+            '-i', sourcePath,
+            '-frames:v', '1',
+            '-vf', `scale='min(${targetW},iw)':-2`,
+            '-q:v', '3',
+            imgTmp,
+          ], 30000);
+          imgBuf = await fsp.readFile(imgTmp);
+        } catch (ffErr) {
+          await fsp.unlink(imgTmp).catch(() => {});
+          throw makeFallbackError(ffErr.message || sharpErr.message);
+        }
+      } else if (!imgBuf) {
+        throw makeFallbackError(sharpErr.message);
       }
-    } else if (!imgBuf) {
-      throw makeFallbackError(sharpErr.message);
     }
   }
 
@@ -729,6 +895,7 @@ async function generateServerSideProxy({
 async function generateGridThumbnail({
   sourcePath = null,
   sourceBuffer = null,
+  originalName = '',
   thumbsDir,
   masterHash,
   width = 360,
@@ -751,11 +918,13 @@ async function generateGridThumbnail({
     return thumbInFlight.get(outPath);
   }
 
-  const resizeWithSharp = async (sharpInput) => {
+  const resizeWithSharp = async (
+    sharpInput,
+    orientationOpts = { orientation: null, hasExifOrientation: true }
+  ) => {
     if (!sharpModule) return null;
     return thumbGate(() => {
-      const pipeline = sharpModule(sharpInput)
-        .rotate()
+      const pipeline = applySharpOrientationAndColor(sharpModule(sharpInput), orientationOpts)
         .resize({
           width: targetPx,
           height: targetPx,
@@ -774,7 +943,21 @@ async function generateGridThumbnail({
       await fsp.mkdir(thumbsDir, { recursive: true });
       let buf = null;
 
-      if (!isVideo && sharpModule) {
+      // 0. DNG RAW files: extract embedded JPEG preview (or dcraw) and NEVER pass raw DNG to sharp/libtiff or ffmpeg
+      const isDng = !isVideo && (await isDngSource({ sourcePath, sourceBuffer, originalName }));
+      if (isDng) {
+        const dngPreview = await decodeDngToPreviewBuffer({ sourcePath, sourceBuffer, originalName });
+        if (!dngPreview || !dngPreview.buffer) {
+          return null;
+        }
+        buf =
+          (await resizeWithSharp(dngPreview.buffer, {
+            orientation: dngPreview.orientation,
+            hasExifOrientation: dngPreview.hasExifOrientation,
+          }).catch(() => null)) || dngPreview.buffer;
+      }
+
+      if (!isDng && !isVideo && sharpModule) {
         try {
           buf = await resizeWithSharp(input);
         } catch {
@@ -783,7 +966,7 @@ async function generateGridThumbnail({
       }
 
       // 2. Native libheif (`heif-convert`) fallback for iPhone .HEIC/.HEIF proxies & masters (both local & S3!)
-      if (!buf && !isVideo && (await hasHeifConvert())) {
+      if (!isDng && !buf && !isVideo && (await hasHeifConvert())) {
         const decodedJpeg = Buffer.isBuffer(sourceBuffer) && sourceBuffer.length > 0
           ? await convertHeicBufferToJpegBuffer(sourceBuffer, 86)
           : sourcePath
@@ -795,7 +978,7 @@ async function generateGridThumbnail({
       }
 
       // 3. FFmpeg fallback for un-proxied videos and non-HEIC containers (TIFF/BMP/etc.)
-      if (!buf && sourcePath && typeof sourcePath === 'string' && (await hasFfmpeg())) {
+      if (!isDng && !buf && sourcePath && typeof sourcePath === 'string' && (await hasFfmpeg())) {
         const tryExtractFrame = async (seekSec) => {
           const args = ['-y'];
           if (seekSec) args.push('-ss', seekSec);
@@ -855,6 +1038,7 @@ async function generateGridThumbnail({
 async function generateBrowserSafePreview({
   sourcePath = null,
   sourceBuffer = null,
+  originalName = '',
   thumbsDir,
   masterHash,
   maxPixelSize = 1920,
@@ -878,7 +1062,27 @@ async function generateBrowserSafePreview({
       await fsp.mkdir(thumbsDir, { recursive: true });
       let buf = null;
 
-      if (await hasHeifConvert()) {
+      // DNG RAW files: extract embedded JPEG preview (or dcraw) and NEVER fall back to raw sharp/libtiff or ffmpeg
+      const isDng = await isDngSource({ sourcePath, sourceBuffer, originalName });
+      if (isDng) {
+        const dngPreview = await decodeDngToPreviewBuffer({ sourcePath, sourceBuffer, originalName });
+        if (!dngPreview || !dngPreview.buffer) {
+          return null;
+        }
+        buf = sharpModule
+          ? await sharpGate(() =>
+              applySharpOrientationAndColor(sharpModule(dngPreview.buffer), {
+                orientation: dngPreview.orientation,
+                hasExifOrientation: dngPreview.hasExifOrientation,
+              })
+                .resize({ width: maxPixelSize, height: maxPixelSize, fit: 'inside', withoutEnlargement: true })
+                .jpeg({ quality, mozjpeg: true })
+                .toBuffer()
+            ).catch(() => dngPreview.buffer)
+          : dngPreview.buffer;
+      }
+
+      if (!isDng && (await hasHeifConvert())) {
         const decoded = Buffer.isBuffer(sourceBuffer) && sourceBuffer.length > 0
           ? await convertHeicBufferToJpegBuffer(sourceBuffer, quality)
           : sourcePath
@@ -897,7 +1101,7 @@ async function generateBrowserSafePreview({
         }
       }
 
-      if (!buf && sharpModule) {
+      if (!isDng && !buf && sharpModule) {
         buf = await sharpGate(() =>
           sharpModule(input)
             .rotate()
@@ -907,7 +1111,7 @@ async function generateBrowserSafePreview({
         ).catch(() => null);
       }
 
-      if (!buf && sourcePath && typeof sourcePath === 'string' && (await hasFfmpeg())) {
+      if (!isDng && !buf && sourcePath && typeof sourcePath === 'string' && (await hasFfmpeg())) {
         await runFfmpeg(
           [
             '-y',
@@ -948,7 +1152,10 @@ async function generateBrowserSafePreview({
 module.exports = {
   isVideoFilename,
   isHeicFilename,
+  isDngFilename,
+  isDngSource,
   isNonBrowserImageFilename,
+  extractDngEmbeddedJpeg,
   resolveThumbCacheDir,
   configureProxyService,
   hasFfmpeg,

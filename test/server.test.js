@@ -4891,8 +4891,8 @@ test('51) HEIC/HEIF conversion capability, Docker libheif packages, browser-safe
   const webAppJs = await fsp.readFile(path.join(__dirname, '..', 'src', 'views', 'web', 'app.js'), 'utf8');
   const webIndexHtml = await fsp.readFile(path.join(__dirname, '..', 'src', 'views', 'web', 'index.html'), 'utf8');
   const webSwJs = await fsp.readFile(path.join(__dirname, '..', 'src', 'views', 'web', 'sw.js'), 'utf8');
-  assert.ok(webAppJs.includes("THUMB_DISK_CACHE_NAME = 'photohub-thumbs-v2'"));
-  assert.ok(webAppJs.includes("LEGACY_THUMB_DISK_CACHE_NAME = 'photohub-thumbs-v1'"));
+  assert.ok(webAppJs.includes("THUMB_DISK_CACHE_NAME = 'photohub-thumbs-v3'"));
+  assert.ok(webAppJs.includes("'photohub-thumbs-v1'") && webAppJs.includes("'photohub-thumbs-v2'"));
   assert.ok(webAppJs.includes('isNonBrowserImageContentType'));
   const appJsVer = /\/web\/app\.js\?v=(\d+)/.exec(webIndexHtml);
   const swVer = /photohub-shell-v(\d+)/.exec(webSwJs);
@@ -6515,4 +6515,226 @@ test('62) Capture-date resolution: EXIF > X-Photo-Date > filename > X-Created-At
   assert.ok(randomBody.savedPath.startsWith('2025/2025-03-10/'), `Expected 2025/2025-03-10/, got ${randomBody.savedPath}`);
   const savedStat = await fsp.stat(path.join(ctx.storageDir, randomBody.savedPath));
   assert.ok(savedStat.isFile());
+});
+
+test('63) DNG RAW embedded JPEG preview extraction (II/MM, SubIFD selection, CFA/SOF3 rejection, orientation, and preview-less safety)', async (t) => {
+  const sharp = require('sharp');
+  const {
+    extractDngEmbeddedJpeg,
+    isDngSource,
+  } = require('../src/services/dngPreviewService');
+
+  // Helper: build a synthetic TIFF/DNG binary in either little-endian ('II') or big-endian ('MM')
+  const buildSyntheticDng = ({
+    endian = 'II',
+    orientation = 6,
+    tinyThumbJpeg = null,
+    largePreviewJpeg = null,
+    cfaLosslessStrip = null,
+  }) => {
+    const le = endian === 'II';
+    const w16 = (buf, off, val) => (le ? buf.writeUInt16LE(val, off) : buf.writeUInt16BE(val, off));
+    const w32 = (buf, off, val) => (le ? buf.writeUInt32LE(val, off) : buf.writeUInt32BE(val, off));
+
+    const writeIfdBlock = (entries, nextOff = 0) => {
+      entries.sort((a, b) => a.tag - b.tag);
+      const buf = Buffer.alloc(2 + entries.length * 12 + 4, 0);
+      w16(buf, 0, entries.length);
+      entries.forEach((e, i) => {
+        const base = 2 + i * 12;
+        w16(buf, base, e.tag);
+        w16(buf, base + 2, e.type);
+        w32(buf, base + 4, e.count);
+        if (Buffer.isBuffer(e.raw4)) {
+          e.raw4.copy(buf, base + 8, 0, 4);
+        } else if (e.type === 3 && e.count === 1) {
+          w16(buf, base + 8, e.value);
+        } else {
+          w32(buf, base + 8, e.value);
+        }
+      });
+      w32(buf, 2 + entries.length * 12, nextOff);
+      return buf;
+    };
+
+    // Layout: [8-byte TIFF header][IFD0][SubIFD array if >1][SubIFD1][SubIFD2][data blobs...]
+    const subIfdSpecs = [];
+    if (largePreviewJpeg) subIfdSpecs.push({ kind: 'preview', data: largePreviewJpeg });
+    if (cfaLosslessStrip) subIfdSpecs.push({ kind: 'cfa', data: cfaLosslessStrip });
+
+    const ifd0EntriesCount =
+      2 + // DNGVersion (0xC612) + Orientation (0x0112)
+      (tinyThumbJpeg ? 3 : 0) + // Photometric + JPEGOffset + JPEGLength
+      (subIfdSpecs.length > 0 ? 1 : 0); // SubIFDs (0x014A)
+
+    const ifd0Off = 8;
+    const ifd0Size = 2 + ifd0EntriesCount * 12 + 4;
+    let cursor = ifd0Off + ifd0Size;
+
+    const subIfdArrayOff = subIfdSpecs.length > 1 ? cursor : 0;
+    if (subIfdSpecs.length > 1) cursor += subIfdSpecs.length * 4;
+
+    const subIfdOffsets = [];
+    for (const spec of subIfdSpecs) {
+      subIfdOffsets.push(cursor);
+      // Each SubIFD has 4 tags: Compression(0x0103), Photometric(0x0106), StripOffsets(0x0111), StripByteCounts(0x0117)
+      cursor += 2 + 4 * 12 + 4;
+    }
+
+    const tinyThumbOff = tinyThumbJpeg ? cursor : 0;
+    if (tinyThumbJpeg) cursor += tinyThumbJpeg.length;
+
+    const subDataOffsets = [];
+    for (const spec of subIfdSpecs) {
+      subDataOffsets.push(cursor);
+      cursor += spec.data.length;
+    }
+
+    const out = Buffer.alloc(cursor, 0);
+    out.write(endian, 0, 2, 'ascii');
+    w16(out, 2, 0x002a);
+    w32(out, 4, ifd0Off);
+
+    const ifd0Entries = [
+      { tag: 0xc612, type: 1, count: 4, raw4: Buffer.from([1, 4, 0, 0]) }, // DNGVersion 1.4.0.0
+      { tag: 0x0112, type: 3, count: 1, value: orientation }, // Orientation
+    ];
+    if (tinyThumbJpeg) {
+      ifd0Entries.push({ tag: 0x0106, type: 3, count: 1, value: 6 }); // YCbCr
+      ifd0Entries.push({ tag: 0x0201, type: 4, count: 1, value: tinyThumbOff });
+      ifd0Entries.push({ tag: 0x0202, type: 4, count: 1, value: tinyThumbJpeg.length });
+    }
+    if (subIfdSpecs.length === 1) {
+      ifd0Entries.push({ tag: 0x014a, type: 4, count: 1, value: subIfdOffsets[0] });
+    } else if (subIfdSpecs.length > 1) {
+      ifd0Entries.push({ tag: 0x014a, type: 4, count: subIfdSpecs.length, value: subIfdArrayOff });
+      subIfdOffsets.forEach((off, idx) => w32(out, subIfdArrayOff + idx * 4, off));
+    }
+    writeIfdBlock(ifd0Entries, 0).copy(out, ifd0Off);
+
+    subIfdSpecs.forEach((spec, idx) => {
+      const entries = [
+        { tag: 0x0103, type: 3, count: 1, value: 7 }, // JPEG compression
+        { tag: 0x0106, type: 3, count: 1, value: spec.kind === 'cfa' ? 32803 : 6 }, // CFA vs YCbCr
+        { tag: 0x0111, type: 4, count: 1, value: subDataOffsets[idx] },
+        { tag: 0x0117, type: 4, count: 1, value: spec.data.length },
+      ];
+      writeIfdBlock(entries, 0).copy(out, subIfdOffsets[idx]);
+      spec.data.copy(out, subDataOffsets[idx]);
+    });
+
+    if (tinyThumbJpeg) tinyThumbJpeg.copy(out, tinyThumbOff);
+    return out;
+  };
+
+  // Create distinct real JPEGs: tiny blue 24x16 thumbnail vs larger bright-red 120x60 preview
+  const tinyBlueJpeg = await sharp({
+    create: { width: 24, height: 16, channels: 3, background: { r: 20, g: 40, b: 230 } },
+  })
+    .jpeg({ quality: 80 })
+    .toBuffer();
+
+  const largeRedJpeg = await sharp({
+    create: { width: 120, height: 60, channels: 3, background: { r: 235, g: 30, b: 25 } },
+  })
+    .jpeg({ quality: 92 })
+    .toBuffer();
+
+  // Build a larger fake Lossless JPEG (SOF3 = 0xFF 0xC3) CFA raw strip to ensure it is strictly rejected
+  const cfaLosslessStrip = Buffer.concat([
+    Buffer.from([0xff, 0xd8, 0xff, 0xc3, 0x00, 0x0b, 0x0c, 0x00, 0x40, 0x00, 0x40, 0x01, 0x01, 0x11, 0x00]),
+    Buffer.alloc(largeRedJpeg.length + 4096, 0x55),
+    Buffer.from([0xff, 0xd9]),
+  ]);
+
+  // 1. Unit check (Little-Endian 'II' + Big-Endian 'MM'): picks larger red JPEG, ignores CFA strip, propagates Orientation=6
+  for (const endian of ['II', 'MM']) {
+    const dngBuf = buildSyntheticDng({
+      endian,
+      orientation: 6,
+      tinyThumbJpeg: tinyBlueJpeg,
+      largePreviewJpeg: largeRedJpeg,
+      cfaLosslessStrip,
+    });
+    assert.equal(await isDngSource({ sourceBuffer: dngBuf }), true, `DNG tag detected for ${endian}`);
+    const extracted = await extractDngEmbeddedJpeg({ sourceBuffer: dngBuf });
+    assert.ok(extracted && Buffer.isBuffer(extracted.buffer), `Expected extracted JPEG for ${endian}`);
+    assert.equal(extracted.buffer.equals(largeRedJpeg), true, `Must pick largest valid preview (red) over tiny thumb and CFA strip (${endian})`);
+    assert.equal(extracted.orientation, 6, `Orientation=6 must propagate from IFD0 (${endian})`);
+    assert.equal(extracted.hasExifOrientation, false);
+  }
+
+  // 2. Preview-less DNG (CFA strip only): extractDngEmbeddedJpeg returns null
+  const cfaOnlyDng = buildSyntheticDng({
+    endian: 'II',
+    orientation: 1,
+    tinyThumbJpeg: null,
+    largePreviewJpeg: null,
+    cfaLosslessStrip,
+  });
+  assert.equal(await extractDngEmbeddedJpeg({ sourceBuffer: cfaOnlyDng }), null);
+
+  // 3. End-to-end server test: upload valid DNG + preview-less DNG and test /preview?size=thumb and /preview
+  const ctx = await startTestServer({
+    apiKey: 'dng-test-key',
+    requireAuth: true,
+    rateLimitEnabled: false,
+  });
+  t.after(() => ctx.cleanup());
+  const headers = { 'X-API-Key': 'dng-test-key', 'X-Skip-Auto-Proxy': '1' };
+
+  const validDngBuf = buildSyntheticDng({
+    endian: 'II',
+    orientation: 6,
+    tinyThumbJpeg: tinyBlueJpeg,
+    largePreviewJpeg: largeRedJpeg,
+    cfaLosslessStrip,
+  });
+  const upValid = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'image/x-adobe-dng', 'X-File-Name': 'IMG_PRORAW_TEST.DNG' },
+    body: validDngBuf,
+  });
+  assert.equal(upValid.status, 200);
+  const validHash = (await upValid.json()).hash;
+
+  // 3a. Grid thumbnail (?size=thumb) renders bright-red rotated preview (60x120), NOT green!
+  const thumbRes = await ctx.request(`/api/photo/${validHash}/preview?size=thumb`, {
+    headers: { ...headers, Accept: 'image/webp,image/jpeg' },
+  });
+  assert.equal(thumbRes.status, 200);
+  assert.match(String(thumbRes.headers['content-type'] || ''), /^image\/(webp|jpeg)$/);
+  const thumbMeta = await sharp(thumbRes.buffer).metadata();
+  assert.equal(thumbMeta.width, 60, 'Orientation=6 must rotate 120x60 preview to 60x120');
+  assert.equal(thumbMeta.height, 120);
+  const thumbStats = await sharp(thumbRes.buffer).stats();
+  assert.ok(thumbStats.channels[0].mean > 180, `Red channel should be bright, got ${thumbStats.channels[0].mean}`);
+  assert.ok(thumbStats.channels[1].mean < 80, `Green channel must NOT dominate, got ${thumbStats.channels[1].mean}`);
+
+  // 3b. Full Lightbox preview (/preview) renders valid browser-safe JPEG matching red preview
+  const prevRes = await ctx.request(`/api/photo/${validHash}/preview`, { headers });
+  assert.equal(prevRes.status, 200);
+  assert.equal(prevRes.headers['content-type'], 'image/jpeg');
+  const prevStats = await sharp(prevRes.buffer).stats();
+  assert.ok(prevStats.channels[0].mean > 180, `Lightbox preview red channel should be bright, got ${prevStats.channels[0].mean}`);
+  assert.ok(prevStats.channels[1].mean < 80, `Lightbox preview green channel must NOT dominate, got ${prevStats.channels[1].mean}`);
+
+  // 4. Preview-less DNG safety: returns 422 (never raw DNG or green fallback) and caches nothing in thumb-cache
+  const upCfaOnly = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'image/x-adobe-dng', 'X-File-Name': 'IMG_CFA_ONLY.DNG' },
+    body: cfaOnlyDng,
+  });
+  assert.equal(upCfaOnly.status, 200);
+  const cfaHash = (await upCfaOnly.json()).hash;
+
+  const cfaThumbRes = await ctx.request(`/api/photo/${cfaHash}/preview?size=thumb`, { headers });
+  assert.equal(cfaThumbRes.status, 422, 'Preview-less DNG must not fall back to raw DNG or green libtiff output');
+  const thumbsDir = path.join(ctx.dataDir, 'thumb-cache', '_root_');
+  const cachedFiles = await fsp.readdir(thumbsDir).catch(() => []);
+  assert.equal(
+    cachedFiles.some((f) => f.startsWith(`${cfaHash}.`) || f.startsWith(`${cfaHash}_`)),
+    false,
+    'Preview-less DNG must not write any broken green image to thumb-cache'
+  );
 });

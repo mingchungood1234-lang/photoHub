@@ -116,8 +116,8 @@
   //   L1: Bounded RAM LRU ObjectURL cache (instant synchronous hits on re-renders)
   //   L2: Persistent Browser Cache Storage API (instant 1-3ms hits across reloads, zero server traffic)
   const MAX_THUMB_CACHE = 800;
-  const THUMB_DISK_CACHE_NAME = 'photohub-thumbs-v2';
-  const LEGACY_THUMB_DISK_CACHE_NAME = 'photohub-thumbs-v1';
+  const THUMB_DISK_CACHE_NAME = 'photohub-thumbs-v3';
+  const LEGACY_THUMB_DISK_CACHE_NAMES = ['photohub-thumbs-v1', 'photohub-thumbs-v2'];
   const MAX_THUMB_DISK_ENTRIES = 2500;
   const thumbUrlCache = new Map(); // hash -> objectURL
   const thumbInFlight = new Map(); // hash -> Promise<string|null>
@@ -1770,8 +1770,10 @@
       return Promise.resolve(null);
     }
     if (!thumbDiskCachePromise) {
-      // Flush legacy v1 cache once so any previously cached unreadable raw image/heic blobs are immediately cleared
-      window.caches.delete(LEGACY_THUMB_DISK_CACHE_NAME).catch(() => {});
+      // Flush legacy v1/v2 caches once so any previously cached unreadable HEIC or green DNG blobs are cleared
+      for (const legacyName of LEGACY_THUMB_DISK_CACHE_NAMES) {
+        window.caches.delete(legacyName).catch(() => {});
+      }
       thumbDiskCachePromise = window.caches
         .open(THUMB_DISK_CACHE_NAME)
         .catch(() => null);

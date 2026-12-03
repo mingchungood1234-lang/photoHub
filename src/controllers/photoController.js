@@ -27,6 +27,7 @@ const {
 } = require('../services/s3Service');
 const {
   isVideoFilename,
+  isDngFilename,
   isNonBrowserImageFilename,
   generateGridThumbnail,
   generateBrowserSafePreview,
@@ -851,6 +852,7 @@ function createPhotoController({ config }) {
           const generated = await generateBrowserSafePreview({
             sourcePath,
             sourceBuffer,
+            originalName: record.originalName || record.relativePath || '',
             thumbsDir,
             masterHash,
           });
@@ -940,6 +942,9 @@ function createPhotoController({ config }) {
             generated = await generateGridThumbnail({
               sourcePath,
               sourceBuffer,
+              originalName: usedProxy
+                ? (record.proxyRelativePath || '')
+                : (record.originalName || record.relativePath || ''),
               thumbsDir,
               masterHash,
               width: targetPx,
@@ -969,6 +974,7 @@ function createPhotoController({ config }) {
               generated = await generateGridThumbnail({
                 sourcePath: fallbackMasterPath,
                 sourceBuffer: fallbackMasterBuffer,
+                originalName: record.originalName || record.relativePath || '',
                 thumbsDir,
                 masterHash,
                 width: targetPx,
@@ -1070,6 +1076,7 @@ function createPhotoController({ config }) {
         }
 
         const masterIsNonBrowser = isNonBrowserImageFilename(record.originalName || record.relativePath);
+        const masterIsDng = isDngFilename(record.originalName || record.relativePath);
         if (record.storageType === 's3') {
           if (masterIsNonBrowser && isS3Configured(config.s3)) {
             const servedConverted = await tryServeBrowserSafePreview({
@@ -1081,6 +1088,12 @@ function createPhotoController({ config }) {
                 }).catch(() => null),
             });
             if (servedConverted) return undefined;
+            if (masterIsDng) {
+              return res.status(422).json({
+                success: false,
+                error: 'DNG preview unavailable (no embedded JPEG preview found)',
+              });
+            }
           }
           if (
             await serveS3Object(req, res, {
@@ -1106,6 +1119,12 @@ function createPhotoController({ config }) {
           if (masterIsNonBrowser) {
             const servedConverted = await tryServeBrowserSafePreview({ sourcePath: fullPath });
             if (servedConverted) return undefined;
+            if (masterIsDng) {
+              return res.status(422).json({
+                success: false,
+                error: 'DNG preview unavailable (no embedded JPEG preview found)',
+              });
+            }
           }
           return await streamImmutableFileFast(req, res, fullPath, {
             stat: masterStat,
