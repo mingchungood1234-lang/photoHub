@@ -45,9 +45,101 @@ enum class ServerMediaTypeFilter(val title: String) {
     ALL("All"),
     PHOTOS("Photos"),
     VIDEOS("Videos"),
+    MAP("Map"),
     FAVORITES("Favorites"),
     PROTECTED("Protected"),
     TRASH("Trash")
+}
+
+data class VisualMapCluster(
+    val id: String,
+    val label: String,
+    val lat: Double,
+    val lng: Double,
+    val minLat: Double,
+    val maxLat: Double,
+    val minLng: Double,
+    val maxLng: Double,
+    val coverHash: String,
+    val photos: List<ServerPhoto>
+) {
+    val count: Int get() = photos.size
+    val spread: Double get() = maxOf(kotlin.math.abs(maxLat - minLat), kotlin.math.abs(maxLng - minLng))
+}
+
+object PhotoMapClusterBuilder {
+    fun build(photos: List<ServerPhoto>, zoom: Double): List<VisualMapCluster> {
+        if (photos.isEmpty()) return emptyList()
+        val safeZoom = zoom.toInt().coerceIn(1, 19)
+        val worldSize = 256.0 * Math.pow(2.0, safeZoom.toDouble())
+        val cellPx = when {
+            safeZoom >= 16 -> 44.0
+            safeZoom >= 12 -> 56.0
+            else -> 64.0
+        }
+
+        class Bucket(
+            val id: String,
+            var latSum: Double = 0.0,
+            var lngSum: Double = 0.0,
+            var minLat: Double,
+            var maxLat: Double,
+            var minLng: Double,
+            var maxLng: Double,
+            val coverHash: String,
+            val label: String,
+            val items: MutableList<ServerPhoto> = mutableListOf()
+        )
+
+        val buckets = LinkedHashMap<String, Bucket>()
+        for (p in photos) {
+            val lat = p.gpsLat ?: continue
+            val lng = p.gpsLng ?: continue
+            if (!lat.isFinite() || !lng.isFinite()) continue
+            val cLat = lat.coerceIn(-85.0511, 85.0511)
+            val latRad = Math.toRadians(cLat)
+            val x = ((lng + 180.0) / 360.0) * worldSize
+            val y = ((1.0 - kotlin.math.ln(kotlin.math.tan(latRad) + 1.0 / kotlin.math.cos(latRad)) / Math.PI) / 2.0) * worldSize
+            val bx = kotlin.math.floor(x / cellPx).toInt()
+            val by = kotlin.math.floor(y / cellPx).toInt()
+            val key = "$safeZoom:$bx:$by"
+            val b = buckets.getOrPut(key) {
+                Bucket(
+                    id = key,
+                    minLat = lat,
+                    maxLat = lat,
+                    minLng = lng,
+                    maxLng = lng,
+                    coverHash = p.hash,
+                    label = p.locationLabel?.takeIf { it.isNotBlank() }
+                        ?: String.format(Locale.US, "%.3f, %.3f", lat, lng)
+                )
+            }
+            b.latSum += lat
+            b.lngSum += lng
+            if (lat < b.minLat) b.minLat = lat
+            if (lat > b.maxLat) b.maxLat = lat
+            if (lng < b.minLng) b.minLng = lng
+            if (lng > b.maxLng) b.maxLng = lng
+            b.items.add(p)
+        }
+
+        return buckets.values.map { b ->
+            val n = b.items.size.toDouble()
+            VisualMapCluster(
+                id = b.id,
+                label = b.label,
+                lat = b.latSum / n,
+                lng = b.lngSum / n,
+                minLat = b.minLat,
+                maxLat = b.maxLat,
+                minLng = b.minLng,
+                maxLng = b.maxLng,
+                coverHash = b.coverHash,
+                photos = b.items
+            )
+        }
+    }
 }
 
 enum class ServerTimelineGrouping(val title: String, val shortLabel: String) {
@@ -128,6 +220,7 @@ object ServerTimelineBuilder {
                 ServerMediaTypeFilter.ALL -> true
                 ServerMediaTypeFilter.PHOTOS -> !photo.isVideo
                 ServerMediaTypeFilter.VIDEOS -> photo.isVideo
+                ServerMediaTypeFilter.MAP -> true
                 ServerMediaTypeFilter.FAVORITES -> photo.isFavorited
                 ServerMediaTypeFilter.PROTECTED ->
                     photo.isProtectedOriginal || locallyProtectedHashes.contains(photo.hash.lowercase(Locale.ROOT))
@@ -1002,7 +1095,13 @@ data class ServerGalleryUiState(
     val isResolvingPick: Boolean = false,
     val pickStatusText: String = "Preparing original…",
     val pickerErrorMessage: String? = null,
-    val shareFileReady: File? = null
+    val shareFileReady: File? = null,
+    val mapData: PhotoMapResponse? = null,
+    val isLoadingMap: Boolean = false,
+    val isRescanningGps: Boolean = false,
+    val selectedMapCluster: VisualMapCluster? = null,
+    val mapFocusPhoto: ServerPhoto? = null,
+    val mapStyle: String = "street"
 ) {
     val isViewingTrash: Boolean get() = mediaTypeFilter == ServerMediaTypeFilter.TRASH
     val activeSourcePhotos: List<ServerPhoto> get() = if (isViewingTrash) trashPhotos else photos
@@ -2676,5 +2775,60 @@ class ServerGalleryViewModel(application: Application) : AndroidViewModel(applic
                 }
             }
         }
+    }
+
+    fun loadPhotoMap(rescan: Boolean = false) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isLoadingMap = !rescan,
+                    isRescanningGps = rescan,
+                    errorMessage = null
+                )
+            }
+            try {
+                val resp = PhotoHubApiClient(context, settings).fetchPhotoMap(rescan = rescan)
+                _uiState.update {
+                    it.copy(
+                        mapData = resp,
+                        isLoadingMap = false,
+                        isRescanningGps = false
+                    )
+                }
+            } catch (err: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isLoadingMap = false,
+                        isRescanningGps = false,
+                        errorMessage = err.localizedMessage ?: "Failed to load Photo Map"
+                    )
+                }
+            }
+        }
+    }
+
+    fun selectMapCluster(cluster: VisualMapCluster?) {
+        _uiState.update { it.copy(selectedMapCluster = cluster) }
+    }
+
+    fun setMapStyle(style: String) {
+        _uiState.update { it.copy(mapStyle = style) }
+    }
+
+    fun focusPhotoOnMap(photo: ServerPhoto) {
+        closePhotoDetail()
+        _uiState.update {
+            it.copy(
+                mediaTypeFilter = ServerMediaTypeFilter.MAP,
+                mapFocusPhoto = photo
+            )
+        }
+        if (_uiState.value.mapData == null) {
+            loadPhotoMap(rescan = false)
+        }
+    }
+
+    fun clearMapFocus() {
+        _uiState.update { it.copy(mapFocusPhoto = null) }
     }
 }

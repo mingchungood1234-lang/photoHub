@@ -88,6 +88,9 @@ struct ServerPhoto: Codable, Identifiable, Hashable, Sendable {
     var deletedAt: String? = nil
     var daysRemaining: Int? = nil
     var cameraModel: String? = nil
+    var gpsLat: Double? = nil
+    var gpsLng: Double? = nil
+    var locationLabel: String? = nil
 
     var id: String { hash }
 
@@ -492,6 +495,25 @@ private final class TaskUploadProgressDelegate: NSObject, URLSessionTaskDelegate
 private struct GenerateProxyResponse: Decodable {
     let success: Bool
     let photo: ServerPhoto?
+}
+
+struct PhotoMapCluster: Codable, Identifiable, Equatable, Sendable {
+    let id: String
+    let label: String
+    let lat: Double
+    let lng: Double
+    let count: Int
+    let coverHash: String?
+    let hashes: [String]
+    let latestDate: String?
+}
+
+struct PhotoMapResponse: Codable, Sendable {
+    let success: Bool
+    let geoTaggedCount: Int
+    let remainingToScan: Int?
+    let clusters: [PhotoMapCluster]
+    let photos: [ServerPhoto]
 }
 
 final class PhotoHubAPIClient {
@@ -3129,6 +3151,18 @@ final class PhotoHubAPIClient {
 
         let (data, response) = try await pooledSession.upload(for: request, fromFile: videoProxyURL)
         try validateHTTP(response: response, data: data)
+    }
+
+    func fetchPhotoMap(rescan: Bool = false) async throws -> PhotoMapResponse {
+        let path = rescan ? "/api/photos/map?rescan=1" : "/api/photos/map"
+        let url = try makeURL(path)
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = rescan ? 60 : 25
+        applyAuth(to: &request)
+        let (data, response) = try await pooledSession.data(for: request)
+        try validateHTTP(response: response, data: data)
+        return try JSONDecoder().decode(PhotoMapResponse.self, from: data)
     }
 
     private struct ServerErrorPayload: Decodable {

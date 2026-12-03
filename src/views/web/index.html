@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/web/styles.css?v=22" />
+  <link rel="stylesheet" href="/web/styles.css?v=23" />
 </head>
 <body>
   <!-- Animated Sunny Boot Splash Screen -->
@@ -430,6 +430,16 @@
           <div id="leafletMapCanvas" class="real-map-canvas hidden"></div>
           <div id="googleMapCanvas" class="real-map-canvas hidden"></div>
           <div id="mapPinHoverCard" class="map-pin-hover-card hidden" aria-hidden="true"></div>
+          <div id="mapClusterSheet" class="map-cluster-sheet hidden" role="dialog" aria-label="Location photos">
+            <div class="map-cluster-sheet-head">
+              <strong id="mapClusterSheetTitle">📍 Location</strong>
+              <div class="map-cluster-sheet-actions">
+                <button type="button" class="btn-soft btn-xs" id="mapClusterFilterGridBtn">Filter Grid Below</button>
+                <button type="button" class="map-cluster-close-btn" id="mapClusterCloseBtn" aria-label="Close location sheet">×</button>
+              </div>
+            </div>
+            <div id="mapClusterGrid" class="map-cluster-grid"></div>
+          </div>
           <div id="mapLoadingOverlay" class="map-loading-overlay hidden">
             <div class="inline-spinner"></div>
             <span id="mapLoadingText">Loading map…</span>
@@ -815,6 +825,6 @@
     </div>
   </footer>
 
-  <script src="/web/app.js?v=22" defer></script>
+  <script src="/web/app.js?v=23" defer></script>
 </body>
 </html>

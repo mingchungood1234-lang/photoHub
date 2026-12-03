@@ -190,7 +190,10 @@ data class ServerPhoto(
     val isFavorite: Boolean? = null,
     val deletedAt: String? = null,
     val daysRemaining: Int? = null,
-    val cameraModel: String? = null
+    val cameraModel: String? = null,
+    val gpsLat: Double? = null,
+    val gpsLng: Double? = null,
+    val locationLabel: String? = null
 ) {
     val isProtectedOriginal: Boolean
         get() = keepOriginalOnDevice == true
@@ -235,6 +238,9 @@ data class ServerPhoto(
         if (deletedAt != null) put("deletedAt", deletedAt)
         if (daysRemaining != null) put("daysRemaining", daysRemaining)
         if (cameraModel != null) put("cameraModel", cameraModel)
+        if (gpsLat != null) put("gpsLat", gpsLat)
+        if (gpsLng != null) put("gpsLng", gpsLng)
+        if (locationLabel != null) put("locationLabel", locationLabel)
     }
 
     companion object {
@@ -258,7 +264,10 @@ data class ServerPhoto(
             isFavorite = if (obj.has("isFavorite") && !obj.isNull("isFavorite")) obj.optBoolean("isFavorite") else null,
             deletedAt = obj.optString("deletedAt", "").takeIf { it.isNotBlank() && !obj.isNull("deletedAt") },
             daysRemaining = if (obj.has("daysRemaining") && !obj.isNull("daysRemaining")) obj.optInt("daysRemaining") else null,
-            cameraModel = obj.optString("cameraModel", "").takeIf { it.isNotBlank() && !obj.isNull("cameraModel") }
+            cameraModel = obj.optString("cameraModel", "").takeIf { it.isNotBlank() && !obj.isNull("cameraModel") },
+            gpsLat = if (obj.has("gpsLat") && !obj.isNull("gpsLat")) obj.optDouble("gpsLat").takeIf { it.isFinite() } else null,
+            gpsLng = if (obj.has("gpsLng") && !obj.isNull("gpsLng")) obj.optDouble("gpsLng").takeIf { it.isFinite() } else null,
+            locationLabel = obj.optString("locationLabel", "").takeIf { it.isNotBlank() && !obj.isNull("locationLabel") }
         )
 
         fun listFromJsonArray(arr: JSONArray?): List<ServerPhoto> {
@@ -476,5 +485,95 @@ data class StagedCleanupItem(
             savedBytes = obj.optLong("savedBytes", 0L),
             verifiedAtMs = obj.optLong("verifiedAtMs", System.currentTimeMillis())
         )
+    }
+}
+
+data class PhotoMapCluster(
+    val id: String,
+    val label: String,
+    val lat: Double,
+    val lng: Double,
+    val count: Int,
+    val coverHash: String?,
+    val hashes: List<String>,
+    val latestDate: String?
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): PhotoMapCluster {
+            val hashArr = obj.optJSONArray("hashes")
+            val hashes = mutableListOf<String>()
+            if (hashArr != null) {
+                for (i in 0 until hashArr.length()) {
+                    val h = hashArr.optString(i).trim()
+                    if (h.isNotEmpty()) hashes.add(h)
+                }
+            }
+            return PhotoMapCluster(
+                id = obj.optString("id"),
+                label = obj.optString("label", "Location"),
+                lat = obj.optDouble("lat", 0.0),
+                lng = obj.optDouble("lng", 0.0),
+                count = obj.optInt("count", hashes.size),
+                coverHash = obj.optString("coverHash", "").takeIf { it.isNotBlank() && !obj.isNull("coverHash") },
+                hashes = hashes,
+                latestDate = obj.optString("latestDate", "").takeIf { it.isNotBlank() && !obj.isNull("latestDate") }
+            )
+        }
+    }
+}
+
+data class PhotoMapConfig(
+    val streetStyleUrl: String = DEFAULT_LIBERTY_STYLE,
+    val brightStyleUrl: String = DEFAULT_BRIGHT_STYLE,
+    val positronStyleUrl: String = DEFAULT_POSITRON_STYLE
+) {
+    fun styleUrlFor(styleKey: String): String = when (styleKey.lowercase()) {
+        "bright" -> brightStyleUrl
+        "positron", "clean" -> positronStyleUrl
+        else -> streetStyleUrl
+    }
+
+    companion object {
+        const val DEFAULT_LIBERTY_STYLE = "https://tiles.openfreemap.org/styles/liberty"
+        const val DEFAULT_BRIGHT_STYLE = "https://tiles.openfreemap.org/styles/bright"
+        const val DEFAULT_POSITRON_STYLE = "https://tiles.openfreemap.org/styles/positron"
+
+        fun fromJson(obj: JSONObject?): PhotoMapConfig {
+            if (obj == null) return PhotoMapConfig()
+            val styles = obj.optJSONObject("openFreeMapStyles")
+                ?: obj.optJSONObject("openFreeMap")?.optJSONObject("styles")
+            return PhotoMapConfig(
+                streetStyleUrl = styles?.optString("street")?.takeIf { it.isNotBlank() } ?: DEFAULT_LIBERTY_STYLE,
+                brightStyleUrl = styles?.optString("bright")?.takeIf { it.isNotBlank() } ?: DEFAULT_BRIGHT_STYLE,
+                positronStyleUrl = styles?.optString("positron")?.takeIf { it.isNotBlank() } ?: DEFAULT_POSITRON_STYLE
+            )
+        }
+    }
+}
+
+data class PhotoMapResponse(
+    val geoTaggedCount: Int = 0,
+    val remainingToScan: Int = 0,
+    val clusters: List<PhotoMapCluster> = emptyList(),
+    val photos: List<ServerPhoto> = emptyList(),
+    val mapConfig: PhotoMapConfig = PhotoMapConfig()
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): PhotoMapResponse {
+            val clustersArr = obj.optJSONArray("clusters")
+            val clusters = mutableListOf<PhotoMapCluster>()
+            if (clustersArr != null) {
+                for (i in 0 until clustersArr.length()) {
+                    clustersArr.optJSONObject(i)?.let { clusters.add(PhotoMapCluster.fromJson(it)) }
+                }
+            }
+            return PhotoMapResponse(
+                geoTaggedCount = obj.optInt("geoTaggedCount", 0),
+                remainingToScan = obj.optInt("remainingToScan", 0),
+                clusters = clusters,
+                photos = ServerPhoto.listFromJsonArray(obj.optJSONArray("photos")),
+                mapConfig = PhotoMapConfig.fromJson(obj.optJSONObject("mapConfig"))
+            )
+        }
     }
 }

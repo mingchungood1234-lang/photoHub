@@ -4123,10 +4123,147 @@
     }
   }
 
+  let mapHoverHideTimer = null;
+  let activeMapClusterSheetData = null;
+
+  function canUseDesktopMapHover() {
+    return Boolean(window.matchMedia && window.matchMedia('(hover: hover)').matches);
+  }
+
+  function cancelHideMapPinHoverCard() {
+    if (mapHoverHideTimer) {
+      clearTimeout(mapHoverHideTimer);
+      mapHoverHideTimer = null;
+    }
+  }
+
+  function scheduleHideMapPinHoverCard() {
+    cancelHideMapPinHoverCard();
+    mapHoverHideTimer = setTimeout(() => {
+      hideMapPinHoverCard();
+    }, 180);
+  }
+
+  function openPhotoFromMapContext(photosList, targetHash) {
+    const list = Array.isArray(photosList) && photosList.length > 0 ? photosList : getActiveMapPhotos();
+    if (!list.length) return;
+    state.visibleFlatPhotos = list.slice();
+    const norm = String(targetHash || '').toLowerCase();
+    const idx = list.findIndex((p) => String(p.hash || '').toLowerCase() === norm);
+    openLightbox(idx >= 0 ? idx : 0);
+  }
+
+  async function jumpFromLightboxToPhotoMap(photo) {
+    if (!photo || typeof photo.gpsLat !== 'number' || typeof photo.gpsLng !== 'number') return;
+    closeLightbox();
+    state.filter = 'map';
+    document.querySelectorAll('#filterPills .f-pill').forEach((b) => {
+      b.classList.toggle('is-active', b.dataset.filter === 'map');
+    });
+    if ($('mapViewSection')) $('mapViewSection').classList.remove('hidden');
+    if ($('albumsViewSection')) $('albumsViewSection').classList.add('hidden');
+    if (!state.mapData || !Array.isArray(state.mapData.photos) || state.mapData.photos.length === 0) {
+      await loadPhotoMap({ rescan: false });
+    }
+    const targetHash = String(photo.hash || '').toLowerCase();
+    state.selectedMapClusterId = null;
+    state.selectedMapFilter = {
+      id: `photo:${targetHash}`,
+      label: photo.locationLabel || `${photo.gpsLat.toFixed(4)}, ${photo.gpsLng.toFixed(4)}`,
+      lat: photo.gpsLat,
+      lng: photo.gpsLng,
+      count: 1,
+      hashes: new Set([targetHash]),
+    };
+    updateMapSelectedHeader();
+    renderMapPlacePills();
+    renderGallery();
+    focusMapOnLatLng(photo.gpsLat, photo.gpsLng, 15);
+    setTimeout(() => renderMapMarkers(), 220);
+    const mapSection = $('mapViewSection');
+    if (mapSection && mapSection.scrollIntoView) {
+      mapSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }
+
+  function closeMapClusterSheet() {
+    activeMapClusterSheetData = null;
+    const sheet = $('mapClusterSheet');
+    if (sheet) sheet.classList.add('hidden');
+  }
+
+  function openMapClusterSheet(cluster) {
+    const sheet = $('mapClusterSheet');
+    const titleEl = $('mapClusterSheetTitle');
+    const gridEl = $('mapClusterGrid');
+    if (!sheet || !gridEl || !cluster) return;
+    hideMapPinHoverCard();
+    activeMapClusterSheetData = cluster;
+
+    const photos = Array.isArray(cluster.photos) ? cluster.photos : [];
+    const count = cluster.count || photos.length;
+    if (titleEl) {
+      titleEl.textContent = `📍 ${cluster.label || 'Location'} · ${count} ${count === 1 ? 'item' : 'items'}`;
+    }
+
+    gridEl.innerHTML = '';
+    const frag = document.createDocumentFragment();
+    for (const p of photos) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'map-cluster-tile';
+      btn.title = p.originalName || p.photoDate || '';
+
+      const img = document.createElement('img');
+      img.alt = p.originalName || '';
+      img.loading = 'lazy';
+      const cached = thumbUrlCache.get(p.hash);
+      if (cached) {
+        img.src = cached;
+      } else {
+        fetchThumbUrl(p.hash).then((url) => {
+          if (url && img.isConnected) img.src = url;
+        });
+      }
+      btn.appendChild(img);
+
+      if (isVideoItem(p)) {
+        const vidBadge = document.createElement('span');
+        vidBadge.className = 'map-cluster-badge';
+        vidBadge.textContent = '▶';
+        btn.appendChild(vidBadge);
+      }
+      if (p.isFavorite) {
+        const favBadge = document.createElement('span');
+        favBadge.className = 'map-cluster-fav';
+        favBadge.textContent = '♥';
+        btn.appendChild(favBadge);
+      }
+
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openPhotoFromMapContext(photos, p.hash);
+      });
+      frag.appendChild(btn);
+    }
+    gridEl.appendChild(frag);
+    sheet.classList.remove('hidden');
+  }
+
   function showMapPinHoverCard(cluster) {
+    if (!canUseDesktopMapHover()) return;
     const card = $('mapPinHoverCard');
     if (!card || !cluster) return;
-    const samplePhotos = Array.isArray(cluster.photos) ? cluster.photos.slice(0, 4) : [];
+    cancelHideMapPinHoverCard();
+
+    if (!card.dataset.hoverBound) {
+      card.dataset.hoverBound = '1';
+      card.addEventListener('mouseenter', cancelHideMapPinHoverCard);
+      card.addEventListener('mouseleave', scheduleHideMapPinHoverCard);
+    }
+
+    const allPhotos = Array.isArray(cluster.photos) ? cluster.photos : [];
+    const samplePhotos = allPhotos.slice(0, 4);
     const label = cluster.label || 'Photo location';
     const count = cluster.count || samplePhotos.length || 1;
     card.innerHTML = '';
@@ -4138,13 +4275,20 @@
 
     const sub = document.createElement('div');
     sub.className = 'map-pin-hover-sub';
-    sub.textContent = `${count} photo${count === 1 ? '' : 's'} · Click pin to filter`;
+    sub.textContent =
+      count === 1
+        ? '1 item · Click to open'
+        : `${count} items · Click any photo or pin`;
     card.appendChild(sub);
 
     if (samplePhotos.length > 0) {
       const grid = document.createElement('div');
       grid.className = 'map-pin-hover-thumbs';
       for (const p of samplePhotos) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'map-pin-hover-thumb-btn';
+        btn.title = p.originalName || 'Open photo';
         const img = document.createElement('img');
         img.alt = p.originalName || '';
         img.loading = 'lazy';
@@ -4156,7 +4300,13 @@
             if (url && img.isConnected) img.src = url;
           });
         }
-        grid.appendChild(img);
+        btn.appendChild(img);
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          hideMapPinHoverCard();
+          openPhotoFromMapContext(allPhotos, p.hash);
+        });
+        grid.appendChild(btn);
       }
       card.appendChild(grid);
     }
@@ -4164,6 +4314,7 @@
   }
 
   function hideMapPinHoverCard() {
+    cancelHideMapPinHoverCard();
     const card = $('mapPinHoverCard');
     if (card) card.classList.add('hidden');
   }
@@ -4330,22 +4481,24 @@
       Math.abs(cluster.maxLat - cluster.minLat),
       Math.abs(cluster.maxLng - cluster.minLng)
     );
-    const sameAlreadySelected =
-      state.selectedMapFilter && state.selectedMapFilter.id === cluster.id;
 
-    // Clicking an already-selected single photo pin opens it directly in Lightbox
-    if (sameAlreadySelected && cluster.count === 1) {
-      const targetHash = String(cluster.coverHash || '').toLowerCase();
-      const idx = state.visibleFlatPhotos.findIndex(
-        (p) => String(p.hash || '').toLowerCase() === targetHash
-      );
-      if (idx >= 0) {
-        openLightbox(idx);
-        return;
-      }
+    // 1. Single-photo pin: immediately open in Lightbox on the FIRST click!
+    if (cluster.count === 1) {
+      hideMapPinHoverCard();
+      const targetHash = String(cluster.coverHash || (cluster.photos && cluster.photos[0] && cluster.photos[0].hash) || '').toLowerCase();
+      const activePhotos = getActiveMapPhotos();
+      openPhotoFromMapContext(activePhotos.length > 0 ? activePhotos : cluster.photos, targetHash);
+      return;
     }
 
-    // Select the cluster's photos in the timeline grid below
+    // 2. Multi-photo pin: if zoomed out AND spread out, zoom in smoothly to split into finer pins
+    if (currentZoom < 14 && spread > 0.002) {
+      closeMapClusterSheet();
+      fitMapToCoords(cluster.photos);
+      return;
+    }
+
+    // 3. Zoomed in (or tightly co-located): open the floating cluster media sheet directly over the map
     state.selectedMapClusterId = null;
     state.selectedMapFilter = {
       id: cluster.id,
@@ -4355,17 +4508,9 @@
       count: cluster.count,
       hashes: new Set(cluster.hashes.map((h) => String(h).toLowerCase())),
     };
-
-    // If zoomed out on a multi-photo cluster with real geographic spread, zoom in to split pins
-    if (cluster.count > 1 && currentZoom < 14 && spread > 0.002) {
-      fitMapToCoords(cluster.photos);
-    } else if (currentZoom < 12) {
-      focusMapOnLatLng(cluster.lat, cluster.lng, Math.max(currentZoom + 3, 12));
-    }
-
+    openMapClusterSheet(cluster);
     updateMapSelectedHeader();
     renderMapPlacePills();
-    renderGallery();
     renderMapMarkers();
   }
 
@@ -4436,8 +4581,11 @@
           );
           const wrap = createPinDomNode(this.cluster, isActive);
           wrap.style.position = 'absolute';
+          wrap.addEventListener('mouseenter', () => showMapPinHoverCard(this.cluster));
+          wrap.addEventListener('mouseleave', scheduleHideMapPinHoverCard);
           wrap.addEventListener('click', (e) => {
             e.stopPropagation();
+            hideMapPinHoverCard();
             handleVisualPinClick(this.cluster, mapRuntime.googleMap.getZoom() || 2);
           });
           this.el = wrap;
@@ -4480,7 +4628,7 @@
         );
         const pinNode = createPinDomNode(c, isActive);
         pinNode.addEventListener('mouseenter', () => showMapPinHoverCard(c));
-        pinNode.addEventListener('mouseleave', hideMapPinHoverCard);
+        pinNode.addEventListener('mouseleave', scheduleHideMapPinHoverCard);
         pinNode.addEventListener('click', (e) => {
           e.stopPropagation();
           hideMapPinHoverCard();
@@ -4517,8 +4665,11 @@
         const rootEl = marker.getElement();
         if (rootEl) {
           const pinNode = createPinDomNode(c, isActive);
+          pinNode.addEventListener('mouseenter', () => showMapPinHoverCard(c));
+          pinNode.addEventListener('mouseleave', scheduleHideMapPinHoverCard);
           pinNode.addEventListener('click', (e) => {
             e.stopPropagation();
+            hideMapPinHoverCard();
             handleVisualPinClick(c, mapRuntime.leafletMap.getZoom() || 2);
           });
           rootEl.appendChild(pinNode);
@@ -5054,6 +5205,14 @@
         typeof photo.gpsLng === 'number'
       ) {
         dd.appendChild(document.createElement('br'));
+        const showOnMapBtn = document.createElement('button');
+        showOnMapBtn.type = 'button';
+        showOnMapBtn.className = 'lb-show-on-map-btn';
+        showOnMapBtn.textContent = '📍 Show on Photo Map';
+        showOnMapBtn.addEventListener('click', () => {
+          jumpFromLightboxToPhotoMap(photo);
+        });
+        dd.appendChild(showOnMapBtn);
         const mapLink = document.createElement('a');
         mapLink.className = 'lb-maps-link';
         mapLink.href = getGoogleMapsLink(photo.gpsLat, photo.gpsLng);
@@ -6973,6 +7132,7 @@
       loadPhotoMap({ rescan: true });
     });
     $('mapFitBoundsBtn').addEventListener('click', () => {
+      closeMapClusterSheet();
       state.selectedMapClusterId = null;
       state.selectedMapFilter = null;
       updateMapSelectedHeader();
@@ -6982,6 +7142,7 @@
       renderGallery();
     });
     $('mapClearPlaceBtn').addEventListener('click', () => {
+      closeMapClusterSheet();
       state.selectedMapClusterId = null;
       state.selectedMapFilter = null;
       updateMapSelectedHeader();
@@ -6990,6 +7151,46 @@
       renderMapMarkers();
       renderGallery();
     });
+    if ($('mapClusterCloseBtn')) {
+      $('mapClusterCloseBtn').addEventListener('click', closeMapClusterSheet);
+    }
+    if ($('mapClusterFilterGridBtn')) {
+      $('mapClusterFilterGridBtn').addEventListener('click', () => {
+        if (!activeMapClusterSheetData) return;
+        const c = activeMapClusterSheetData;
+        state.selectedMapClusterId = null;
+        state.selectedMapFilter = {
+          id: c.id,
+          label: c.label,
+          lat: c.lat,
+          lng: c.lng,
+          count: c.count,
+          hashes: new Set((c.hashes || []).map((h) => String(h).toLowerCase())),
+        };
+        updateMapSelectedHeader();
+        renderMapPlacePills();
+        renderGallery();
+        closeMapClusterSheet();
+        const timeline = $('galleryTimeline');
+        if (timeline && timeline.scrollIntoView) {
+          timeline.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      });
+    }
+    if ($('photoMapStage')) {
+      $('photoMapStage').addEventListener('click', (e) => {
+        const target = e.target;
+        if (
+          target &&
+          target.closest &&
+          !target.closest('#mapClusterSheet') &&
+          !target.closest('.photo-map-pin') &&
+          !target.closest('#mapPinHoverCard')
+        ) {
+          closeMapClusterSheet();
+        }
+      });
+    }
 
     // Cleanup studio controls
     $('cleanupBtn').addEventListener('click', () => openCleanupModal(true));
@@ -7195,7 +7396,12 @@
         if (e.key === 'Escape') closeLoginModal();
         return;
       }
-      if ($('lightbox').classList.contains('hidden')) return;
+      if ($('lightbox').classList.contains('hidden')) {
+        if (e.key === 'Escape' && $('mapClusterSheet') && !$('mapClusterSheet').classList.contains('hidden')) {
+          closeMapClusterSheet();
+        }
+        return;
+      }
       const tag = e.target && e.target.tagName ? e.target.tagName.toUpperCase() : '';
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable)) {
         return;

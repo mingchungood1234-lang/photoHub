@@ -83,6 +83,7 @@ fun ServerPhotoDetailDialog(
     onCreateShareLink: (title: String, expiresInHours: Int, passcode: String) -> Unit,
     onClearShareLink: () -> Unit,
     onToggleProtection: (Boolean) -> Unit,
+    onViewOnMap: ((ServerPhoto) -> Unit)? = null,
     onShareFileConsumed: (File) -> Unit
 ) {
     val context = LocalContext.current
@@ -171,12 +172,31 @@ fun ServerPhotoDetailDialog(
                     photo.cameraModel?.takeIf { it.isNotBlank() }?.let { cam ->
                         InfoDetailRow("Camera", cam)
                     }
+                    if (photo.gpsLat != null && photo.gpsLng != null) {
+                        val placeStr = photo.locationLabel?.takeIf { it.isNotBlank() }
+                            ?: String.format(java.util.Locale.US, "%.4f, %.4f", photo.gpsLat, photo.gpsLng)
+                        InfoDetailRow("Place", placeStr)
+                    }
                     InfoDetailRow("Integrity", "SHA-256 Verified (${photo.hash.take(12)}…)")
                     if (isTrashed && photo.daysRemaining != null) {
                         InfoDetailRow("Trash Retention", "${photo.daysRemaining} day(s) remaining")
                     }
                 }
             },
+            dismissButton = if (photo.gpsLat != null && photo.gpsLng != null && onViewOnMap != null) {
+                {
+                    TextButton(
+                        onClick = {
+                            showInfoDialog = false
+                            onViewOnMap(photo)
+                        }
+                    ) {
+                        Icon(Icons.Rounded.Map, contentDescription = null, tint = PhotoHubOrange, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("View on Map", fontWeight = FontWeight.Bold, color = PhotoHubOrange)
+                    }
+                }
+            } else null,
             confirmButton = {
                 TextButton(onClick = { showInfoDialog = false }) { Text("Done", fontWeight = FontWeight.Bold) }
             }

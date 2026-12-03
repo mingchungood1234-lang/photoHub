@@ -20,6 +20,7 @@ import com.photohub.compressor.sync.TrackedProxySizeEntry
 import com.photohub.compressor.viewmodel.BatchRestoreExecutor
 import com.photohub.compressor.viewmodel.BatchRestorePlanner
 import com.photohub.compressor.viewmodel.OrderedRestorePipelineBuffer
+import com.photohub.compressor.viewmodel.PhotoMapClusterBuilder
 import com.photohub.compressor.viewmodel.ServerGalleryFilter
 import com.photohub.compressor.viewmodel.ServerMediaTypeFilter
 import com.photohub.compressor.viewmodel.ServerTimelineBuilder
@@ -505,5 +506,20 @@ class PhotoHubUnitTest {
             5_000_000L,
             SpaceSavedCalculator.resolveDisplaySavedBytes(0L, null, 5_000_000L)
         )
+    }
+
+    @Test
+    fun `photo map cluster builder merges nearby coordinates at low zoom and splits at high zoom`() {
+        val p1 = ServerPhoto("h1", "A.jpg", 1000L, "2026-11-20", null, "2026-11-20T10:00:00Z", "2026/2026-11-20/A.jpg", true, true, "p1", 100L, false, null, false, gpsLat = 35.6762, gpsLng = 139.6503, locationLabel = "Tokyo, Japan")
+        val p2 = ServerPhoto("h2", "B.jpg", 1200L, "2026-11-20", null, "2026-11-20T10:05:00Z", "2026/2026-11-20/B.jpg", true, true, "p2", 120L, false, null, false, gpsLat = 35.6895, gpsLng = 139.6917, locationLabel = "Tokyo, Japan")
+        val p3 = ServerPhoto("h3", "C.jpg", 1500L, "2026-11-21", null, "2026-11-21T10:00:00Z", "2026/2026-11-21/C.jpg", true, true, "p3", 150L, false, null, false, gpsLat = 48.8566, gpsLng = 2.3522, locationLabel = "Paris, France")
+
+        val lowZoom = PhotoMapClusterBuilder.build(listOf(p1, p2, p3), zoom = 3.0)
+        assertEquals(2, lowZoom.size)
+        val tokyoLow = lowZoom.first { it.label == "Tokyo, Japan" }
+        assertEquals(2, tokyoLow.count)
+
+        val highZoom = PhotoMapClusterBuilder.build(listOf(p1, p2, p3), zoom = 15.0)
+        assertEquals(3, highZoom.size)
     }
 }

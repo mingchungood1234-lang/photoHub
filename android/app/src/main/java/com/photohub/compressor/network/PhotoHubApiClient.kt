@@ -2075,6 +2075,20 @@ class PhotoHubApiClient(
         }
     }
 
+    suspend fun fetchPhotoMap(rescan: Boolean = false): PhotoMapResponse = withContext(Dispatchers.IO) {
+        val path = if (rescan) "/api/photos/map?rescan=1" else "/api/photos/map"
+        val req = Request.Builder()
+            .url(makeUrl(path))
+            .applyAuth()
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
+            PhotoMapResponse.fromJson(JSONObject(text))
+        }
+    }
+
     private fun parseUploadConfirm(json: JSONObject): UploadConfirmResponse = UploadConfirmResponse(
         success = json.optBoolean("success", false),
         canDelete = if (json.has("canDelete") && !json.isNull("canDelete")) json.optBoolean("canDelete") else false,

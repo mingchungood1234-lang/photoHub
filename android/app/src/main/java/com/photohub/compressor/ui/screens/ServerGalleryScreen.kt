@@ -219,6 +219,7 @@ fun ServerGalleryScreen(
             onCreateShareLink = { title, hours, pass -> viewModel.createShareLinkFromDetail(title, hours, pass) },
             onClearShareLink = { viewModel.clearCreatedShareLink() },
             onToggleProtection = { viewModel.updateOriginalProtection(it) },
+            onViewOnMap = { targetPhoto -> viewModel.focusPhotoOnMap(targetPhoto) },
             onShareFileConsumed = { file ->
                 shareFileViaChooser(context, file)
                 viewModel.clearDetailShareFile()
@@ -701,7 +702,14 @@ fun ServerGalleryScreen(
                                 }
                             }
 
-                            if (uiState.timeline.sections.isEmpty()) {
+                            if (uiState.mediaTypeFilter == ServerMediaTypeFilter.MAP) {
+                                item(key = "cloud-photo-map", span = { GridItemSpan(maxLineSpan) }) {
+                                    ServerPhotoMapSection(
+                                        uiState = uiState,
+                                        viewModel = viewModel
+                                    )
+                                }
+                            } else if (uiState.timeline.sections.isEmpty()) {
                                 item(key = "cloud-empty-filter", span = { GridItemSpan(maxLineSpan) }) {
                                     Column(
                                         modifier = Modifier

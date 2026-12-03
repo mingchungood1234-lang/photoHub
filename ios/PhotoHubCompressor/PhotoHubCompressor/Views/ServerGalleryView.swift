@@ -13,6 +13,7 @@ private enum ServerMediaTypeFilter: String, CaseIterable, Identifiable {
     case all = "All"
     case photos = "Photos"
     case videos = "Videos"
+    case map = "Map"
     case favorites = "♥ Favorites"
     case protectedOnly = "Protected"
     case trash = "Trash"
@@ -110,6 +111,8 @@ struct ServerGalleryView: View {
     @State private var isLoading: Bool = false
     @State private var errorMessage: String?
     @State private var selectedPhoto: ServerPhoto?
+    @State private var mapDetailContextPhotos: [ServerPhoto] = []
+    @State private var mapFocusPhoto: ServerPhoto?
     @State private var nativeAssetGeneration: Int = 0
     @State private var stats: CloudGalleryStats = CloudGalleryStats()
     @State private var visibleFlatPhotos: [ServerPhoto] = []
@@ -362,7 +365,23 @@ struct ServerGalleryView: View {
                                         .padding(.bottom, 8)
                                     }
 
-                                    if timelineData.sections.isEmpty {
+                                    if mediaTypeFilter == .map {
+                                        ServerPhotoMapView(
+                                            settings: settings,
+                                            focusPhoto: mapFocusPhoto,
+                                            onOpenPhoto: { photo, contextPhotos in
+                                                mapDetailContextPhotos = contextPhotos
+                                                selectedPhoto = photo
+                                            },
+                                            onClearFocus: {
+                                                mapFocusPhoto = nil
+                                            }
+                                        )
+                                        .frame(minHeight: 520)
+                                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                                        .padding(.horizontal, 10)
+                                        .padding(.bottom, 12)
+                                    } else if timelineData.sections.isEmpty {
                                         VStack(spacing: 12) {
                                             SunnyMascotView(mood: .sleeping, size: 84)
                                             Text("No Matching Items")
@@ -577,7 +596,12 @@ struct ServerGalleryView: View {
                 loadFromLocalStore()
             }
             .sheet(item: $selectedPhoto) { photo in
-                let galleryList = visiblePhotos.isEmpty ? [photo] : visiblePhotos
+                let galleryList: [ServerPhoto] = {
+                    if mediaTypeFilter == .map && !mapDetailContextPhotos.isEmpty {
+                        return mapDetailContextPhotos
+                    }
+                    return visiblePhotos.isEmpty ? [photo] : visiblePhotos
+                }()
                 ServerPhotoDetailView(
                     photo: photo,
                     allPhotos: galleryList,
@@ -606,6 +630,11 @@ struct ServerGalleryView: View {
                         if isViewingTrash { rebuildTimeline() }
                         deleteBannerMessage = "Restored \(restoredName) to Cloud library."
                         Task { await loadPhotos() }
+                    },
+                    onShowOnMap: { targetPhoto in
+                        selectedPhoto = nil
+                        mapFocusPhoto = targetPhoto
+                        mediaTypeFilter = .map
                     }
                 )
             }
@@ -1489,6 +1518,8 @@ struct ServerGalleryView: View {
             return "No photos match the current filter."
         case .videos:
             return "No videos match the current filter."
+        case .map:
+            return "No geo-tagged photos found yet."
         case .favorites:
             return "Tap the ♥ heart on any photo in the viewer to add it to Favorites."
         case .protectedOnly:
@@ -2186,7 +2217,7 @@ private enum ServerTimelineBuilder {
             }
             let isProtected = photo.isProtectedOriginal || locallyProtectedHashes.contains(photo.hash.lowercased())
             switch mediaTypeFilter {
-            case .all, .trash:
+            case .all, .trash, .map:
                 break
             case .photos:
                 if photo.isVideo { return false }
@@ -2629,6 +2660,7 @@ private struct ServerPhotoDetailView: View {
     let onPhotoUpdated: (ServerPhoto) -> Void
     let onPhotoDeleted: (String, String, Bool) -> Void
     let onPhotoRestoredFromTrash: (String, String) -> Void
+    let onShowOnMap: ((ServerPhoto) -> Void)?
 
     init(
         photo: ServerPhoto,
@@ -2637,7 +2669,8 @@ private struct ServerPhotoDetailView: View {
         settings: AppSettings,
         onPhotoUpdated: @escaping (ServerPhoto) -> Void,
         onPhotoDeleted: @escaping (String, String, Bool) -> Void,
-        onPhotoRestoredFromTrash: @escaping (String, String) -> Void
+        onPhotoRestoredFromTrash: @escaping (String, String) -> Void,
+        onShowOnMap: ((ServerPhoto) -> Void)? = nil
     ) {
         let list = allPhotos.isEmpty ? [photo] : allPhotos
         let idx = list.firstIndex(where: { $0.hash.lowercased() == photo.hash.lowercased() }) ?? 0
@@ -2648,6 +2681,7 @@ private struct ServerPhotoDetailView: View {
         self.onPhotoUpdated = onPhotoUpdated
         self.onPhotoDeleted = onPhotoDeleted
         self.onPhotoRestoredFromTrash = onPhotoRestoredFromTrash
+        self.onShowOnMap = onShowOnMap
     }
 
     @Environment(\.dismiss) private var dismiss
@@ -3157,7 +3191,16 @@ private struct ServerPhotoDetailView: View {
         .sheet(isPresented: $showInfoSheet) {
             PhotoInfoDetailSheet(
                 photo: currentPhoto,
-                isProtected: isOriginalProtected
+                isProtected: isOriginalProtected,
+                onShowOnMap: onShowOnMap.map { handler in
+                    {
+                        showInfoSheet = false
+                        dismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            handler(currentPhoto)
+                        }
+                    }
+                }
             )
         }
         .sheet(isPresented: $showShareLinkSheet) {
@@ -3674,6 +3717,7 @@ private struct ZoomableLightboxImageView: View {
 private struct PhotoInfoDetailSheet: View {
     let photo: ServerPhoto
     let isProtected: Bool
+    var onShowOnMap: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var copiedHash: Bool = false
 
@@ -3698,6 +3742,21 @@ private struct PhotoInfoDetailSheet: View {
                     infoRow("Date Taken", takenText)
                     if let camera = photo.cameraModel, !camera.isEmpty {
                         infoRow("Camera", camera)
+                    }
+                    if let lat = photo.gpsLat, let lng = photo.gpsLng {
+                        let placeText = (photo.locationLabel?.isEmpty == false)
+                            ? photo.locationLabel!
+                            : String(format: "%.4f, %.4f", lat, lng)
+                        infoRow("Place", placeText)
+                        if let onShowOnMap {
+                            Button {
+                                onShowOnMap()
+                            } label: {
+                                Label("Show on Map", systemImage: "map.fill")
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundColor(PhotoHubPalette.orange)
+                            }
+                        }
                     }
                     infoRow(
                         "Original Size",
