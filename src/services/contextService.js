@@ -261,6 +261,8 @@ function createContextService(config, { userDirectory = null, quotaReservationSe
     const record = resolveUserRecord(userCtx);
     const storedPlan = (record && record.plan) || 'free';
     const subscriptionExpiresAt = (record && record.subscriptionExpiresAt) || null;
+    const subscriptionInterval = (record && record.subscriptionInterval) || null;
+    const storedStatus = (record && record.subscriptionStatus) || (storedPlan === 'free' ? 'none' : 'active');
     const expMs = subscriptionExpiresAt ? Date.parse(subscriptionExpiresAt) : NaN;
     const isSubscriptionExpired =
       storedPlan !== 'free' &&
@@ -268,10 +270,13 @@ function createContextService(config, { userDirectory = null, quotaReservationSe
       Number.isFinite(expMs) &&
       expMs <= Date.now();
     const effectivePlan = isSubscriptionExpired ? 'free' : storedPlan;
+    const subscriptionStatus = isSubscriptionExpired ? 'expired' : storedStatus;
     return {
       record,
       plan: effectivePlan,
       storedPlan,
+      subscriptionStatus,
+      subscriptionInterval,
       subscriptionExpiresAt,
       isSubscriptionExpired,
     };
@@ -284,6 +289,11 @@ function createContextService(config, { userDirectory = null, quotaReservationSe
         : Math.max(0, Number(config.freeTierQuotaBytes) || 0);
 
     const { record, plan, isSubscriptionExpired } = getUserPlanInfo(userCtx);
+
+    // Explicit unlimited override (`quotaBytesOverride === 0`) when not expired
+    if (record && !isSubscriptionExpired && record.quotaBytesOverride === 0) {
+      return 0;
+    }
 
     // 1. Active paid user's explicit quotaBytes
     if (record && plan !== 'free' && !isSubscriptionExpired) {
@@ -356,7 +366,7 @@ function createContextService(config, { userDirectory = null, quotaReservationSe
   async function buildStorageSummary(userCtx) {
     const usage = userCtx.hashIndex.getStorageUsage();
     const quotaBytes = getQuotaBytesForContext(userCtx);
-    const { plan, subscriptionExpiresAt } = getUserPlanInfo(userCtx);
+    const { plan, subscriptionStatus, subscriptionInterval, subscriptionExpiresAt } = getUserPlanInfo(userCtx);
     const scopeKey = (userCtx && userCtx.folderName) || '__ROOT__';
     const reservedBytes = quotaReservationService
       ? quotaReservationService.getReservedBytes(scopeKey)
@@ -367,6 +377,8 @@ function createContextService(config, { userDirectory = null, quotaReservationSe
     const isOverQuota = quotaBytes > 0 && usage.usedBytes >= quotaBytes;
     return {
       plan,
+      subscriptionStatus,
+      subscriptionInterval,
       subscriptionExpiresAt,
       isOverQuota,
       usedBytes: usage.usedBytes,

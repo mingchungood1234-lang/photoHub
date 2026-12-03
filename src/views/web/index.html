@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/web/styles.css?v=23" />
+  <link rel="stylesheet" href="/web/styles.css?v=24" />
 </head>
 <body>
   <!-- Animated Sunny Boot Splash Screen -->
@@ -55,6 +55,10 @@
         <button type="button" class="nav-tab" id="tabGalleryBtn" data-view="gallery">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="16" height="16"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
           <span>My Photos</span>
+        </button>
+        <button type="button" class="nav-tab" id="tabPricingBtn" data-view="pricing">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="16" height="16"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
+          <span>Plans</span>
         </button>
       </nav>
 
@@ -280,6 +284,22 @@
           </article>
         </div>
       </section>
+
+      <!-- Plans & Storage Pricing Section -->
+      <section id="pricingSection" class="section-block reveal">
+        <div class="section-head">
+          <span class="eyebrow">PLANS &amp; STORAGE</span>
+          <h2>Start Free with 20 GB. Upgrade Anytime.</h2>
+          <p class="section-sub">Every account includes 20 GB of full-quality cloud backup free. Need more room for 4K videos and RAW photos? Upgrade in seconds.</p>
+          <div class="pricing-toggle-wrap">
+            <div class="segmented-control" id="landingBillingToggle" role="tablist" aria-label="Billing interval">
+              <button type="button" class="seg-btn is-active" data-billing-interval="monthly" role="tab" aria-selected="true">Monthly</button>
+              <button type="button" class="seg-btn" data-billing-interval="yearly" role="tab" aria-selected="false">Yearly <span class="save-badge">Save 17%</span></button>
+            </div>
+          </div>
+        </div>
+        <div id="landingPlansGrid" class="pricing-grid"></div>
+      </section>
     </section>
 
     <!-- ==================== AUTHENTICATED CLOUD GALLERY VIEW ==================== -->
@@ -297,9 +317,13 @@
         </div>
 
         <div class="storage-meter-wrap" id="storageMeterWrap">
+          <div class="storage-meter-header">
+            <span class="plan-pill" id="storagePlanBadge">Free · 20 GB</span>
+            <button type="button" class="btn-primary btn-xs" id="storageUpgradeBtn">Upgrade</button>
+          </div>
           <div class="storage-meter-top">
             <span id="storageUsedLabel">0 B used</span>
-            <span id="storageQuotaLabel" class="muted-text">No limit</span>
+            <span id="storageQuotaLabel" class="muted-text">20 GB</span>
           </div>
           <div class="storage-track">
             <div class="storage-fill" id="storageFillBar" style="width: 0%"></div>
@@ -779,6 +803,7 @@
         <span id="uploadTraySub">Preparing files…</span>
       </div>
       <div class="upload-tray-actions">
+        <button type="button" class="btn-primary btn-xs hidden" id="uploadUpgradeBtn">Upgrade Storage</button>
         <button type="button" class="btn-primary btn-xs hidden" id="uploadRetryBtn">Retry Failed</button>
         <button type="button" class="btn-soft btn-xs" id="uploadCancelBtn">Cancel</button>
       </div>
@@ -794,6 +819,14 @@
       <button type="button" class="modal-close" id="closeAccountSecurityBtn" aria-label="Close">✕</button>
       <h3 id="accountSecurityTitle">Account &amp; Devices</h3>
       <p class="modal-sub" id="accountSecuritySub">See where you're signed in or delete your account.</p>
+
+      <div class="billing-account-row">
+        <div>
+          <strong>Storage Plan</strong>
+          <div class="muted-text" id="accountPlanSummary" style="font-size:13px;margin-top:2px;">Free · 20 GB</div>
+        </div>
+        <button type="button" class="btn-primary btn-xs" id="accountManagePlanBtn">Manage Plan</button>
+      </div>
 
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin:14px 0 8px;">
         <strong>Signed-In Devices</strong>
@@ -812,6 +845,46 @@
     </div>
   </div>
 
+  <!-- ==================== STORAGE PLAN & SUBSCRIPTION MODAL ==================== -->
+  <div id="billingModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="billingModalTitle">
+    <div class="modal-card modal-card--xl">
+      <button type="button" class="modal-close" id="closeBillingModalBtn" aria-label="Close">✕</button>
+      <div class="billing-modal-head">
+        <div>
+          <h3 id="billingModalTitle">Storage Plan &amp; Upgrades</h3>
+          <p class="modal-sub" id="billingModalSub" style="margin-bottom:0;">Upgrade your cloud storage instantly. Your full-quality originals stay safe on every tier.</p>
+        </div>
+        <div class="segmented-control" id="modalBillingToggle" role="tablist" aria-label="Billing interval">
+          <button type="button" class="seg-btn is-active" data-billing-interval="monthly" role="tab" aria-selected="true">Monthly</button>
+          <button type="button" class="seg-btn" data-billing-interval="yearly" role="tab" aria-selected="false">Yearly <span class="save-badge">Save 17%</span></button>
+        </div>
+      </div>
+
+      <div class="billing-summary-card">
+        <div class="billing-summary-top">
+          <div class="billing-summary-plan">
+            <span class="plan-pill" id="billingCurrentPlanBadge">Free · 20 GB</span>
+            <span class="muted-text" id="billingStatusText">Free tier</span>
+          </div>
+          <button type="button" class="btn-soft btn-xs hidden" id="billingCancelRenewalBtn">Cancel Renewal</button>
+        </div>
+        <div class="storage-track" style="margin:10px 0 6px;">
+          <div class="storage-fill" id="billingUsageFill" style="width: 0%"></div>
+        </div>
+        <div class="storage-meter-sub" id="billingUsageText">0 B of 20 GB used</div>
+      </div>
+
+      <div id="billingOrderNotice" class="billing-notice hidden"></div>
+
+      <div id="billingPlansGrid" class="pricing-grid pricing-grid--modal"></div>
+
+      <div id="billingOrdersSection" class="billing-orders-section hidden">
+        <strong style="font-size:13px;">Recent Plan Orders</strong>
+        <div id="billingOrdersList" class="manage-list" style="margin-top:8px;"></div>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Stack -->
   <div id="toastStack" class="toast-stack" aria-live="polite"></div>
 
@@ -825,6 +898,6 @@
     </div>
   </footer>
 
-  <script src="/web/app.js?v=23" defer></script>
+  <script src="/web/app.js?v=24" defer></script>
 </body>
 </html>

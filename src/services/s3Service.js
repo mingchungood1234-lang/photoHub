@@ -142,6 +142,8 @@ function createPresignedUrl({
   expiresIn = 900,
   query = null,
   contentLength = null,
+  contentType = null,
+  checksumSha256Base64 = null,
 }) {
   const now = new Date();
   const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
@@ -161,6 +163,12 @@ function createPresignedUrl({
     parsedLen > 0
   ) {
     headerEntries.push(['content-length', String(parsedLen)]);
+  }
+  if (upperMethod === 'PUT' && contentType && String(contentType).trim()) {
+    headerEntries.push(['content-type', String(contentType).trim()]);
+  }
+  if (upperMethod === 'PUT' && checksumSha256Base64 && String(checksumSha256Base64).trim()) {
+    headerEntries.push(['x-amz-checksum-sha256', String(checksumSha256Base64).trim()]);
   }
   headerEntries.sort((a, b) => a[0].localeCompare(b[0]));
 
@@ -537,6 +545,7 @@ async function headS3Object({ s3Config, objectKey }) {
       size: Number(response.headers.get('content-length')) || 0,
       etag: response.headers.get('etag') || null,
       contentType: response.headers.get('content-type') || null,
+      checksumSha256: response.headers.get('x-amz-checksum-sha256') || null,
     };
   } catch {
     return { exists: false, size: 0, etag: null, contentType: null };

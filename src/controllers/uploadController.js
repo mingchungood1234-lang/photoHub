@@ -22,6 +22,7 @@ const {
   isPrimaryS3Backend,
   buildS3ObjectKey,
   createPresignedUrl,
+  headS3Object,
   verifyS3ObjectChecksum,
   deleteS3Object,
 } = require('../services/s3Service');
@@ -484,16 +485,43 @@ function createUploadController({
         }
 
         const pendingEntry = pendingS3UploadStore ? pendingS3UploadStore.get(cleanObjectKey) : null;
+        const confirmMode = (config.s3 && config.s3.confirmVerifyMode) || 'stream';
         let actualSha256;
         let size;
         try {
-          const verified = await verifyS3ObjectChecksum({
-            s3Config: config.s3,
-            objectKey: cleanObjectKey,
-            expectedSha256: expectedHash,
-          });
-          actualSha256 = verified.actualSha256;
-          size = verified.size;
+          if (confirmMode === 'head') {
+            // Zero-gateway HeadObject confirmation: verifies existence, byte size, and optional S3 SHA-256 without downloading bytes through VPS
+            const head = await headS3Object({ s3Config: config.s3, objectKey: cleanObjectKey });
+            if (!head.exists || head.size <= 0) {
+              const notFoundErr = new Error('S3 object not found or empty during confirmation.');
+              notFoundErr.statusCode = 404;
+              throw notFoundErr;
+            }
+            const cleanExpected = String(expectedHash || '').trim().toLowerCase();
+            if (head.checksumSha256 && cleanExpected) {
+              const returnedHex = Buffer.from(head.checksumSha256, 'base64').toString('hex').toLowerCase();
+              if (returnedHex.length === 64 && returnedHex !== cleanExpected) {
+                const csErr = new Error(`S3 checksum mismatch: expected ${cleanExpected}, got ${returnedHex}`);
+                csErr.statusCode = 422;
+                throw csErr;
+              }
+            }
+            if (pendingEntry && pendingEntry.expectedHash && cleanExpected && pendingEntry.expectedHash !== cleanExpected) {
+              const hashErr = new Error('S3 expectedHash does not match pending presigned upload.');
+              hashErr.statusCode = 422;
+              throw hashErr;
+            }
+            actualSha256 = cleanExpected;
+            size = head.size;
+          } else {
+            const verified = await verifyS3ObjectChecksum({
+              s3Config: config.s3,
+              objectKey: cleanObjectKey,
+              expectedSha256: expectedHash,
+            });
+            actualSha256 = verified.actualSha256;
+            size = verified.size;
+          }
 
           if (pendingEntry && pendingEntry.expectedSize > 0 && size !== pendingEntry.expectedSize) {
             const sizeErr = new Error(

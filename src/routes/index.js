@@ -15,10 +15,17 @@ const { createAccountRoutes } = require('./accountRoutes');
 const { createUploadRoutes } = require('./uploadRoutes');
 const { createProxyRoutes } = require('./proxyRoutes');
 const { createPhotoRoutes } = require('./photoRoutes');
+const {
+  createPublicBillingRoutes,
+  createProtectedBillingRoutes,
+} = require('./billingRoutes');
 
 function mountRoutes(app, { authMiddleware, adminAuthMiddleware, uploadMiddleware, controllers, securityGuards = {} }) {
-  // Public endpoints (Docker healthcheck & OAuth discovery/PKCE handshake)
+  // Public endpoints (Docker healthcheck, OAuth discovery/PKCE handshake, and public pricing catalog)
   app.use('/api', createPublicRoutes({ ...controllers, securityGuards }));
+  if (controllers.billingController) {
+    app.use('/api/billing', createPublicBillingRoutes({ billingController: controllers.billingController }));
+  }
 
   // Admin dashboard APIs (protected by brute-force limiter + ADMIN_KEY or ADMIN_EMAILS)
   if (securityGuards.authBruteForceLimiter) {
@@ -33,6 +40,9 @@ function mountRoutes(app, { authMiddleware, adminAuthMiddleware, uploadMiddlewar
   }
   app.use('/api', authMiddleware);
 
+  if (controllers.billingController) {
+    app.use('/api/billing', createProtectedBillingRoutes({ billingController: controllers.billingController }));
+  }
   app.use('/api', createAccountRoutes(controllers));
   app.use('/api', createUploadRoutes({ ...controllers, uploadMiddleware, securityGuards }));
   app.use('/api', createProxyRoutes({ ...controllers, securityGuards }));

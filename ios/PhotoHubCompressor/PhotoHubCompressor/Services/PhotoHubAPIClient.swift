@@ -510,7 +510,7 @@ enum TrustPinningHelper {
     }
 }
 
-private final class SessionTrustDelegate: NSObject, URLSessionDelegate {
+private final class SessionTrustDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate {
     let allowSelfSignedHTTPS: Bool
     let pinnedHashes: [String]
 
@@ -530,6 +530,27 @@ private final class SessionTrustDelegate: NSObject, URLSessionDelegate {
             pinnedHashes: pinnedHashes,
             completionHandler: completionHandler
         )
+    }
+
+    /// Strip PhotoHub auth headers when following a cross-host 302 redirect (e.g., to a presigned S3 / MEGA S4 GET URL)
+    /// so S3 never sees both SigV4 query parameters and a PhotoHub Bearer/API-Key header.
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        let origHost = response.url?.host?.lowercased()
+        let nextHost = request.url?.host?.lowercased()
+        if origHost != nextHost {
+            var sanitized = request
+            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "X-API-Key")
+            completionHandler(sanitized)
+            return
+        }
+        completionHandler(request)
     }
 }
 

@@ -23,6 +23,9 @@ function createAdminRoutes({ adminController }) {
   router.get('/backups/download', adminController.downloadBackupZip);
   router.delete('/shares/:token', adminController.revokeShareAdmin);
   router.delete('/chunked-uploads/:uploadId', adminController.abortChunkedUploadAdmin);
+  router.get('/billing/orders', adminController.listBillingOrders);
+  router.post('/billing/orders/:orderId/approve', adminController.approveBillingOrder);
+  router.post('/billing/orders/:orderId/reject', adminController.rejectBillingOrder);
 
   return router;
 }

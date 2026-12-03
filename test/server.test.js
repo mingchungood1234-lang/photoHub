@@ -7324,3 +7324,337 @@ test('66) MEGA S4 20 GB free-tier quotas, plan transitions, reservedBytes race g
   assert.equal(s3Objects.has(orphanKey), false, 'Expired unconfirmed S3 orphan must be deleted');
   assert.equal(s3Objects.has(okPresigns[0].objectKey), true, 'Confirmed S3 object in HashIndex must NEVER be deleted');
 });
+
+
+test('67) Direct-to-S3 HeadObject confirm, 302 redirect, webpage billing/Stripe webhook, admin quota presets & web-node allowlist', async (t) => {
+  const s3Objects = new Map();
+  let s3HeadCount = 0;
+  let s3GetCount = 0;
+  let s3DeleteCount = 0;
+  const mockS3 = http.createServer((req, res) => {
+    const parsed = new URL(req.url, 'http://127.0.0.1');
+    const pathParts = parsed.pathname.replace(/^\/+/, '').split('/');
+    pathParts.shift(); // bucket
+    const key = decodeURIComponent(pathParts.join('/'));
+
+    if (req.method === 'PUT') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        s3Objects.set(key, Buffer.concat(chunks));
+        res.writeHead(200, { ETag: '"mock-etag"' });
+        res.end();
+      });
+      return;
+    }
+    if (req.method === 'HEAD') {
+      s3HeadCount += 1;
+      const buf = s3Objects.get(key);
+      if (!buf) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Length': String(buf.length),
+        'Content-Type': 'image/jpeg',
+        ETag: '"mock-etag"',
+      });
+      res.end();
+      return;
+    }
+    if (req.method === 'GET') {
+      s3GetCount += 1;
+      const buf = s3Objects.get(key);
+      if (!buf) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Length': String(buf.length), 'Content-Type': 'image/jpeg' });
+      res.end(buf);
+      return;
+    }
+    if (req.method === 'DELETE') {
+      s3DeleteCount += 1;
+      s3Objects.delete(key);
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(405);
+    res.end();
+  });
+  await new Promise((resolve) => mockS3.listen(0, '127.0.0.1', resolve));
+  const mockS3Port = mockS3.address().port;
+  t.after(() => {
+    if (typeof mockS3.closeAllConnections === 'function') mockS3.closeAllConnections();
+    mockS3.close();
+  });
+
+  const stripeWebhookSecret = 'whsec_test_photohub_secret_123';
+  const adminKey = 'admin-secret-67';
+  const ctx = await startTestServer({
+    requireAuth: true,
+    adminKey,
+    googleClientId: 'mock-google-client-67',
+    googleClientSecret: 'mock-google-secret-67',
+    defaultQuotaBytes: 0,
+    freeTierQuotaBytes: 20 * 1024 * 1024 * 1024, // 20 GiB default
+    storageBackend: 's3',
+    s3Endpoint: `http://127.0.0.1:${mockS3Port}`,
+    s3Region: 'g',
+    s3Bucket: 'photohub-67',
+    s3AccessKeyId: 'test-ak',
+    s3SecretAccessKey: 'test-sk',
+    s3ForcePathStyle: true,
+    s3StreamProxy: false,
+    s3ConfirmVerifyMode: 'head',
+    rateLimitEnabled: false,
+    billingProvider: 'manual',
+    billingCurrency: 'USD',
+    stripeWebhookSecret,
+    exchangeGoogleCodeForProfile: async () => ({
+      sub: 'sub-user-67',
+      email: 'billing67@example.com',
+      name: 'Billing Tester',
+      picture: '',
+    }),
+  });
+  t.after(() => ctx.cleanup());
+
+  // Sign in via Google OAuth PKCE
+  const verifier = 'pkce-verifier-67-abcdefghijklmnopqrstuvwxyz0123456789';
+  const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+  const startRes = await ctx.request(
+    `/api/auth/google/start?code_challenge=${encodeURIComponent(challenge)}&redirect_uri=${encodeURIComponent('photohub://auth/callback')}`,
+    { redirect: 'manual' }
+  );
+  assert.equal(startRes.status, 302);
+  const stateParam = new URL(startRes.headers.location).searchParams.get('state');
+  const cbRes = await ctx.request(
+    `/api/auth/google/callback?code=mock-code-67&state=${encodeURIComponent(stateParam)}`,
+    { redirect: 'manual' }
+  );
+  assert.equal(cbRes.status, 302);
+  const exchangeCode = new URL(cbRes.headers.location).searchParams.get('code');
+  const exRes = await ctx.request('/api/auth/exchange', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ code: exchangeCode, codeVerifier: verifier }),
+  });
+  assert.equal(exRes.status, 200);
+  const { token } = await exRes.json();
+  const userHeaders = { Authorization: `Bearer ${token}` };
+  const adminHeaders = { 'X-Admin-Key': adminKey, 'Content-Type': 'application/json' };
+
+  // 1. Default 20 GiB free quota on /api/whoami
+  const who1 = await (await ctx.request('/api/whoami', { headers: userHeaders })).json();
+  assert.equal(who1.storage.plan, 'free');
+  assert.equal(who1.storage.quotaBytes, 20 * 1024 * 1024 * 1024);
+
+  // 2. Admin PATCH /api/admin/users/:id/quota -> 100 GiB -> unlimited -> resetToDefault
+  const patch100 = await ctx.request('/api/admin/users/sub-user-67/quota', {
+    method: 'PATCH',
+    headers: adminHeaders,
+    body: JSON.stringify({ plan: 'plus', quotaBytes: 100 * 1024 * 1024 * 1024 }),
+  });
+  assert.equal(patch100.status, 200);
+  const who100 = await (await ctx.request('/api/whoami', { headers: userHeaders })).json();
+  assert.equal(who100.storage.plan, 'plus');
+  assert.equal(who100.storage.quotaBytes, 100 * 1024 * 1024 * 1024);
+
+  const patchUnlim = await ctx.request('/api/admin/users/sub-user-67/quota', {
+    method: 'PATCH',
+    headers: adminHeaders,
+    body: JSON.stringify({ plan: 'custom', unlimited: true }),
+  });
+  assert.equal(patchUnlim.status, 200);
+  const whoUnlim = await (await ctx.request('/api/whoami', { headers: userHeaders })).json();
+  assert.equal(whoUnlim.storage.quotaBytes, null);
+
+  const patchReset = await ctx.request('/api/admin/users/sub-user-67/quota', {
+    method: 'PATCH',
+    headers: adminHeaders,
+    body: JSON.stringify({ plan: 'free', resetToDefault: true }),
+  });
+  assert.equal(patchReset.status, 200);
+  const whoReset = await (await ctx.request('/api/whoami', { headers: userHeaders })).json();
+  assert.equal(whoReset.storage.quotaBytes, 20 * 1024 * 1024 * 1024);
+
+  // 3. Zero-gateway confirmUpload (HeadObject only: GET count stays 0!) + 302 redirect on GET /api/photo/:hash
+  const imgBuf = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.alloc(500, 0x42)]);
+  const imgHash = crypto.createHash('sha256').update(imgBuf).digest('hex');
+  const presignRes = await ctx.request('/api/upload/presign', {
+    method: 'POST',
+    headers: { ...userHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ expectedHash: imgHash, fileName: 'ZERO_GW.JPG', fileSize: imgBuf.length, mimeType: 'image/jpeg' }),
+  });
+  assert.equal(presignRes.status, 200);
+  const presignData = await presignRes.json();
+  assert.ok(presignData.uploadUrl);
+  assert.ok(presignData.objectKey);
+
+  const putRes = await fetch(presignData.uploadUrl, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'image/jpeg' },
+    body: imgBuf,
+  });
+  assert.equal(putRes.status, 200);
+
+  s3HeadCount = 0;
+  s3GetCount = 0;
+  const confirmRes = await ctx.request('/api/upload/confirm', {
+    method: 'POST',
+    headers: { ...userHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      expectedHash: imgHash,
+      objectKey: presignData.objectKey,
+      fileName: 'ZERO_GW.JPG',
+    }),
+  });
+  assert.equal(confirmRes.status, 200);
+  assert.ok(s3HeadCount >= 1, 'HeadObject must be called in head verify mode');
+  assert.equal(s3GetCount, 0, 'GET must NEVER be called during zero-gateway confirmUpload');
+
+  // Verify S3_STREAM_PROXY=false returns 302 redirect to presigned S3 GET URL
+  const dlRedirect = await ctx.request(`/api/photo/${imgHash}`, {
+    headers: userHeaders,
+    redirect: 'manual',
+  });
+  assert.equal(dlRedirect.status, 302);
+  const loc = dlRedirect.headers.location || '';
+  assert.ok(loc.includes(`127.0.0.1:${mockS3Port}`) && loc.includes('X-Amz-Signature='), `Expected presigned S3 redirect, got: ${loc}`);
+
+  // 4. Size mismatch on confirmUpload -> 422 + auto-delete S3 object + release reservedBytes
+  const badBuf = Buffer.alloc(300, 0x55);
+  const badHash = crypto.createHash('sha256').update(badBuf).digest('hex');
+  const badPresign = await (
+    await ctx.request('/api/upload/presign', {
+      method: 'POST',
+      headers: { ...userHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedHash: badHash, fileName: 'MISMATCH.JPG', fileSize: 999, mimeType: 'image/jpeg' }),
+    })
+  ).json();
+  await fetch(badPresign.uploadUrl, { method: 'PUT', body: badBuf });
+  const delBefore = s3DeleteCount;
+  const badConfirm = await ctx.request('/api/upload/confirm', {
+    method: 'POST',
+    headers: { ...userHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ expectedHash: badHash, objectKey: badPresign.objectKey, fileName: 'MISMATCH.JPG' }),
+  });
+  assert.equal(badConfirm.status, 422);
+  assert.ok(s3DeleteCount > delBefore, 'Mismatched S3 object must be deleted immediately');
+  assert.equal(s3Objects.has(badPresign.objectKey), false);
+  assert.equal(ctx.app.locals.quotaReservationService.getReservedBytes(who1.userFolder), 0);
+
+  // 5. Public GET /api/billing/plans, manual checkout + admin approval, Stripe HMAC webhook & cancel
+  const plansRes = await ctx.request('/api/billing/plans');
+  assert.equal(plansRes.status, 200);
+  const plansData = await plansRes.json();
+  assert.ok(plansData.plans.some((p) => p.id === 'free'));
+  assert.ok(plansData.plans.some((p) => p.id === 'pro'));
+
+  const checkoutRes = await ctx.request('/api/billing/checkout', {
+    method: 'POST',
+    headers: { ...userHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ planId: 'pro', interval: 'monthly' }),
+  });
+  assert.equal(checkoutRes.status, 200);
+  const checkoutData = await checkoutRes.json();
+  assert.ok(checkoutData.orderId);
+
+  const adminOrders = await (await ctx.request('/api/admin/billing/orders', { headers: adminHeaders })).json();
+  assert.ok(adminOrders.orders.some((o) => o.orderId === checkoutData.orderId && o.status === 'pending_payment'));
+
+  const approveRes = await ctx.request(`/api/admin/billing/orders/${encodeURIComponent(checkoutData.orderId)}/approve`, {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({}),
+  });
+  assert.equal(approveRes.status, 200);
+  const whoPro = await (await ctx.request('/api/whoami', { headers: userHeaders })).json();
+  assert.equal(whoPro.storage.plan, 'pro');
+  assert.equal(whoPro.storage.subscriptionStatus, 'active');
+  assert.equal(whoPro.storage.quotaBytes, 500 * 1024 * 1024 * 1024);
+
+  // Stripe HMAC webhook: create a second order for Ultra, verify invalid sig -> 401, valid sig -> 200, replay -> idempotent
+  const ultraCheckout = await (
+    await ctx.request('/api/billing/checkout', {
+      method: 'POST',
+      headers: { ...userHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ planId: 'ultra', interval: 'yearly' }),
+    })
+  ).json();
+
+  const stripePayload = JSON.stringify({
+    id: 'evt_test_ultra_67',
+    type: 'checkout.session.completed',
+    data: {
+      object: {
+        id: 'cs_test_67',
+        client_reference_id: ultraCheckout.orderId,
+        customer: 'cus_67',
+        subscription: 'sub_stripe_67',
+        metadata: { orderId: ultraCheckout.orderId },
+      },
+    },
+  });
+  const ts = Math.floor(Date.now() / 1000);
+  const validSig = crypto
+    .createHmac('sha256', stripeWebhookSecret)
+    .update(`${ts}.${stripePayload}`)
+    .digest('hex');
+
+  const badWebhook = await ctx.request('/api/billing/webhook/stripe', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Stripe-Signature': `t=${ts},v1=deadbeef` },
+    body: stripePayload,
+  });
+  assert.equal(badWebhook.status, 401);
+
+  const okWebhook = await ctx.request('/api/billing/webhook/stripe', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Stripe-Signature': `t=${ts},v1=${validSig}` },
+    body: stripePayload,
+  });
+  assert.equal(okWebhook.status, 200);
+  const okWebhookBody = await okWebhook.json();
+  assert.equal(okWebhookBody.success, true);
+  assert.equal(okWebhookBody.received, true);
+  assert.equal(okWebhookBody.duplicate, false);
+
+  const replayWebhook = await ctx.request('/api/billing/webhook/stripe', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Stripe-Signature': `t=${ts},v1=${validSig}` },
+    body: stripePayload,
+  });
+  assert.equal(replayWebhook.status, 200);
+  assert.equal((await replayWebhook.json()).duplicate, true);
+
+  const whoUltra = await (await ctx.request('/api/whoami', { headers: userHeaders })).json();
+  assert.equal(whoUltra.storage.plan, 'ultra');
+  assert.equal(whoUltra.storage.quotaBytes, 1024 * 1024 * 1024 * 1024);
+
+  // Cancel renewal keeps paid quota until expiry
+  const cancelRes = await ctx.request('/api/billing/cancel', {
+    method: 'POST',
+    headers: { ...userHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  assert.equal(cancelRes.status, 200);
+  const whoCanceling = await (await ctx.request('/api/whoami', { headers: userHeaders })).json();
+  assert.equal(whoCanceling.storage.subscriptionStatus, 'canceling');
+  assert.equal(whoCanceling.storage.quotaBytes, 1024 * 1024 * 1024 * 1024);
+
+  // 6. Verify /api/web-node/* allowlist accepts presign, confirm, and billing/* (returns 401 unauth, NOT 404)
+  for (const [method, p] of [
+    ['POST', '/api/web-node/upload/presign'],
+    ['POST', '/api/web-node/upload/confirm'],
+    ['GET', '/api/web-node/billing/status'],
+    ['POST', '/api/web-node/billing/checkout'],
+  ]) {
+    const r = await ctx.request(p, { method });
+    assert.equal(r.status, 401, `Expected 401 (allowed by web-node proxy), not 404 for ${method} ${p}`);
+  }
+});

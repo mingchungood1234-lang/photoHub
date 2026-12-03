@@ -21,7 +21,17 @@
     session: null, // { token, serverUrl, authMode, user }
     directNodeActive: false,
     directNodeUrl: null,
+    s3CorsFailed: false,
     whoami: null,
+    billing: {
+      provider: 'manual',
+      currency: 'USD',
+      plans: [],
+      interval: 'monthly',
+      status: null,
+      orders: [],
+      checkoutBusy: false,
+    },
     lastNodeResolveMs: 0,
     activeView: 'landing', // 'landing' | 'gallery'
     photos: [],
@@ -602,6 +612,7 @@
       window.location.pathname === '/' ||
       window.location.pathname === '/gallery' ||
       window.location.pathname === '/about' ||
+      window.location.pathname === '/pricing' ||
       window.location.pathname === '/auth/callback'
     ) {
       if (window.location.pathname !== targetPath || window.location.search) {
@@ -634,11 +645,23 @@
     }
   }
 
+  function formatPlanLabel(planId) {
+    const id = String(planId || 'free').toLowerCase();
+    const map = { free: 'Free', plus: 'Plus', pro: 'Pro', ultra: 'Ultra', custom: 'Custom' };
+    return map[id] || id.charAt(0).toUpperCase() + id.slice(1);
+  }
+
   function updateStorageBanner(storage) {
+    const fillBar = $('storageFillBar');
+    const planBadge = $('storagePlanBadge');
+    const upgradeBtn = $('storageUpgradeBtn');
+    const accountPlanSummary = $('accountPlanSummary');
+
     if (!storage) {
       $('storageUsedLabel').textContent = `${state.totalPhotos} items`;
       $('storageQuotaLabel').textContent = 'Connected';
-      $('storageFillBar').style.width = '12%';
+      fillBar.style.width = '12%';
+      fillBar.classList.remove('is-warn', 'is-danger');
       $('storageSplitLabel').textContent = 'Originals & proxies synced';
       return;
     }
@@ -646,15 +669,37 @@
     const quota = Number(storage.quotaBytes) || 0;
     const masters = Number(storage.mastersBytes) || 0;
     const proxies = Number(storage.proxiesBytes) || 0;
+    const planId = String(storage.plan || 'free').toLowerCase();
+    const planName = formatPlanLabel(planId);
+    const isUnlimited = quota <= 0;
+    const pctRaw = !isUnlimited ? (used / quota) * 100 : 0;
+    const pct = !isUnlimited ? Math.min(100, Math.max(2, Math.round(pctRaw))) : (used > 0 ? 24 : 4);
+    const isOver = Boolean(storage.isOverQuota) || (!isUnlimited && used >= quota);
+
     $('storageUsedLabel').textContent = `${formatBytes(used)} used`;
-    if (quota > 0) {
-      const pct = Math.min(100, Math.max(2, Math.round((used / quota) * 100)));
-      $('storageQuotaLabel').textContent = `${formatBytes(quota)} (${pct}%)`;
-      $('storageFillBar').style.width = `${pct}%`;
+    if (!isUnlimited) {
+      $('storageQuotaLabel').textContent = `${formatBytes(quota)} (${Math.min(100, Math.round(pctRaw))}%)`;
     } else {
       $('storageQuotaLabel').textContent = 'Unlimited';
-      $('storageFillBar').style.width = used > 0 ? '24%' : '4%';
     }
+    fillBar.style.width = `${pct}%`;
+    fillBar.classList.toggle('is-danger', !isUnlimited && (isOver || pctRaw >= 95));
+    fillBar.classList.toggle('is-warn', !isUnlimited && !isOver && pctRaw >= 80 && pctRaw < 95);
+
+    const quotaShort = isUnlimited ? 'Unlimited' : formatBytes(quota);
+    const pillText = `${planName} · ${quotaShort}`;
+    if (planBadge) {
+      planBadge.textContent = isOver ? `${pillText} · Full` : pillText;
+      planBadge.classList.toggle('plan-pill--paid', planId !== 'free' && !isOver);
+      planBadge.classList.toggle('plan-pill--danger', isOver);
+    }
+    if (upgradeBtn) {
+      upgradeBtn.textContent = planId === 'free' || isOver ? 'Upgrade' : 'Manage Plan';
+    }
+    if (accountPlanSummary) {
+      accountPlanSummary.textContent = `${pillText} · ${formatBytes(used)} used`;
+    }
+
     const folderSuffix = (() => {
       const folder = state.whoami && state.whoami.userFolder ? String(state.whoami.userFolder).trim() : '';
       const node = state.whoami && state.whoami.nodeId ? String(state.whoami.nodeId).trim() : '';
@@ -668,6 +713,385 @@
     }
     $('storageSplitLabel').textContent = `Full Quality ${formatBytes(masters)} · Previews ${formatBytes(proxies)}`;
     $('storageSplitLabel').title = folderSuffix ? folderSuffix.slice(3) : '';
+  }
+
+  // ==================== PLANS, PRICING & SUBSCRIPTION BILLING ====================
+  const PENDING_PLAN_STORAGE_KEY = 'photohub_pending_plan';
+
+  function safeHtml(str) {
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function formatPlanPrice(cents, currency) {
+    const cur = String(currency || state.billing.currency || 'USD').toUpperCase();
+    const amount = (Number(cents) || 0) / 100;
+    if (amount <= 0) return 'Free';
+    try {
+      return new Intl.NumberFormat(undefined, {
+        style: 'currency',
+        currency: cur,
+        minimumFractionDigits: amount % 1 === 0 ? 0 : 2,
+        maximumFractionDigits: 2,
+      }).format(amount);
+    } catch {
+      return `${cur} ${amount.toFixed(2)}`;
+    }
+  }
+
+  function setBillingInterval(interval) {
+    state.billing.interval = interval === 'yearly' ? 'yearly' : 'monthly';
+    for (const toggleId of ['landingBillingToggle', 'modalBillingToggle']) {
+      const wrap = $(toggleId);
+      if (!wrap) continue;
+      wrap.querySelectorAll('[data-billing-interval]').forEach((btn) => {
+        const active = btn.dataset.billingInterval === state.billing.interval;
+        btn.classList.toggle('is-active', active);
+        btn.setAttribute('aria-selected', active ? 'true' : 'false');
+      });
+    }
+    renderAllPricingGrids();
+  }
+
+  async function loadBillingPlans() {
+    try {
+      const res = await fetch('/api/billing/plans', { headers: { Accept: 'application/json' } });
+      if (!res.ok) return;
+      const data = await res.json().catch(() => null);
+      if (!data || !data.success || !Array.isArray(data.plans)) return;
+      state.billing.provider = data.provider || 'manual';
+      state.billing.currency = data.currency || 'USD';
+      state.billing.plans = data.plans;
+      renderAllPricingGrids();
+    } catch {
+      // Non-fatal: landing page remains usable even if offline
+    }
+  }
+
+  async function loadBillingStatus() {
+    if (!state.session) return null;
+    try {
+      const res = await apiFetch('/api/billing/status');
+      if (!res.ok) return null;
+      const data = await res.json().catch(() => null);
+      if (!data || !data.success) return null;
+      state.billing.provider = data.provider || state.billing.provider;
+      state.billing.currency = data.currency || state.billing.currency;
+      if (Array.isArray(data.plans) && data.plans.length > 0) {
+        state.billing.plans = data.plans;
+      }
+      state.billing.status = data;
+      state.billing.orders = Array.isArray(data.orders) ? data.orders : [];
+      if (data.storage && state.whoami) {
+        state.whoami.storage = { ...(state.whoami.storage || {}), ...data.storage };
+        updateStorageBanner(state.whoami.storage);
+      }
+      renderBillingModalSummary();
+      renderAllPricingGrids();
+      return data;
+    } catch {
+      return null;
+    }
+  }
+
+  function renderPricingGridInto(containerId, { isModal = false } = {}) {
+    const grid = $(containerId);
+    if (!grid) return;
+    const plans = state.billing.plans || [];
+    if (plans.length === 0) {
+      grid.innerHTML = '<div class="muted-text" style="grid-column:1/-1;text-align:center;padding:18px;">Loading storage plans…</div>';
+      return;
+    }
+
+    const interval = state.billing.interval;
+    const currentPlanId =
+      (state.billing.status && state.billing.status.plan) ||
+      (state.whoami && state.whoami.storage && state.whoami.storage.plan) ||
+      'free';
+    const currentQuota =
+      (state.whoami && state.whoami.storage && Number(state.whoami.storage.quotaBytes)) || 0;
+
+    grid.innerHTML = plans
+      .map((plan) => {
+        const isCurrent = Boolean(state.session) && String(currentPlanId).toLowerCase() === String(plan.id).toLowerCase();
+        const isPopular = Boolean(plan.popular);
+        const cents = interval === 'yearly' ? plan.yearlyPriceCents : plan.monthlyPriceCents;
+        const priceStr = formatPlanPrice(cents, state.billing.currency);
+        const periodStr = cents > 0 ? (interval === 'yearly' ? '/ year' : '/ month') : 'forever';
+        const quotaLabel = plan.quotaGb >= 1000 ? `${(plan.quotaGb / 1000).toFixed(plan.quotaGb % 1000 === 0 ? 0 : 1)} TB` : `${plan.quotaGb} GB`;
+
+        let badgeHtml = '';
+        if (isCurrent) {
+          badgeHtml = '<span class="plan-badge plan-badge--current">Current Plan</span>';
+        } else if (isPopular) {
+          badgeHtml = '<span class="plan-badge">Most Popular</span>';
+        }
+
+        let ctaLabel = plan.id === 'free' ? 'Start Free' : `Upgrade to ${plan.name}`;
+        let ctaDisabled = false;
+        if (isCurrent) {
+          ctaLabel = 'Current Plan';
+          ctaDisabled = true;
+        } else if (state.session && plan.id === 'free') {
+          ctaLabel = currentQuota > 0 && currentPlanId !== 'free' ? 'Included Free Tier' : 'Current Plan';
+          ctaDisabled = true;
+        } else if (state.billing.checkoutBusy) {
+          ctaDisabled = true;
+        }
+
+        const features = Array.isArray(plan.features) ? plan.features : [];
+        const cardClass = [
+          'plan-card',
+          isPopular && !isCurrent ? 'plan-card--popular' : '',
+          isCurrent ? 'plan-card--current' : '',
+        ]
+          .filter(Boolean)
+          .join(' ');
+
+        return `
+          <article class="${cardClass}">
+            ${badgeHtml}
+            <div class="plan-name">${safeHtml(plan.name)}</div>
+            <div class="plan-quota">${safeHtml(quotaLabel)} Cloud Storage</div>
+            <div class="plan-price-row">
+              <span class="plan-price">${safeHtml(priceStr)}</span>
+              <span class="plan-period">${safeHtml(periodStr)}</span>
+            </div>
+            <p class="plan-desc">${safeHtml(plan.description || '')}</p>
+            <ul class="plan-features">
+              ${features.map((f) => `<li><span class="chk">✓</span><span>${safeHtml(f)}</span></li>`).join('')}
+            </ul>
+            <button
+              type="button"
+              class="${isPopular && !isCurrent ? 'btn-primary' : 'btn-soft'} btn-sm btn-full"
+              data-choose-plan="${safeHtml(plan.id)}"
+              data-plan-context="${isModal ? 'modal' : 'landing'}"
+              ${ctaDisabled ? 'disabled' : ''}
+            >
+              ${safeHtml(ctaLabel)}
+            </button>
+          </article>
+        `;
+      })
+      .join('');
+  }
+
+  function renderAllPricingGrids() {
+    renderPricingGridInto('landingPlansGrid', { isModal: false });
+    renderPricingGridInto('billingPlansGrid', { isModal: true });
+  }
+
+  function renderBillingModalSummary() {
+    const status = state.billing.status;
+    const storage = (status && status.storage) || (state.whoami && state.whoami.storage) || null;
+    const planId = String((status && status.plan) || (storage && storage.plan) || 'free').toLowerCase();
+    const subStatus = String((status && status.subscriptionStatus) || (storage && storage.subscriptionStatus) || 'none').toLowerCase();
+    const expiresAt = (status && status.subscriptionExpiresAt) || (storage && storage.subscriptionExpiresAt) || null;
+    const used = Number(storage && storage.usedBytes) || 0;
+    const quota = Number(storage && storage.quotaBytes) || 0;
+    const isUnlimited = quota <= 0;
+
+    const badge = $('billingCurrentPlanBadge');
+    if (badge) {
+      badge.textContent = `${formatPlanLabel(planId)} · ${isUnlimited ? 'Unlimited' : formatBytes(quota)}`;
+      badge.classList.toggle('plan-pill--paid', planId !== 'free');
+      badge.classList.toggle('plan-pill--danger', Boolean(storage && storage.isOverQuota));
+    }
+
+    const statusEl = $('billingStatusText');
+    if (statusEl) {
+      const expStr = expiresAt ? new Date(expiresAt).toLocaleDateString() : '';
+      if (subStatus === 'active') {
+        statusEl.textContent = expStr ? `Active · Renews / valid until ${expStr}` : 'Active subscription';
+      } else if (subStatus === 'canceling') {
+        statusEl.textContent = expStr ? `Cancels on ${expStr} (access continues until then)` : 'Canceling at period end';
+      } else if (subStatus === 'expired') {
+        statusEl.textContent = 'Subscription expired · Reverted to 20 GB Free tier';
+      } else {
+        statusEl.textContent = planId === 'free' ? 'Free 20 GB tier' : 'Active plan';
+      }
+    }
+
+    const cancelBtn = $('billingCancelRenewalBtn');
+    if (cancelBtn) {
+      cancelBtn.classList.toggle('hidden', !(planId !== 'free' && subStatus === 'active'));
+    }
+
+    const usageFill = $('billingUsageFill');
+    const usageText = $('billingUsageText');
+    if (usageFill && usageText) {
+      if (isUnlimited) {
+        usageFill.style.width = used > 0 ? '20%' : '4%';
+        usageFill.classList.remove('is-warn', 'is-danger');
+        usageText.textContent = `${formatBytes(used)} used · Unlimited quota`;
+      } else {
+        const pctRaw = (used / quota) * 100;
+        usageFill.style.width = `${Math.min(100, Math.max(2, Math.round(pctRaw)))}%`;
+        usageFill.classList.toggle('is-danger', pctRaw >= 95);
+        usageFill.classList.toggle('is-warn', pctRaw >= 80 && pctRaw < 95);
+        usageText.textContent = `${formatBytes(used)} of ${formatBytes(quota)} used (${Math.min(100, Math.round(pctRaw))}%)`;
+      }
+    }
+
+    const ordersSec = $('billingOrdersSection');
+    const ordersList = $('billingOrdersList');
+    const orders = state.billing.orders || [];
+    if (ordersSec && ordersList) {
+      if (orders.length === 0) {
+        ordersSec.classList.add('hidden');
+      } else {
+        ordersSec.classList.remove('hidden');
+        ordersList.innerHTML = orders
+          .slice(0, 5)
+          .map((o) => {
+            const dt = o.createdAt ? new Date(o.createdAt).toLocaleDateString() : '';
+            const price = formatPlanPrice(o.amountCents, o.currency);
+            return `
+              <div class="manage-item">
+                <div>
+                  <strong>${safeHtml(o.planName || o.planId)} (${safeHtml(o.interval)})</strong>
+                  <div class="muted-text" style="font-size:12px;">${safeHtml(o.orderId)} · ${safeHtml(price)} · ${safeHtml(dt)}</div>
+                </div>
+                <span class="plan-pill ${o.status === 'paid' ? 'plan-pill--paid' : o.status === 'rejected' ? 'plan-pill--danger' : ''}">${safeHtml(o.status)}</span>
+              </div>
+            `;
+          })
+          .join('');
+      }
+    }
+  }
+
+  async function openBillingModal(noticeHtml = '', noticeWarn = false) {
+    if (!state.session) {
+      openLoginModal();
+      return;
+    }
+    const modal = $('billingModal');
+    if (!modal) return;
+    const notice = $('billingOrderNotice');
+    if (notice) {
+      if (noticeHtml) {
+        notice.innerHTML = noticeHtml;
+        notice.classList.toggle('billing-notice--warn', Boolean(noticeWarn));
+        notice.classList.remove('hidden');
+      } else {
+        notice.classList.add('hidden');
+      }
+    }
+    modal.classList.remove('hidden');
+    renderBillingModalSummary();
+    renderAllPricingGrids();
+    if (state.billing.plans.length === 0) {
+      await loadBillingPlans();
+    }
+    await loadBillingStatus();
+  }
+
+  function closeBillingModal() {
+    if ($('billingModal')) $('billingModal').classList.add('hidden');
+  }
+
+  async function startPlanCheckout(planId) {
+    if (!planId || planId === 'free') {
+      if (!state.session) openLoginModal();
+      return;
+    }
+    if (!state.session) {
+      try {
+        sessionStorage.setItem(
+          PENDING_PLAN_STORAGE_KEY,
+          JSON.stringify({ planId, interval: state.billing.interval })
+        );
+      } catch {}
+      openLoginModal();
+      return;
+    }
+
+    state.billing.checkoutBusy = true;
+    renderAllPricingGrids();
+    try {
+      const res = await apiFetch('/api/billing/checkout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          planId,
+          interval: state.billing.interval,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Could not start plan checkout.');
+      }
+
+      if (data.checkoutUrl) {
+        showToast('Redirecting to secure checkout…', 'mint');
+        window.location.assign(data.checkoutUrl);
+        return;
+      }
+
+      // Manual / admin-approved checkout fallback
+      const refId = safeHtml(data.orderId || '');
+      const instructions = safeHtml(
+        data.instructions || 'Your upgrade request has been recorded and is awaiting admin approval.'
+      );
+      await loadBillingStatus();
+      openBillingModal(
+        `<strong>Upgrade Request Recorded</strong> · Reference: <code>${refId}</code><br/>${instructions}`,
+        false
+      );
+      showToast('Upgrade request submitted!', 'mint');
+    } catch (err) {
+      showToast(err.message || 'Could not start checkout.', 'rose');
+    } finally {
+      state.billing.checkoutBusy = false;
+      renderAllPricingGrids();
+    }
+  }
+
+  async function cancelBillingSubscription() {
+    const btn = $('billingCancelRenewalBtn');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Canceling…';
+    }
+    try {
+      const res = await apiFetch('/api/billing/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Could not cancel subscription renewal.');
+      }
+      showToast(data.message || 'Renewal cancelled. Your quota stays active until period end.', 'amber');
+      await loadBillingStatus();
+    } catch (err) {
+      showToast(err.message || 'Could not cancel renewal.', 'rose');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'Cancel Renewal';
+      }
+    }
+  }
+
+  function scrollToPricingSection() {
+    if (state.session && state.activeView === 'gallery') {
+      openBillingModal();
+      return;
+    }
+    if (state.activeView !== 'landing') {
+      switchView('landing');
+    }
+    const sec = $('pricingSection');
+    if (sec) {
+      sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
   }
 
   // ==================== LOGIN FLOW (GOOGLE OAUTH PKCE) ====================
@@ -6144,6 +6568,112 @@
     return lastRes;
   }
 
+  function putDirectToS3(uploadUrl, file, contentType, onProgress) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      uploadState.activeXhrs.add(xhr);
+      xhr.open('PUT', uploadUrl, true);
+      if (contentType) {
+        xhr.setRequestHeader('Content-Type', contentType);
+      }
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && typeof onProgress === 'function') {
+          onProgress(ev.loaded);
+        }
+      };
+      const cleanup = () => uploadState.activeXhrs.delete(xhr);
+      xhr.onload = () => {
+        cleanup();
+        resolve({
+          status: xhr.status,
+          ok: xhr.status >= 200 && xhr.status < 300,
+        });
+      };
+      xhr.onerror = () => {
+        cleanup();
+        const err = new Error('Direct S3 upload network/CORS error');
+        err.isS3Cors = true;
+        reject(err);
+      };
+      xhr.onabort = () => {
+        cleanup();
+        const err = new Error('Cancelled');
+        err.isAbort = true;
+        reject(err);
+      };
+      xhr.send(file);
+    });
+  }
+
+  async function uploadFileDirectToS3(file, sha256, onProgress) {
+    const contentType = file.type || 'application/octet-stream';
+    const createdAt = file.lastModified ? new Date(file.lastModified).toISOString() : undefined;
+
+    const presignRes = await apiFetchUploadWithBackoff(
+      '/api/upload/presign',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          expectedHash: sha256,
+          fileName: file.name,
+          fileSize: file.size,
+          mimeType: contentType,
+          createdAt,
+        }),
+      },
+      file.name
+    );
+    const presignData = await presignRes.json().catch(() => ({}));
+    if (presignRes.status === 401 || presignRes.status === 507) {
+      return { status: presignRes.status, ok: false, data: presignData };
+    }
+    if (!presignRes.ok || !presignData.success) {
+      return null; // fall back to standard upload
+    }
+    if (presignData.isDuplicate || presignData.status === 'duplicate_verified') {
+      return { status: 200, ok: true, data: { success: true, isDuplicate: true } };
+    }
+    if (!presignData.uploadUrl || !presignData.objectKey) {
+      return null;
+    }
+
+    try {
+      const putRes = await putDirectToS3(presignData.uploadUrl, file, contentType, onProgress);
+      if (!putRes.ok) {
+        return null; // fall back to standard upload
+      }
+    } catch (err) {
+      if (err && err.isAbort) throw err;
+      if (err && err.isS3Cors) {
+        state.s3CorsFailed = true;
+        return null; // fall back seamlessly to VPS upload if bucket CORS isn't configured
+      }
+      throw err;
+    }
+
+    const confirmRes = await apiFetchUploadWithBackoff(
+      '/api/upload/confirm',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          expectedHash: sha256,
+          objectKey: presignData.objectKey,
+          fileName: file.name,
+          createdAt,
+        }),
+      },
+      file.name
+    );
+    const confirmData = await confirmRes.json().catch(() => ({}));
+    return {
+      status: confirmRes.status,
+      ok: confirmRes.ok,
+      data: confirmData,
+    };
+  }
+
   function sendUploadOnce(file, sha256, onProgress) {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
@@ -6483,16 +7013,20 @@
         }
       }
 
-      const useChunked = file.size >= CHUNKED_THRESHOLD_BYTES;
-      const res = useChunked
-        ? await uploadFileChunkedResumable(file, sha256, (loaded) => {
-            uploadState.inFlightBytes.set(file, Math.min(file.size, loaded));
-            renderUploadTray();
-          })
-        : await uploadFileWithProgress(file, sha256, (loaded) => {
-            uploadState.inFlightBytes.set(file, Math.min(file.size, loaded));
-            renderUploadTray();
-          });
+      const progressCb = (loaded) => {
+        uploadState.inFlightBytes.set(file, Math.min(file.size, loaded));
+        renderUploadTray();
+      };
+      let res = null;
+      if (state.whoami && state.whoami.s3Enabled && sha256 && !state.s3CorsFailed) {
+        res = await uploadFileDirectToS3(file, sha256, progressCb);
+      }
+      if (!res) {
+        const useChunked = file.size >= CHUNKED_THRESHOLD_BYTES;
+        res = useChunked
+          ? await uploadFileChunkedResumable(file, sha256, progressCb)
+          : await uploadFileWithProgress(file, sha256, progressCb);
+      }
 
       if (res.status === 401) {
         uploadState.cancelled = true;
@@ -6505,7 +7039,8 @@
         uploadState.quotaExceeded = true;
         uploadState.failedCount++;
         if (!uploadState.failedFiles.includes(file)) uploadState.failedFiles.push(file);
-        showToast(res.data.error || 'Server storage quota exceeded.', 'rose');
+        if ($('uploadUpgradeBtn')) $('uploadUpgradeBtn').classList.remove('hidden');
+        showToast(res.data.error || 'Storage quota exceeded. Upgrade your plan for more space.', 'rose');
         return;
       }
       if (!res.ok || !res.data.success) {
@@ -6617,6 +7152,7 @@
     if (!uploadState.isRunning) {
       uploadState.cancelled = false;
       uploadState.quotaExceeded = false;
+      if ($('uploadUpgradeBtn')) $('uploadUpgradeBtn').classList.add('hidden');
       uploadState.totalCount = 0;
       uploadState.completedCount = 0;
       uploadState.uploadedCount = 0;
@@ -6789,6 +7325,50 @@
     });
     $('tabGuideBtn').addEventListener('click', () => switchView('landing'));
     $('tabGalleryBtn').addEventListener('click', () => switchView('gallery'));
+    if ($('tabPricingBtn')) {
+      $('tabPricingBtn').addEventListener('click', scrollToPricingSection);
+    }
+    if ($('storageUpgradeBtn')) {
+      $('storageUpgradeBtn').addEventListener('click', () => openBillingModal());
+    }
+    if ($('accountManagePlanBtn')) {
+      $('accountManagePlanBtn').addEventListener('click', () => {
+        $('accountSecurityModal').classList.add('hidden');
+        openBillingModal();
+      });
+    }
+    if ($('uploadUpgradeBtn')) {
+      $('uploadUpgradeBtn').addEventListener('click', () => openBillingModal());
+    }
+    if ($('closeBillingModalBtn')) {
+      $('closeBillingModalBtn').addEventListener('click', closeBillingModal);
+    }
+    if ($('billingModal')) {
+      $('billingModal').addEventListener('click', (e) => {
+        if (e.target === $('billingModal')) closeBillingModal();
+      });
+    }
+    if ($('billingCancelRenewalBtn')) {
+      $('billingCancelRenewalBtn').addEventListener('click', cancelBillingSubscription);
+    }
+    for (const toggleId of ['landingBillingToggle', 'modalBillingToggle']) {
+      const wrap = $(toggleId);
+      if (!wrap) continue;
+      wrap.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-billing-interval]');
+        if (!btn) return;
+        setBillingInterval(btn.dataset.billingInterval);
+      });
+    }
+    for (const gridId of ['landingPlansGrid', 'billingPlansGrid']) {
+      const grid = $(gridId);
+      if (!grid) continue;
+      grid.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-choose-plan]');
+        if (!btn || btn.disabled) return;
+        startPlanCheckout(btn.dataset.choosePlan);
+      });
+    }
     $('navSignInBtn').addEventListener('click', () => openLoginModal());
     $('heroSignInBtn').addEventListener('click', () => {
       if (state.session) switchView('gallery');
@@ -7613,15 +8193,52 @@
     }
 
     updateAuthUI();
+    loadBillingPlans();
+
+    const initialPath = window.location.pathname;
+    const urlParams = new URLSearchParams(window.location.search);
+    const billingReturn = urlParams.get('billing');
 
     const wantGallery =
       justLoggedIn ||
-      window.location.pathname === '/gallery' ||
-      (Boolean(state.session) && window.location.pathname !== '/about');
+      initialPath === '/gallery' ||
+      (Boolean(state.session) && initialPath !== '/about' && initialPath !== '/pricing');
     if (wantGallery && state.session) {
       switchView('gallery');
     } else {
       switchView('landing');
+    }
+
+    if (initialPath === '/pricing') {
+      if (state.session) {
+        switchView('gallery');
+        setTimeout(() => openBillingModal(), 180);
+      } else {
+        setTimeout(() => {
+          const sec = $('pricingSection');
+          if (sec) sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 250);
+      }
+    } else if (state.session) {
+      if (billingReturn === 'success') {
+        showToast('Payment received! Refreshing your storage quota…', 'mint');
+        setTimeout(() => openBillingModal('<strong>Thank you!</strong> Your subscription is being activated and your storage quota will update immediately.'), 200);
+      } else if (billingReturn === 'cancelled') {
+        showToast('Checkout was cancelled. Your current plan is unchanged.', 'amber');
+      } else {
+        // If the user clicked a paid plan before Google Sign-In, open the billing modal automatically
+        try {
+          const rawPending = sessionStorage.getItem(PENDING_PLAN_STORAGE_KEY);
+          if (rawPending) {
+            sessionStorage.removeItem(PENDING_PLAN_STORAGE_KEY);
+            const pending = JSON.parse(rawPending);
+            if (pending && pending.interval) setBillingInterval(pending.interval);
+            if (pending && pending.planId && pending.planId !== 'free') {
+              setTimeout(() => openBillingModal(), 250);
+            }
+          }
+        } catch {}
+      }
     }
 
     // Ensure the signature Sunny loading animation plays cleanly without abrupt flicker (~480ms min)

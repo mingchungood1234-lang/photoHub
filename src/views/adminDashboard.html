@@ -334,6 +334,7 @@
       <!-- Tabs -->
       <div class="tabs" role="tablist">
         <button class="tab-btn active" data-tab="users">Users &amp; Folders (<span id="tabUserCount">0</span>)</button>
+        <button class="tab-btn" data-tab="billing">Subscriptions (<span id="tabBillingCount">0</span>)</button>
         <button class="tab-btn" data-tab="shares">Public Shares (<span id="tabShareCount">0</span>)</button>
         <button class="tab-btn" data-tab="jobs">Proxy Jobs &amp; 4K Uploads (<span id="tabJobCount">0</span>)</button>
       </div>
@@ -366,6 +367,30 @@
               </tr>
             </thead>
             <tbody id="usersBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- TAB 1B: SUBSCRIPTIONS & ORDERS -->
+      <section id="tabPanelBilling" class="panel hidden">
+        <div class="panel-head">
+          <h2>Subscription Orders (<span id="billingOrderCount">0</span>)</h2>
+          <span class="card-sub" id="billingProviderLabel">Provider: manual · Approve pending upgrade requests to raise user quotas immediately.</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Order ID</th>
+                <th>User</th>
+                <th>Plan &amp; Quota</th>
+                <th>Amount</th>
+                <th>Status</th>
+                <th>Created</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="billingOrdersBody"></tbody>
           </table>
         </div>
       </section>
@@ -446,6 +471,65 @@
     </div>
   </div>
 
+  <!-- Manage User Quota & Subscription Modal -->
+  <div id="quotaModal" class="hidden" style="position:fixed;inset:0;z-index:100;background:rgba(0,0,0,0.65);display:grid;place-items:center;padding:16px;">
+    <div class="card" style="width:min(480px,100%);border:1px solid var(--border);box-shadow:0 24px 60px rgba(0,0,0,0.5);">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+        <strong style="font-size:1.05rem;">Manage User Quota &amp; Plan</strong>
+        <button class="small" onclick="closeQuotaModal()">✕</button>
+      </div>
+      <div id="quotaModalUserLabel" style="font-size:0.85rem;color:var(--muted);margin-bottom:14px;"></div>
+
+      <div style="margin-bottom:12px;">
+        <div style="font-size:0.75rem;color:var(--muted);margin-bottom:6px;text-transform:uppercase;font-weight:700;">Quick Presets</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" class="small" onclick="applyQuotaPreset('default')">20 GB Default</button>
+          <button type="button" class="small" onclick="applyQuotaPreset('plus')">100 GB (Plus)</button>
+          <button type="button" class="small" onclick="applyQuotaPreset('pro')">500 GB (Pro)</button>
+          <button type="button" class="small" onclick="applyQuotaPreset('ultra')">1 TB (Ultra)</button>
+          <button type="button" class="small primary" onclick="applyQuotaPreset('unlimited')">Unlimited</button>
+        </div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px;">
+        <label style="display:flex;flex-direction:column;gap:4px;font-size:0.8rem;color:var(--muted);">
+          <span>Plan</span>
+          <select id="quotaModalPlan">
+            <option value="free">Free</option>
+            <option value="plus">Plus</option>
+            <option value="pro">Pro</option>
+            <option value="ultra">Ultra</option>
+            <option value="custom">Custom</option>
+          </select>
+        </label>
+        <label style="display:flex;flex-direction:column;gap:4px;font-size:0.8rem;color:var(--muted);">
+          <span>Quota Mode</span>
+          <select id="quotaModalMode" onchange="onQuotaModeChange()">
+            <option value="custom_gb">Custom GB</option>
+            <option value="default">Free Default (20 GB)</option>
+            <option value="unlimited">Unlimited</option>
+          </select>
+        </label>
+      </div>
+
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:16px;">
+        <label id="quotaModalGbWrap" style="display:flex;flex-direction:column;gap:4px;font-size:0.8rem;color:var(--muted);">
+          <span>Custom Quota (GB)</span>
+          <input id="quotaModalGbInput" type="number" min="1" step="1" placeholder="e.g. 100" />
+        </label>
+        <label style="display:flex;flex-direction:column;gap:4px;font-size:0.8rem;color:var(--muted);">
+          <span>Expiry Date (optional)</span>
+          <input id="quotaModalExpiryInput" type="date" />
+        </label>
+      </div>
+
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button type="button" onclick="closeQuotaModal()">Cancel</button>
+        <button type="button" class="primary" id="quotaModalSaveBtn" onclick="saveUserQuotaModal()">Save Changes</button>
+      </div>
+    </div>
+  </div>
+
   <script>
     const STORAGE_KEY = 'photohub_admin_key';
     let lastData = null;
@@ -503,6 +587,7 @@
       activeTab = tab;
       document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
       document.getElementById('tabPanelUsers').classList.toggle('hidden', tab !== 'users');
+      document.getElementById('tabPanelBilling').classList.toggle('hidden', tab !== 'billing');
       document.getElementById('tabPanelShares').classList.toggle('hidden', tab !== 'shares');
       document.getElementById('tabPanelJobs').classList.toggle('hidden', tab !== 'jobs');
     }
@@ -639,11 +724,16 @@
         banner.classList.add('hidden');
       }
 
+      const billing = data.billing || {};
+      const billingOrders = billing.orders || [];
       document.getElementById('tabUserCount').textContent = String((cap.users || []).length);
+      document.getElementById('tabBillingCount').textContent =
+        billing.pendingCount > 0 ? `${billing.pendingCount} pending` : String(billingOrders.length);
       document.getElementById('tabShareCount').textContent = String(shares.length);
       document.getElementById('tabJobCount').textContent = String(chunked.length + (pq.recentJobs || []).length);
 
       renderUsersTable(cap.users || []);
+      renderBillingOrdersTable(billing);
       renderSharesTable(shares);
       renderJobsTables(chunked, pq.recentJobs || []);
     }
@@ -678,24 +768,29 @@
       tbody.innerHTML = filtered.map((u) => {
         const badgeCls = u.authType === 'google' ? 'blue' : u.authType === 'api_key' ? 'orange' : 'green';
         const badgeLabel = u.authType === 'google' ? 'Google' : u.authType === 'api_key' ? 'USER_KEYS' : 'Root';
+        const planLabel = String(u.plan || 'free').toUpperCase();
+        const planBadgeCls = u.plan && u.plan !== 'free' ? 'green' : 'orange';
         const pct = u.usagePercent !== null ? u.usagePercent : 0;
-        const fillCls = pct >= 90 ? 'danger' : pct >= 75 ? 'warn' : '';
+        const fillCls = u.isOverQuota || pct >= 95 ? 'danger' : pct >= 80 ? 'warn' : '';
         const quotaText = u.quotaBytes ? `${fmtBytes(u.usedBytes)} / ${fmtBytes(u.quotaBytes)} (${pct}%)` : `${fmtBytes(u.usedBytes)} / Unlimited`;
+        const reservedNote = u.reservedBytes > 0 ? `<div style="font-size:0.72rem;color:var(--muted);">+${fmtBytes(u.reservedBytes)} in-flight</div>` : '';
+        const overPill = u.isOverQuota ? ' <span class="badge red">Over Quota</span>' : '';
         const editBtn = u.authType === 'google'
-          ? `<button class="small" onclick="editUserQuota('${esc(u.id)}', '${esc(u.email || u.displayName)}', ${u.quotaBytes || 0})">Quota</button>`
+          ? `<button class="small primary" onclick="openQuotaModal('${esc(u.id)}')">Manage Quota</button>`
           : '';
         return `<tr>
           <td>
-            <div style="font-weight:700;">${esc(u.displayName)} <span class="badge ${badgeCls}">${badgeLabel}</span></div>
-            <div style="font-size:0.78rem;color:var(--muted);">${esc(u.email || 'Node: ' + u.nodeId)}</div>
+            <div style="font-weight:700;">${esc(u.displayName)} <span class="badge ${badgeCls}">${badgeLabel}</span> <span class="badge ${planBadgeCls}">${esc(planLabel)}</span>${overPill}</div>
+            <div style="font-size:0.78rem;color:var(--muted);">${esc(u.email || 'Node: ' + u.nodeId)}${u.subscriptionExpiresAt ? ' · Exp: ' + new Date(u.subscriptionExpiresAt).toLocaleDateString() : ''}</div>
           </td>
           <td><code>${esc(u.folderName)}</code></td>
           <td>${u.itemCount.toLocaleString()} <span style="color:var(--muted);">· ${u.albumCount || 0} alb</span></td>
           <td>${fmtBytes(u.mastersBytes)} <span style="color:var(--muted);">· ${fmtBytes(u.proxiesBytes)} · ${fmtBytes(u.trashBytes || 0)}</span></td>
           <td><span class="badge ${(u.proxyCoveragePct ?? 100) >= 90 ? 'green' : 'orange'}">${u.proxyCoveragePct ?? 100}%</span></td>
-          <td style="min-width:160px;">
+          <td style="min-width:170px;">
             <div>${quotaText}</div>
-            ${u.quotaBytes ? `<div class="progress-track"><div class="progress-fill ${fillCls}" style="width:${pct}%"></div></div>` : ''}
+            ${u.quotaBytes ? `<div class="progress-track"><div class="progress-fill ${fillCls}" style="width:${Math.min(100, pct)}%"></div></div>` : ''}
+            ${reservedNote}
           </td>
           <td>
             <div style="display:flex;gap:5px;flex-wrap:wrap;">
@@ -706,6 +801,167 @@
           </td>
         </tr>`;
       }).join('');
+    }
+
+    function renderBillingOrdersTable(billing) {
+      const orders = (billing && billing.orders) || [];
+      document.getElementById('billingOrderCount').textContent = String(orders.length);
+      document.getElementById('billingProviderLabel').textContent =
+        `Provider: ${billing.provider || 'manual'} · Currency: ${billing.currency || 'USD'} · Approve pending requests to raise user quotas immediately.`;
+      const tbody = document.getElementById('billingOrdersBody');
+      if (!orders.length) {
+        tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:26px;">No subscription orders yet.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = orders.map((o) => {
+        const statusCls = o.status === 'paid' ? 'green' : o.status === 'rejected' ? 'red' : 'orange';
+        const amountStr = o.amountCents > 0 ? `${esc(o.currency || 'USD')} ${(o.amountCents / 100).toFixed(2)}` : 'Free';
+        const isPending = o.status === 'pending_payment' || o.status === 'pending';
+        const actions = isPending
+          ? `<div style="display:flex;gap:5px;">
+               <button class="small primary" onclick="approveBillingOrder('${esc(o.orderId)}')">Approve</button>
+               <button class="small danger" onclick="rejectBillingOrder('${esc(o.orderId)}')">Reject</button>
+             </div>`
+          : `<span style="font-size:0.75rem;color:var(--muted);">${esc(o.note || o.status)}</span>`;
+        return `<tr>
+          <td><code>${esc(o.orderId)}</code></td>
+          <td><div>${esc(o.userEmail || o.userSub || '—')}</div><div style="font-size:0.74rem;color:var(--muted);">${esc(o.provider)}</div></td>
+          <td><strong>${esc(o.planName || o.planId)}</strong> (${esc(o.interval)})<div style="font-size:0.74rem;color:var(--muted);">${fmtBytes(o.quotaBytes)}</div></td>
+          <td>${amountStr}</td>
+          <td><span class="badge ${statusCls}">${esc(o.status)}</span></td>
+          <td>${o.createdAt ? new Date(o.createdAt).toLocaleString() : '—'}</td>
+          <td>${actions}</td>
+        </tr>`;
+      }).join('');
+    }
+
+    async function approveBillingOrder(orderId) {
+      if (!confirm(`Approve order ${orderId} and immediately upgrade this user's storage quota?`)) return;
+      const res = await fetch(`/api/admin/billing/orders/${encodeURIComponent(orderId)}/approve`, {
+        method: 'POST',
+        headers: getHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({}),
+      });
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        alert(out.error || 'Failed to approve order');
+        return;
+      }
+      await loadOverview();
+    }
+
+    async function rejectBillingOrder(orderId) {
+      if (!confirm(`Reject order ${orderId}?`)) return;
+      const res = await fetch(`/api/admin/billing/orders/${encodeURIComponent(orderId)}/reject`, {
+        method: 'POST',
+        headers: getHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({}),
+      });
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        alert(out.error || 'Failed to reject order');
+        return;
+      }
+      await loadOverview();
+    }
+
+    let quotaModalTargetUser = null;
+
+    function openQuotaModal(userId) {
+      const users = (lastData && lastData.capacity && lastData.capacity.users) || [];
+      const u = users.find((x) => x.id === userId);
+      if (!u) return;
+      quotaModalTargetUser = u;
+      document.getElementById('quotaModalUserLabel').textContent = `${u.displayName} (${u.email || u.folderName}) · Currently ${fmtBytes(u.usedBytes)} used`;
+      document.getElementById('quotaModalPlan').value = u.plan || 'free';
+      if (!u.quotaBytes) {
+        document.getElementById('quotaModalMode').value = 'unlimited';
+        document.getElementById('quotaModalGbInput').value = '';
+      } else {
+        document.getElementById('quotaModalMode').value = 'custom_gb';
+        document.getElementById('quotaModalGbInput').value = String(Math.max(1, Math.round(u.quotaBytes / (1024 * 1024 * 1024))));
+      }
+      document.getElementById('quotaModalExpiryInput').value = u.subscriptionExpiresAt ? String(u.subscriptionExpiresAt).slice(0, 10) : '';
+      onQuotaModeChange();
+      document.getElementById('quotaModal').classList.remove('hidden');
+    }
+
+    function closeQuotaModal() {
+      quotaModalTargetUser = null;
+      document.getElementById('quotaModal').classList.add('hidden');
+    }
+
+    function onQuotaModeChange() {
+      const mode = document.getElementById('quotaModalMode').value;
+      document.getElementById('quotaModalGbWrap').style.opacity = mode === 'custom_gb' ? '1' : '0.45';
+      document.getElementById('quotaModalGbInput').disabled = mode !== 'custom_gb';
+    }
+
+    function applyQuotaPreset(preset) {
+      if (preset === 'default') {
+        document.getElementById('quotaModalPlan').value = 'free';
+        document.getElementById('quotaModalMode').value = 'default';
+      } else if (preset === 'plus') {
+        document.getElementById('quotaModalPlan').value = 'plus';
+        document.getElementById('quotaModalMode').value = 'custom_gb';
+        document.getElementById('quotaModalGbInput').value = '100';
+      } else if (preset === 'pro') {
+        document.getElementById('quotaModalPlan').value = 'pro';
+        document.getElementById('quotaModalMode').value = 'custom_gb';
+        document.getElementById('quotaModalGbInput').value = '500';
+      } else if (preset === 'ultra') {
+        document.getElementById('quotaModalPlan').value = 'ultra';
+        document.getElementById('quotaModalMode').value = 'custom_gb';
+        document.getElementById('quotaModalGbInput').value = '1024';
+      } else if (preset === 'unlimited') {
+        document.getElementById('quotaModalPlan').value = 'custom';
+        document.getElementById('quotaModalMode').value = 'unlimited';
+      }
+      onQuotaModeChange();
+    }
+
+    async function saveUserQuotaModal() {
+      if (!quotaModalTargetUser) return;
+      const mode = document.getElementById('quotaModalMode').value;
+      const plan = document.getElementById('quotaModalPlan').value;
+      const expiryRaw = document.getElementById('quotaModalExpiryInput').value;
+      const payload = {
+        plan,
+        subscriptionExpiresAt: expiryRaw ? new Date(expiryRaw + 'T23:59:59Z').toISOString() : null,
+      };
+      if (mode === 'default') {
+        payload.resetToDefault = true;
+      } else if (mode === 'unlimited') {
+        payload.unlimited = true;
+      } else {
+        const gb = Number(document.getElementById('quotaModalGbInput').value);
+        if (!Number.isFinite(gb) || gb <= 0) {
+          alert('Please enter a positive number of GB.');
+          return;
+        }
+        payload.quotaBytes = Math.round(gb * 1024 * 1024 * 1024);
+      }
+
+      const btn = document.getElementById('quotaModalSaveBtn');
+      btn.disabled = true;
+      btn.textContent = 'Saving…';
+      try {
+        const res = await fetch(`/api/admin/users/${encodeURIComponent(quotaModalTargetUser.id)}/quota`, {
+          method: 'PATCH',
+          headers: getHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify(payload),
+        });
+        const out = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          alert(out.error || 'Failed to update quota');
+          return;
+        }
+        closeQuotaModal();
+        await loadOverview();
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Save Changes';
+      }
     }
 
     function renderSharesTable(shares) {

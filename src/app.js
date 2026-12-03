@@ -63,9 +63,11 @@ const { createPhotoController } = require('./controllers/photoController');
 const { createShareController } = require('./controllers/shareController');
 const { createAlbumController } = require('./controllers/albumController');
 const { createAdminController } = require('./controllers/adminController');
+const { createBillingController } = require('./controllers/billingController');
 const { ShareStore } = require('./services/shareService');
 const { AlbumStore } = require('./services/albumService');
 const { SessionStore, parseCookieHeader, SESSION_COOKIE_NAME } = require('./services/sessionStoreService');
+const { BillingService } = require('./services/billingService');
 const { ProxyQueueService } = require('./services/proxyQueueService');
 const { configureProxyService } = require('./services/proxyService');
 const { ChunkedUploadService } = require('./services/chunkedUploadService');
@@ -110,6 +112,9 @@ async function createApp(configOverrides = {}) {
   const sessionStore = new SessionStore(config.dataDir);
   await sessionStore.init();
 
+  const billingService = new BillingService({ config, userDirectory });
+  await billingService.init();
+
   configureProxyService(config.videoTranscode);
   const queueConcurrency =
     (config.videoTranscode && config.videoTranscode.proxyQueueConcurrency) ||
@@ -137,6 +142,7 @@ async function createApp(configOverrides = {}) {
   app.locals.sessionSecret = sessionSecret;
   app.locals.quotaReservationService = quotaReservationService;
   app.locals.pendingS3UploadStore = pendingS3UploadStore;
+  app.locals.billingService = billingService;
   app.locals.runStorageHygiene = (opts = {}) =>
     runStorageHygiene({
       config,
@@ -336,6 +342,13 @@ async function createApp(configOverrides = {}) {
     }),
   };
 
+  // Raw-body billing webhooks MUST be mounted before `express.json()` so HMAC signatures hash exact raw bytes
+  app.post(
+    '/api/billing/webhook/:provider',
+    express.raw({ type: '*/*', limit: '1mb' }),
+    (req, res, next) => controllers.billingController.handleWebhook(req, res, next)
+  );
+
   // Allow larger JSON payload ONLY on base64 proxy registration; tighten all other JSON endpoints to 2 MB to prevent OOM floods
   app.use(['/api/proxy/register', '/api/web-node/proxy/register'], express.json({ limit: '25mb' }));
   app.use(express.json({ limit: '2mb' }));
@@ -382,9 +395,12 @@ async function createApp(configOverrides = {}) {
     photoController: createPhotoController({ config }),
     albumController: createAlbumController({ albumStore }),
     shareController: createShareController({ config, shareStore, contextService, albumStore }),
+    billingController: createBillingController({ config, billingService, contextService, userDirectory }),
     adminController: createAdminController({
       config,
       pendingS3UploadStore,
+      billingService,
+      quotaReservationService,
       contextService,
       userDirectory,
       nodeAllocationService,
@@ -565,7 +581,7 @@ async function createApp(configOverrides = {}) {
   // Same-origin Gateway proxy for web gallery users assigned to a remote STORAGE_NODE
   // (eliminates CORS, HTTPS->HTTP mixed-content blocks, and private LAN/Tailscale node reachability issues).
   const WEB_PROXY_ALLOWED_PATH_RE =
-    /^\/(whoami|storage|auth\/sessions(?:\/revoke)?|account(?:\/delete)?|photos(?:\/(?:delete|protect-original|trash|trash\/restore|trash\/empty|download-zip|memories|map|cleanup-suggestions))?|photo\/[^/]+(?:\/(?:preview|video-proxy|protect-original|favorite|metadata))?|proxy\/(?:generate|register|[^/]+\/video)|albums(?:\/[^/]+(?:\/photos(?:\/remove)?)?)?|shares(?:\/[^/]+)?|upload(?:\/chunked\/(?:init|[^/]+(?:\/(?:complete|part\/\d+))?))?|check(?:\/[^/]+)?)$/;
+    /^\/(whoami|storage|auth\/sessions(?:\/revoke)?|account(?:\/delete)?|billing\/(?:plans|status|checkout|cancel)|photos(?:\/(?:delete|protect-original|trash|trash\/restore|trash\/empty|download-zip|memories|map|cleanup-suggestions))?|photo\/[^/]+(?:\/(?:preview|video-proxy|protect-original|favorite|metadata))?|proxy\/(?:generate|register|[^/]+\/video)|albums(?:\/[^/]+(?:\/photos(?:\/remove)?)?)?|shares(?:\/[^/]+)?|upload(?:\/(?:presign|confirm|chunked\/(?:init|[^/]+(?:\/(?:complete|part\/\d+))?)))?|check(?:\/[^/]+)?)$/;
   app.use(async (req, res, next) => {
     if (!req.path.startsWith('/api/web-node/')) return next();
     const subPath = req.path.slice('/api/web-node'.length);
@@ -697,6 +713,7 @@ async function createApp(configOverrides = {}) {
     const fetchOpts = {
       method: req.method,
       headers: upstreamHeaders,
+      redirect: 'manual',
     };
     if (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH') {
       const contentType = String(req.headers['content-type'] || '').toLowerCase();
@@ -742,6 +759,7 @@ async function createApp(configOverrides = {}) {
         'x-master-sha256',
         'x-thumb-cache',
         'retry-after',
+        'location',
       ];
       for (const h of passthroughHeaders) {
         if (h === 'content-length' && bodyWasDecompressed) continue;
@@ -749,7 +767,12 @@ async function createApp(configOverrides = {}) {
         if (val !== null) res.setHeader(h, val);
       }
 
-      if (upstreamRes.status === 204 || upstreamRes.status === 304 || !upstreamRes.body) {
+      if (
+        upstreamRes.status === 204 ||
+        upstreamRes.status === 304 ||
+        (upstreamRes.status >= 300 && upstreamRes.status < 400) ||
+        !upstreamRes.body
+      ) {
         res.off('close', onClientClose);
         return res.end();
       }
@@ -815,6 +838,7 @@ async function createApp(configOverrides = {}) {
   app.get('/auth/callback', sendWebApp);
   app.get('/gallery', sendWebApp);
   app.get('/about', sendWebApp);
+  app.get('/pricing', sendWebApp);
 
   // Mount all `/api/*` routes, `/admin` web page, and register errorMiddleware LAST (Express error-handler rule)
   app.get('/admin', controllers.adminController.getDashboardPage);

@@ -36,6 +36,8 @@ function createAdminController({
   proxyQueue = null,
   chunkedUploadService = null,
   pendingS3UploadStore = null,
+  billingService = null,
+  quotaReservationService = null,
 }) {
   function getHashIndexForFolderKey(folderKey) {
     if (!folderKey || folderKey === '__ROOT__' || folderKey === '/') {
@@ -92,6 +94,19 @@ function createAdminController({
         for (const row of capacity.users || []) {
           const ctx = getHashIndexForFolderKey(row.folderKey);
           row.albumCount = albumStats.countsByFolder.get(row.folderKey) || 0;
+          const userRec =
+            (row.id && userDirectory.getBySub(row.id)) ||
+            (row.email && userDirectory.getByEmail(row.email)) ||
+            null;
+          row.reservedBytes = quotaReservationService
+            ? quotaReservationService.getReservedBytes(row.folderKey || '__ROOT__')
+            : 0;
+          row.plan = (userRec && userRec.plan) || 'free';
+          row.subscriptionStatus = (userRec && userRec.subscriptionStatus) || 'none';
+          row.subscriptionInterval = (userRec && userRec.subscriptionInterval) || null;
+          row.subscriptionExpiresAt = (userRec && userRec.subscriptionExpiresAt) || null;
+          row.effectiveQuotaBytes = row.quotaBytes !== undefined ? row.quotaBytes : null;
+          row.isOverQuota = Boolean(row.quotaBytes && row.quotaBytes > 0 && row.usedBytes >= row.quotaBytes);
           if (ctx && ctx.hashIndex) {
             const usage = ctx.hashIndex.getStorageUsage();
             row.trashBytes = usage.trashBytes || 0;
@@ -150,6 +165,10 @@ function createAdminController({
           : { queued: 0, active: 0, completed: 0, skipped: 0, failed: 0, recentJobs: [], capabilities: await getProxyCapabilities() };
         const activeShares = shareStore ? shareStore.listAll() : [];
         const chunkedUploads = chunkedUploadService ? chunkedUploadService.listActiveSessions() : [];
+        const billingOrders = billingService ? billingService.listAllOrders({ limit: 50 }) : [];
+        const pendingBillingOrdersCount = billingOrders.filter(
+          (o) => o.status === 'pending_payment' || o.status === 'pending'
+        ).length;
         const mem = process.memoryUsage();
 
         return res.json({
@@ -161,6 +180,12 @@ function createAdminController({
             googleEnabled: Boolean(config.googleClientId && config.googleClientSecret),
             nodeCount: config.storageNodes.length || 1,
             nodeAllocationMode: config.nodeAllocationMode || 'ordered',
+          },
+          billing: {
+            provider: billingService ? billingService.getActiveProvider() : 'manual',
+            currency: (config.billing && config.billing.currency) || 'USD',
+            pendingCount: pendingBillingOrdersCount,
+            orders: billingOrders,
           },
           system: {
             nodeVersion: process.version,
@@ -369,10 +394,20 @@ function createAdminController({
         if (body.plan !== undefined) {
           updatePayload.plan = body.plan;
         }
+        if (body.subscriptionStatus !== undefined) {
+          updatePayload.subscriptionStatus = body.subscriptionStatus;
+        }
+        if (body.subscriptionInterval !== undefined) {
+          updatePayload.subscriptionInterval = body.subscriptionInterval;
+        }
         if (body.subscriptionExpiresAt !== undefined) {
           updatePayload.subscriptionExpiresAt = body.subscriptionExpiresAt;
         }
-        if (body.quotaBytes !== undefined) {
+        if (body.resetToDefault === true) {
+          updatePayload.resetToDefault = true;
+        } else if (body.unlimited === true) {
+          updatePayload.unlimited = true;
+        } else if (body.quotaBytes !== undefined) {
           if (body.quotaBytes === null) {
             updatePayload.quotaBytes = null;
           } else {
@@ -383,7 +418,7 @@ function createAdminController({
                 error: '"quotaBytes" must be a non-negative number or null.',
               });
             }
-            updatePayload.quotaBytes = parsedBytes === 0 ? null : Math.floor(parsedBytes);
+            updatePayload.quotaBytes = Math.floor(parsedBytes);
           }
         } else if (body.quotaGb !== undefined) {
           const parsedGb = Number(body.quotaGb);
@@ -394,23 +429,87 @@ function createAdminController({
             });
           }
           updatePayload.quotaBytes = parsedGb === 0 ? null : gbToBytes(parsedGb);
-        } else if (body.plan === undefined && body.subscriptionExpiresAt === undefined) {
+        } else if (
+          body.plan === undefined &&
+          body.subscriptionExpiresAt === undefined &&
+          body.subscriptionStatus === undefined
+        ) {
           return res.status(400).json({
             success: false,
-            error: 'Provide at least one of "plan", "quotaGb", "quotaBytes", or "subscriptionExpiresAt".',
+            error:
+              'Provide at least one of "plan", "quotaGb", "quotaBytes", "unlimited", "resetToDefault", or "subscriptionExpiresAt".',
           });
         }
 
-        const updated = await userDirectory.updateUserPlan(target, updatePayload);
+        const updated = await userDirectory.updateUserQuota(target, updatePayload);
         if (!updated) {
           return res.status(404).json({
             success: false,
             error: 'User record not found in users.json.',
           });
         }
+        const effectiveQuotaBytes = contextService.getQuotaBytesForContext({
+          folderName: updated.folderName,
+          email: updated.email,
+          sub: updated.sub,
+        });
         return res.json({
           success: true,
           user: updated,
+          effectiveQuotaBytes,
+        });
+      } catch (err) {
+        return res.status(err.statusCode || 500).json({ success: false, error: err.message });
+      }
+    },
+
+    async listBillingOrders(req, res) {
+      try {
+        if (!billingService) {
+          return res.status(501).json({ success: false, error: 'Billing service unavailable.' });
+        }
+        const status = req.query && req.query.status ? String(req.query.status).trim() : null;
+        const orders = billingService.listAllOrders({ status, limit: 200 });
+        return res.json({
+          success: true,
+          provider: billingService.getActiveProvider(),
+          total: orders.length,
+          orders,
+        });
+      } catch (err) {
+        return res.status(500).json({ success: false, error: err.message });
+      }
+    },
+
+    async approveBillingOrder(req, res) {
+      try {
+        if (!billingService) {
+          return res.status(501).json({ success: false, error: 'Billing service unavailable.' });
+        }
+        const orderId = String((req.params && req.params.orderId) || '').trim();
+        const result = await billingService.activateOrder(orderId);
+        return res.json({
+          success: true,
+          alreadyProcessed: Boolean(result.alreadyProcessed),
+          order: result.order,
+          user: result.user,
+        });
+      } catch (err) {
+        return res.status(err.statusCode || 500).json({ success: false, error: err.message });
+      }
+    },
+
+    async rejectBillingOrder(req, res) {
+      try {
+        if (!billingService) {
+          return res.status(501).json({ success: false, error: 'Billing service unavailable.' });
+        }
+        const orderId = String((req.params && req.params.orderId) || '').trim();
+        const note = req.body && req.body.note ? String(req.body.note).slice(0, 240) : 'Rejected via Admin Dashboard';
+        const order = await billingService.rejectOrder(orderId, note);
+        return res.json({
+          success: true,
+          order,
         });
       } catch (err) {
         return res.status(err.statusCode || 500).json({ success: false, error: err.message });

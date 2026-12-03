@@ -231,6 +231,12 @@ function getConfig(overrides = {}) {
     if (overrides.freeTierQuotaGb !== undefined) {
       return gbToBytes(overrides.freeTierQuotaGb);
     }
+    if (overrides.defaultFreeQuotaGb !== undefined) {
+      return Math.max(0, Math.round(Number(overrides.defaultFreeQuotaGb) * 1024 * 1024 * 1024) || 0);
+    }
+    if (process.env.DEFAULT_FREE_QUOTA_GB !== undefined && String(process.env.DEFAULT_FREE_QUOTA_GB).trim() !== '') {
+      return Math.max(0, Math.round(Number(process.env.DEFAULT_FREE_QUOTA_GB) * 1024 * 1024 * 1024) || 0);
+    }
     if (process.env.FREE_TIER_QUOTA_GB !== undefined && String(process.env.FREE_TIER_QUOTA_GB).trim() !== '') {
       return gbToBytes(process.env.FREE_TIER_QUOTA_GB);
     }
@@ -452,13 +458,25 @@ function getConfig(overrides = {}) {
             process.env.S3_FORCE_PATH_STYLE ??
             'true'
         ).toLowerCase() !== 'false',
-      // Stream S3 reads through the backend (supports full Range seeking & avoids browser CORS errors on MEGA S4)
+      // Stream S3 reads through the backend (true) or 302 redirect directly to S3 presigned GET (false)
       streamProxy:
         String(
           overrides.s3StreamProxy ??
             process.env.S3_STREAM_PROXY ??
             'true'
         ).toLowerCase() !== 'false',
+      // Confirm mode for /api/upload/confirm: 'head' (zero-gateway HeadObject) or 'stream' (full SHA-256 download)
+      confirmVerifyMode: (() => {
+        const raw = String(
+          overrides.s3ConfirmVerifyMode ??
+            process.env.S3_CONFIRM_VERIFY_MODE ??
+            ''
+        ).trim().toLowerCase();
+        if (raw === 'head' || raw === 'stream') return raw;
+        const backendRaw = String(overrides.storageBackend ?? process.env.STORAGE_BACKEND ?? 'disk').trim().toLowerCase();
+        const isDirectS3 = backendRaw === 's3' || backendRaw === 's4' || backendRaw === 'mega-s4' || backendRaw === 'megas4' || backendRaw === 'object';
+        return isDirectS3 ? 'head' : 'stream';
+      })(),
       multipartThresholdBytes:
         Math.max(
           5,
@@ -473,6 +491,23 @@ function getConfig(overrides = {}) {
         ) *
         1024 *
         1024,
+    },
+    billing: {
+      provider: String(overrides.billingProvider ?? process.env.BILLING_PROVIDER ?? 'manual')
+        .trim()
+        .toLowerCase(),
+      currency: String(overrides.billingCurrency ?? process.env.BILLING_CURRENCY ?? 'USD')
+        .trim()
+        .toUpperCase(),
+      plansJson: overrides.billingPlansJson ?? process.env.BILLING_PLANS_JSON ?? '',
+      stripeSecretKey: String(overrides.stripeSecretKey ?? process.env.STRIPE_SECRET_KEY ?? '').trim(),
+      stripeWebhookSecret: String(overrides.stripeWebhookSecret ?? process.env.STRIPE_WEBHOOK_SECRET ?? '').trim(),
+      chipApiKey: String(overrides.chipApiKey ?? process.env.CHIP_API_KEY ?? '').trim(),
+      chipBrandId: String(overrides.chipBrandId ?? process.env.CHIP_BRAND_ID ?? '').trim(),
+      chipWebhookSecret: String(overrides.chipWebhookSecret ?? process.env.CHIP_WEBHOOK_SECRET ?? '').trim(),
+      billplzApiKey: String(overrides.billplzApiKey ?? process.env.BILLPLZ_API_KEY ?? '').trim(),
+      billplzCollectionId: String(overrides.billplzCollectionId ?? process.env.BILLPLZ_COLLECTION_ID ?? '').trim(),
+      billplzXSignatureKey: String(overrides.billplzXSignatureKey ?? process.env.BILLPLZ_X_SIGNATURE_KEY ?? '').trim(),
     },
     // Hardware-accelerated video proxy transcoding (NVIDIA NVENC on GPU storage nodes, auto CPU fallback on VPS)
     videoTranscode: (() => {

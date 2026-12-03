@@ -335,11 +335,18 @@ class UserDirectory {
       const raw = await fsp.readFile(this.filePath, 'utf8');
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object') {
+        const VALID_PLANS = new Set(['free', 'plus', 'pro', 'ultra', 'custom']);
         for (const [sub, rec] of Object.entries(parsed)) {
           if (rec && (rec.folderName !== undefined || rec.email)) {
             // Seamlessly migrate legacy users.json entries with default plan/subscription fields
-            if (!rec.plan || (rec.plan !== 'free' && rec.plan !== 'pro')) {
+            if (!rec.plan || !VALID_PLANS.has(rec.plan)) {
               rec.plan = 'free';
+            }
+            if (!rec.subscriptionStatus) {
+              rec.subscriptionStatus = rec.plan === 'free' ? 'none' : 'active';
+            }
+            if (rec.subscriptionInterval === undefined) {
+              rec.subscriptionInterval = null;
             }
             if (rec.subscriptionExpiresAt === undefined) {
               rec.subscriptionExpiresAt = null;
@@ -400,48 +407,108 @@ class UserDirectory {
     return record;
   }
 
-  async updateUserPlan(userIdOrEmail, { plan, quotaBytes, subscriptionExpiresAt } = {}) {
+  async updateUserQuota(identifier, patch = {}) {
+    return this.updateUserPlan(identifier, patch);
+  }
+
+  async updateUserPlan(
+    userIdOrEmail,
+    {
+      plan,
+      quotaBytes,
+      unlimited,
+      resetToDefault,
+      subscriptionStatus,
+      subscriptionInterval,
+      subscriptionExpiresAt,
+      billingCustomerId,
+      billingSubscriptionId,
+    } = {}
+  ) {
     const key = String(userIdOrEmail || '').trim();
     const record = this.getBySub(key) || this.getByEmail(key);
     if (!record) return null;
 
-    if (plan !== undefined) {
-      const cleanPlan = String(plan || 'free').trim().toLowerCase();
-      if (cleanPlan !== 'free' && cleanPlan !== 'pro') {
-        const err = new Error('Invalid plan. Must be "free" or "pro".');
-        err.statusCode = 400;
-        throw err;
-      }
-      record.plan = cleanPlan;
-    } else if (!record.plan) {
+    const VALID_PLANS = new Set(['free', 'plus', 'pro', 'ultra', 'custom']);
+    const VALID_STATUSES = new Set(['none', 'active', 'canceling', 'expired']);
+
+    if (resetToDefault === true) {
       record.plan = 'free';
-    }
-
-    if (quotaBytes !== undefined) {
-      if (quotaBytes === null) {
-        delete record.quotaBytesOverride;
-        record.quotaBytes = null;
-      } else {
-        const cleanBytes = Math.max(0, Number(quotaBytes) || 0);
-        record.quotaBytesOverride = cleanBytes;
-        record.quotaBytes = cleanBytes;
-      }
-    }
-
-    if (subscriptionExpiresAt !== undefined) {
-      if (subscriptionExpiresAt === null || subscriptionExpiresAt === '') {
-        record.subscriptionExpiresAt = null;
-      } else {
-        const parsed = new Date(subscriptionExpiresAt);
-        if (Number.isNaN(parsed.getTime())) {
-          const err = new Error('Invalid "subscriptionExpiresAt" ISO-8601 timestamp.');
+      delete record.quotaBytesOverride;
+      record.quotaBytes = null;
+      record.subscriptionStatus = 'none';
+      record.subscriptionInterval = null;
+      record.subscriptionExpiresAt = null;
+    } else {
+      if (plan !== undefined) {
+        const cleanPlan = String(plan || 'free').trim().toLowerCase();
+        if (!VALID_PLANS.has(cleanPlan)) {
+          const err = new Error('Invalid plan. Must be one of: free, plus, pro, ultra, custom.');
           err.statusCode = 400;
           throw err;
         }
-        record.subscriptionExpiresAt = parsed.toISOString();
+        record.plan = cleanPlan;
+      } else if (!record.plan) {
+        record.plan = 'free';
       }
-    } else if (record.subscriptionExpiresAt === undefined) {
-      record.subscriptionExpiresAt = null;
+
+      if (unlimited === true) {
+        record.quotaBytesOverride = 0;
+        record.quotaBytes = 0;
+      } else if (quotaBytes !== undefined) {
+        if (quotaBytes === null) {
+          delete record.quotaBytesOverride;
+          record.quotaBytes = null;
+        } else {
+          const cleanBytes = Math.max(0, Math.floor(Number(quotaBytes) || 0));
+          record.quotaBytesOverride = cleanBytes;
+          record.quotaBytes = cleanBytes;
+        }
+      }
+
+      if (subscriptionStatus !== undefined) {
+        const cleanStatus = String(subscriptionStatus || 'none').trim().toLowerCase();
+        if (!VALID_STATUSES.has(cleanStatus)) {
+          const err = new Error('Invalid subscriptionStatus.');
+          err.statusCode = 400;
+          throw err;
+        }
+        record.subscriptionStatus = cleanStatus;
+      } else if (!record.subscriptionStatus) {
+        record.subscriptionStatus = record.plan === 'free' ? 'none' : 'active';
+      }
+
+      if (subscriptionInterval !== undefined) {
+        if (subscriptionInterval === null || subscriptionInterval === '') {
+          record.subscriptionInterval = null;
+        } else {
+          const cleanInt = String(subscriptionInterval).trim().toLowerCase();
+          record.subscriptionInterval = cleanInt === 'yearly' ? 'yearly' : 'monthly';
+        }
+      }
+
+      if (subscriptionExpiresAt !== undefined) {
+        if (subscriptionExpiresAt === null || subscriptionExpiresAt === '') {
+          record.subscriptionExpiresAt = null;
+        } else {
+          const parsed = new Date(subscriptionExpiresAt);
+          if (Number.isNaN(parsed.getTime())) {
+            const err = new Error('Invalid "subscriptionExpiresAt" ISO-8601 timestamp.');
+            err.statusCode = 400;
+            throw err;
+          }
+          record.subscriptionExpiresAt = parsed.toISOString();
+        }
+      } else if (record.subscriptionExpiresAt === undefined) {
+        record.subscriptionExpiresAt = null;
+      }
+
+      if (billingCustomerId !== undefined) {
+        record.billingCustomerId = billingCustomerId ? String(billingCustomerId) : null;
+      }
+      if (billingSubscriptionId !== undefined) {
+        record.billingSubscriptionId = billingSubscriptionId ? String(billingSubscriptionId) : null;
+      }
     }
 
     this.usersBySub.set(record.sub, record);
