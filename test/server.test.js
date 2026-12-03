@@ -6224,3 +6224,295 @@ test('61) Hardening pass: resized thumb purge on delete, RFC 6266 Content-Dispos
   assert.ok(webJs.includes('function renderErrorBanner('), 'Safe renderErrorBanner helper must exist');
   assert.ok(webJs.includes('mapHeatmapEnabled: false'), 'mapHeatmapEnabled must be initialized in state');
 });
+
+test('62) Capture-date resolution: EXIF > X-Photo-Date > filename > X-Created-At, MP4 mvhd v0/v1, and TZ-safe QuickTime dates', async (t) => {
+  const ctx = await startTestServer({
+    apiKey: 'capture-date-key',
+    requireAuth: true,
+    rateLimitEnabled: false,
+  });
+  t.after(() => ctx.cleanup());
+
+  const { parseDateFolder } = require('../src/services/storageService');
+  const { parseMediaExifFromBuffer } = require('../src/services/exifGeoService');
+  const authHeaders = { 'X-API-Key': 'capture-date-key', 'X-Skip-Auto-Proxy': '1' };
+
+  const buildJpegWithExif = (dateStr, uniqueTag) => {
+    // Minimal little-endian TIFF with IFD0 -> ExifIFD(0x8769) -> DateTimeOriginal(0x9003)
+    const dtBuf = Buffer.from(`${dateStr}\0`, 'ascii'); // 20 bytes
+    const tiff = Buffer.alloc(8 + 2 + 12 + 4 + 2 + 12 + 4 + dtBuf.length, 0);
+    tiff.write('II', 0, 2, 'ascii');
+    tiff.writeUInt16LE(0x002a, 2);
+    tiff.writeUInt32LE(8, 4); // IFD0 offset
+    // IFD0: 1 entry (ExifIFDPointer 0x8769)
+    tiff.writeUInt16LE(1, 8);
+    tiff.writeUInt16LE(0x8769, 10);
+    tiff.writeUInt16LE(4, 12); // LONG
+    tiff.writeUInt32LE(1, 14);
+    const exifIfdOff = 8 + 2 + 12 + 4; // 26
+    tiff.writeUInt32LE(exifIfdOff, 18);
+    tiff.writeUInt32LE(0, 22); // next IFD = 0
+    // ExifIFD: 1 entry (DateTimeOriginal 0x9003)
+    tiff.writeUInt16LE(1, exifIfdOff);
+    tiff.writeUInt16LE(0x9003, exifIfdOff + 2);
+    tiff.writeUInt16LE(2, exifIfdOff + 4); // ASCII
+    tiff.writeUInt32LE(dtBuf.length, exifIfdOff + 6);
+    const valOff = exifIfdOff + 2 + 12 + 4; // 44
+    tiff.writeUInt32LE(valOff, exifIfdOff + 10);
+    tiff.writeUInt32LE(0, exifIfdOff + 14);
+    dtBuf.copy(tiff, valOff);
+
+    const exifPayload = Buffer.concat([Buffer.from('Exif\0\0', 'ascii'), tiff]);
+    const app1Hdr = Buffer.alloc(4);
+    app1Hdr[0] = 0xff;
+    app1Hdr[1] = 0xe1;
+    app1Hdr.writeUInt16BE(exifPayload.length + 2, 2);
+    return Buffer.concat([
+      Buffer.from([0xff, 0xd8]),
+      app1Hdr,
+      exifPayload,
+      Buffer.from([0xff, 0xd9]),
+      Buffer.from(uniqueTag, 'utf8'),
+    ]);
+  };
+
+  const makeBox = (type, payloadBuf) => {
+    const hdr = Buffer.alloc(8);
+    hdr.writeUInt32BE(8 + payloadBuf.length, 0);
+    hdr.write(type, 4, 4, 'ascii');
+    return Buffer.concat([hdr, payloadBuf]);
+  };
+
+  const makeFtyp = () => makeBox('ftyp', Buffer.from('isom\x00\x00\x02\x00isommp41', 'binary'));
+
+  const makeMvhdV0 = (qtSeconds) => {
+    const body = Buffer.alloc(100, 0);
+    body[0] = 0; // version 0
+    body.writeUInt32BE(qtSeconds >>> 0, 4); // creation_time
+    body.writeUInt32BE(qtSeconds >>> 0, 8); // modification_time
+    return makeBox('mvhd', body);
+  };
+
+  const makeMvhdV1 = (qtSecondsBig) => {
+    const body = Buffer.alloc(112, 0);
+    body[0] = 1; // version 1
+    body.writeBigUInt64BE(BigInt(qtSecondsBig), 4); // creation_time (64-bit)
+    body.writeBigUInt64BE(BigInt(qtSecondsBig), 12); // modification_time (64-bit)
+    return makeBox('mvhd', body);
+  };
+
+  const makeQtCreationDateMeta = (isoString) => {
+    const keyName = Buffer.from('com.apple.quicktime.creationdate', 'utf8');
+    const keyEntry = Buffer.alloc(8 + keyName.length);
+    keyEntry.writeUInt32BE(8 + keyName.length, 0);
+    keyEntry.write('mdta', 4, 4, 'ascii');
+    keyName.copy(keyEntry, 8);
+
+    const keysBody = Buffer.alloc(8 + keyEntry.length);
+    keysBody.writeUInt32BE(0, 0); // version/flags
+    keysBody.writeUInt32BE(1, 4); // entry_count = 1
+    keyEntry.copy(keysBody, 8);
+    const keysBox = makeBox('keys', keysBody);
+
+    const valBytes = Buffer.from(isoString, 'utf8');
+    const dataBody = Buffer.alloc(8 + valBytes.length);
+    dataBody.writeUInt32BE(1, 0); // UTF-8 type
+    valBytes.copy(dataBody, 8);
+    const dataBox = makeBox('data', dataBody);
+
+    const itemHdr = Buffer.alloc(8);
+    itemHdr.writeUInt32BE(8 + dataBox.length, 0);
+    itemHdr.writeUInt32BE(1, 4); // 1-based key index
+    const itemBox = Buffer.concat([itemHdr, dataBox]);
+    const ilstBox = makeBox('ilst', itemBox);
+
+    const metaBody = Buffer.concat([Buffer.alloc(4, 0), keysBox, ilstBox]);
+    return makeBox('meta', metaBody);
+  };
+
+  // 0. Unit check: parseDateFolder preserves local calendar day on non-Z ISO offsets (even on UTC servers)
+  const tzParsed = parseDateFolder('2026-08-15T00:30:00+08:00');
+  assert.equal(tzParsed.year, '2026');
+  assert.equal(tzParsed.dateFolder, '2026-08-15');
+  assert.equal(tzParsed.takenAt, '2026-08-14T16:30:00.000Z');
+
+  // 1a. EXIF DateTimeOriginal (2023:07:04 09:15:00) beats X-Created-At (2026-12-03T00:00:00Z) on direct raw streaming upload
+  const exifJpegDirect = buildJpegWithExif('2023:07:04 09:15:00', 'direct-exif-1');
+  const rDirect = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: {
+      ...authHeaders,
+      'Content-Type': 'image/jpeg',
+      'X-File-Name': 'exported_copy_direct.jpg',
+      'X-Created-At': '2026-12-03T00:00:00Z',
+    },
+    body: exifJpegDirect,
+  });
+  assert.equal(rDirect.status, 200);
+  const directBody = await rDirect.json();
+  assert.equal(directBody.photoDate, '2023-07-04');
+  assert.ok(directBody.savedPath.startsWith('2023/2023-07-04/'), `Expected 2023/2023-07-04/, got ${directBody.savedPath}`);
+
+  // 1b. EXIF DateTimeOriginal beats createdAt on multipart form upload
+  const exifJpegMulti = buildJpegWithExif('2023:07:04 09:15:00', 'multipart-exif-2');
+  const mpForm = new FormData();
+  mpForm.append('photo', new Blob([exifJpegMulti], { type: 'image/jpeg' }), 'exported_copy_multi.jpg');
+  mpForm.append('createdAt', '2026-12-03T00:00:00Z');
+  const rMulti = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: authHeaders,
+    body: mpForm,
+  });
+  assert.equal(rMulti.status, 200);
+  const multiBody = await rMulti.json();
+  assert.equal(multiBody.photoDate, '2023-07-04');
+  assert.ok(multiBody.savedPath.startsWith('2023/2023-07-04/'), `Expected 2023/2023-07-04/, got ${multiBody.savedPath}`);
+
+  // 1c. EXIF DateTimeOriginal beats createdAt on chunked upload
+  const exifJpegChunked = buildJpegWithExif('2023:07:04 09:15:00', 'chunked-exif-3');
+  const initRes = await ctx.request('/api/upload/chunked/init', {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      fileName: 'exported_copy_chunked.jpg',
+      mimeType: 'image/jpeg',
+      fileSize: exifJpegChunked.length,
+      createdAt: '2026-12-03T00:00:00Z',
+    }),
+  });
+  assert.equal(initRes.status, 201);
+  const { uploadId } = await initRes.json();
+  const partRes = await ctx.request(`/api/upload/chunked/${uploadId}/part/0`, {
+    method: 'PUT',
+    headers: { ...authHeaders, 'Content-Type': 'application/octet-stream' },
+    body: exifJpegChunked,
+  });
+  assert.equal(partRes.status, 200);
+  const compRes = await ctx.request(`/api/upload/chunked/${uploadId}/complete`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  assert.equal(compRes.status, 200);
+  const compBody = await compRes.json();
+  assert.equal(compBody.photoDate, '2023-07-04');
+  assert.ok(compBody.savedPath.startsWith('2023/2023-07-04/'), `Expected 2023/2023-07-04/, got ${compBody.savedPath}`);
+
+  // 2a. Minimal MP4 with moov -> mvhd v0 (2024-06-15T10:20:30Z) and no QuickTime creationdate
+  const QT_OFFSET = 2082844800;
+  const mvhdV0Unix = Math.floor(Date.UTC(2024, 5, 15, 10, 20, 30) / 1000);
+  const mp4V0 = Buffer.concat([makeFtyp(), makeBox('moov', makeMvhdV0(mvhdV0Unix + QT_OFFSET)), makeBox('mdat', Buffer.from('v0-payload'))]);
+  const parsedV0 = parseMediaExifFromBuffer(mp4V0);
+  assert.equal(parsedV0 && parsedV0.day, '2024-06-15');
+  const rMp4V0 = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: {
+      ...authHeaders,
+      'Content-Type': 'video/mp4',
+      'X-File-Name': 'android_clip_v0.mp4',
+      'X-Created-At': '2026-12-03T00:00:00Z',
+    },
+    body: mp4V0,
+  });
+  assert.equal(rMp4V0.status, 200);
+  const mp4V0Body = await rMp4V0.json();
+  assert.equal(mp4V0Body.photoDate, '2024-06-15');
+  assert.ok(mp4V0Body.savedPath.startsWith('2024/2024-06-15/'), `Expected 2024/2024-06-15/, got ${mp4V0Body.savedPath}`);
+
+  // 2b. Minimal MP4 with moov -> mvhd v1 (64-bit, 2022-11-08T14:00:00Z)
+  const mvhdV1Unix = Math.floor(Date.UTC(2022, 10, 8, 14, 0, 0) / 1000);
+  const mp4V1 = Buffer.concat([makeFtyp(), makeBox('moov', makeMvhdV1(mvhdV1Unix + QT_OFFSET)), makeBox('mdat', Buffer.from('v1-payload'))]);
+  const parsedV1 = parseMediaExifFromBuffer(mp4V1);
+  assert.equal(parsedV1 && parsedV1.day, '2022-11-08');
+  const rMp4V1 = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: {
+      ...authHeaders,
+      'Content-Type': 'video/mp4',
+      'X-File-Name': 'camera_clip_v1.mp4',
+      'X-Created-At': '2026-12-03T00:00:00Z',
+    },
+    body: mp4V1,
+  });
+  assert.equal(rMp4V1.status, 200);
+  const mp4V1Body = await rMp4V1.json();
+  assert.equal(mp4V1Body.photoDate, '2022-11-08');
+  assert.ok(mp4V1Body.savedPath.startsWith('2022/2022-11-08/'), `Expected 2022/2022-11-08/, got ${mp4V1Body.savedPath}`);
+
+  // 2c. MP4 with mvhd creation_time = 0 (sentinel) is safely ignored and falls back to X-Created-At
+  const mp4Zero = Buffer.concat([makeFtyp(), makeBox('moov', makeMvhdV0(0)), makeBox('mdat', Buffer.from('zero-mvhd-payload'))]);
+  assert.equal(parseMediaExifFromBuffer(mp4Zero), null);
+  const rMp4Zero = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: {
+      ...authHeaders,
+      'Content-Type': 'video/mp4',
+      'X-File-Name': 'unnamed_clip.mp4',
+      'X-Created-At': '2025-04-02T12:00:00Z',
+    },
+    body: mp4Zero,
+  });
+  assert.equal(rMp4Zero.status, 200);
+  const mp4ZeroBody = await rMp4Zero.json();
+  assert.equal(mp4ZeroBody.photoDate, '2025-04-02');
+  assert.ok(mp4ZeroBody.savedPath.startsWith('2025/2025-04-02/'), `Expected 2025/2025-04-02/, got ${mp4ZeroBody.savedPath}`);
+
+  // 3. QuickTime com.apple.quicktime.creationdate = 2026-08-15T00:30:00+08:00 beats UTC mvhd (2026-08-14)
+  //    and lands in 2026/2026-08-15/ even on a UTC server!
+  const mvhdUtcUnix = Math.floor(Date.UTC(2026, 7, 14, 16, 30, 0) / 1000);
+  const movWithTz = Buffer.concat([
+    makeFtyp(),
+    makeBox('moov', Buffer.concat([makeMvhdV0(mvhdUtcUnix + QT_OFFSET), makeQtCreationDateMeta('2026-08-15T00:30:00+08:00')])),
+    makeBox('mdat', Buffer.from('apple-tz-mov-payload')),
+  ]);
+  const rMovTz = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: {
+      ...authHeaders,
+      'Content-Type': 'video/quicktime',
+      'X-File-Name': 'apple_midnight.mov',
+      'X-Created-At': '2026-12-03T00:00:00Z',
+    },
+    body: movWithTz,
+  });
+  assert.equal(rMovTz.status, 200);
+  const movTzBody = await rMovTz.json();
+  assert.equal(movTzBody.photoDate, '2026-08-15');
+  assert.ok(movTzBody.savedPath.startsWith('2026/2026-08-15/'), `Expected 2026/2026-08-15/, got ${movTzBody.savedPath}`);
+
+  // 4. No-EXIF IMG_20240519_143022.jpg with X-Created-At = 2026-12-03T00:00:00Z lands in 2024/2024-05-19/
+  const noExifNamed = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xd9]), Buffer.from('no-exif-named-img')]);
+  const rNamed = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: {
+      ...authHeaders,
+      'Content-Type': 'image/jpeg',
+      'X-File-Name': 'IMG_20240519_143022.jpg',
+      'X-Created-At': '2026-12-03T00:00:00Z',
+    },
+    body: noExifNamed,
+  });
+  assert.equal(rNamed.status, 200);
+  const namedBody = await rNamed.json();
+  assert.equal(namedBody.photoDate, '2024-05-19');
+  assert.ok(namedBody.savedPath.startsWith('2024/2024-05-19/'), `Expected 2024/2024-05-19/, got ${namedBody.savedPath}`);
+
+  // 5. No-EXIF random.jpg with X-Created-At = 2025-03-10T12:00:00Z lands in 2025/2025-03-10/
+  const noExifRandom = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xd9]), Buffer.from('no-exif-random-img')]);
+  const rRandom = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: {
+      ...authHeaders,
+      'Content-Type': 'image/jpeg',
+      'X-File-Name': 'random.jpg',
+      'X-Created-At': '2025-03-10T12:00:00Z',
+    },
+    body: noExifRandom,
+  });
+  assert.equal(rRandom.status, 200);
+  const randomBody = await rRandom.json();
+  assert.equal(randomBody.photoDate, '2025-03-10');
+  assert.ok(randomBody.savedPath.startsWith('2025/2025-03-10/'), `Expected 2025/2025-03-10/, got ${randomBody.savedPath}`);
+  const savedStat = await fsp.stat(path.join(ctx.storageDir, randomBody.savedPath));
+  assert.ok(savedStat.isFile());
+});

@@ -474,6 +474,20 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(recentlyDeletedNoticeCount = 0, recentlyDeletedNoticeBytes = 0L) }
     }
 
+    fun pauseActiveBackup() {
+        activeUploadJob?.cancel()
+        activeUploadJob = null
+        deepProxyScanJob?.cancel()
+        deepProxyScanJob = null
+        _uiState.update {
+            it.copy(
+                isProcessing = false,
+                isScanning = false,
+                statusBanner = "Backup paused."
+            )
+        }
+    }
+
     fun startProcessingSelectedPhotos() {
         if (_uiState.value.isProcessing) return
         val cur = settings.current

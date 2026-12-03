@@ -31,12 +31,16 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.photohub.compressor.background.BackgroundBackupManager
 import com.photohub.compressor.data.*
@@ -53,19 +57,54 @@ fun CompressScreen(
     bgManager: BackgroundBackupManager
 ) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val duplicateState by viewModel.duplicateCleanerState.collectAsStateWithLifecycle()
     val settingsState by settings.state.collectAsStateWithLifecycle()
     val bgState by bgManager.state.collectAsStateWithLifecycle()
 
-    var showMenu by remember { mutableStateOf(false) }
+    var showMoreToolsSheet by remember { mutableStateOf(false) }
+    var showManualPickerDialog by remember { mutableStateOf(false) }
+    var showSortMenu by remember { mutableStateOf(false) }
 
     val activeBgCount = maxOf(uiState.backgroundActiveCount, bgState.activeBackgroundCount)
+    val pendingCount = uiState.candidates.count { !it.state.isFinished }
+    val isBusy = uiState.isProcessing || activeBgCount > 0 || uiState.isScanning
+    val isAutoOn = settingsState.nightlyAutoBackupEnabled
+    val isCaughtUp = isAutoOn && !isBusy && pendingCount == 0 && uiState.accessLevel != MediaAccessLevel.DENIED
+
     val heroMood = when {
         uiState.accessLevel == MediaAccessLevel.DENIED -> MascotMood.ALERT
-        uiState.isScanning || uiState.isProcessing || activeBgCount > 0 -> MascotMood.UPLOADING
-        bgState.stagedItems.isNotEmpty() || uiState.totalSavedBytes > 0L -> MascotMood.CELEBRATE
+        isBusy -> MascotMood.UPLOADING
+        isCaughtUp || bgState.stagedItems.isNotEmpty() || uiState.totalSavedBytes > 0L -> MascotMood.CELEBRATE
         else -> MascotMood.HAPPY
+    }
+
+    val heroTitle = when {
+        uiState.accessLevel == MediaAccessLevel.DENIED -> "Photos Access Needed"
+        uiState.isProcessing -> "Backing Up Photos"
+        activeBgCount > 0 -> "Backing Up in Background"
+        uiState.isScanning -> "Checking Library…"
+        pendingCount > 0 -> "$pendingCount ${if (pendingCount == 1) "Item" else "Items"} Waiting"
+        isAutoOn -> "All Photos Backed Up"
+        else -> "Auto Backup Paused"
+    }
+
+    val heroSubtitle = when {
+        uiState.accessLevel == MediaAccessLevel.DENIED ->
+            "Allow gallery access so Sunny can keep your photos safe."
+        uiState.isProcessing ->
+            "Backing up ${uiState.completedCount} of ${maxOf(1, uiState.totalToProcess)} · tap below to pause."
+        activeBgCount > 0 ->
+            "Uploading $activeBgCount ${if (activeBgCount == 1) "item" else "items"} quietly in the background."
+        uiState.isScanning ->
+            "Looking for new photos and videos to protect."
+        pendingCount > 0 ->
+            "Tap Auto Backup to protect them automatically."
+        isAutoOn ->
+            "New photos and videos back up automatically."
+        else ->
+            "Turn on Auto Backup to keep your library safe."
     }
 
     val detectProxyPicker = rememberLauncherForActivityResult(
@@ -197,6 +236,302 @@ fun CompressScreen(
         )
     }
 
+    if (showMoreToolsSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showMoreToolsSheet = false },
+            containerColor = MaterialTheme.colorScheme.surface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "More Tools",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.ExtraBold,
+                    modifier = Modifier.padding(bottom = 6.dp)
+                )
+
+                MoreToolRow(
+                    icon = Icons.Rounded.Checklist,
+                    title = "Select Photos Manually",
+                    subtitle = if (pendingCount > 0) "$pendingCount items ready to review" else "Scan and pick specific items",
+                    onClick = {
+                        showMoreToolsSheet = false
+                        if (uiState.candidates.isEmpty() && !uiState.isScanning) {
+                            viewModel.scanLibrary()
+                        }
+                        showManualPickerDialog = true
+                    }
+                )
+
+                MoreToolRow(
+                    icon = Icons.Rounded.ContentCopy,
+                    title = "Remove Duplicates",
+                    subtitle = "Find and clean identical photos on phone",
+                    enabled = !uiState.isProcessing,
+                    onClick = {
+                        showMoreToolsSheet = false
+                        viewModel.openDuplicateCleaner()
+                    }
+                )
+
+                MoreToolRow(
+                    icon = Icons.Rounded.ImageSearch,
+                    title = "Check or Restore Proxy",
+                    subtitle = "Inspect local copies and restore full originals",
+                    enabled = !uiState.isInspectingGalleryUris && !uiState.isProcessing,
+                    onClick = {
+                        showMoreToolsSheet = false
+                        detectProxyPicker.launch(
+                            androidx.activity.result.PickVisualMediaRequest(
+                                ActivityResultContracts.PickVisualMedia.ImageAndVideo
+                            )
+                        )
+                    }
+                )
+
+                if (!settingsState.isBackupOnlyMode && bgState.stagedItems.isNotEmpty() && !uiState.isProcessing) {
+                    val stagedStr = Formatter.formatFileSize(context, bgState.stagedSavedBytes)
+                    MoreToolRow(
+                        icon = Icons.Rounded.CleaningServices,
+                        title = "Free Space (${bgState.stagedItems.size} Ready)",
+                        subtitle = "Reclaim ~$stagedStr from already backed-up originals",
+                        tint = PhotoHubMint,
+                        onClick = {
+                            showMoreToolsSheet = false
+                            viewModel.openStagedCleanupPreview()
+                        }
+                    )
+                }
+
+                if (uiState.recentlyDeletedNoticeCount > 0) {
+                    val trashStr = Formatter.formatFileSize(context, uiState.recentlyDeletedNoticeBytes)
+                    MoreToolRow(
+                        icon = Icons.Rounded.DeleteSweep,
+                        title = "Open Gallery Trash",
+                        subtitle = "Empty ~$trashStr from Recently Deleted",
+                        tint = PhotoHubAmber,
+                        onClick = {
+                            showMoreToolsSheet = false
+                            runCatching {
+                                val intent = Intent(Intent.ACTION_VIEW).apply {
+                                    type = "image/*"
+                                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                                }
+                                context.startActivity(intent)
+                            }
+                        }
+                    )
+                }
+
+                MoreToolRow(
+                    icon = Icons.Rounded.Refresh,
+                    title = "Scan Library Now",
+                    subtitle = "Refresh pending photo and video counts",
+                    enabled = !uiState.isScanning && !uiState.isProcessing,
+                    onClick = {
+                        showMoreToolsSheet = false
+                        viewModel.scanLibrary()
+                    }
+                )
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
+                MoreToolRow(
+                    icon = if (isAutoOn) Icons.Rounded.PauseCircleOutline else Icons.Rounded.Bolt,
+                    title = if (isAutoOn) "Pause Auto Backup" else "Turn On Auto Backup",
+                    subtitle = if (isAutoOn) "Stop automatic background uploads" else "Automatically back up new photos and videos",
+                    tint = if (isAutoOn) MaterialTheme.colorScheme.onSurfaceVariant else PhotoHubOrange,
+                    onClick = {
+                        showMoreToolsSheet = false
+                        if (isAutoOn) {
+                            settings.setNightlyAutoBackupEnabled(false)
+                            bgManager.disableAutoBackup()
+                            if (uiState.isProcessing) viewModel.pauseActiveBackup()
+                        } else {
+                            settings.setNightlyAutoBackupEnabled(true)
+                            bgManager.scheduleBackgroundWorkersIfEnabled()
+                            viewModel.scanAndAutoCompressIfEnabled(forceNow = true)
+                        }
+                    }
+                )
+            }
+        }
+    }
+
+    if (showManualPickerDialog) {
+        Dialog(
+            onDismissRequest = { showManualPickerDialog = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Scaffold(
+                containerColor = MaterialTheme.colorScheme.background,
+                topBar = {
+                    TopAppBar(
+                        title = { Text("Select Photos", fontWeight = FontWeight.Bold) },
+                        navigationIcon = {
+                            IconButton(onClick = { showManualPickerDialog = false }) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Close")
+                            }
+                        },
+                        actions = {
+                            IconButton(
+                                onClick = { viewModel.scanLibrary() },
+                                enabled = !uiState.isScanning && !uiState.isProcessing
+                            ) {
+                                if (uiState.isScanning) {
+                                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                } else {
+                                    Icon(Icons.Rounded.Refresh, contentDescription = "Rescan")
+                                }
+                            }
+                            if (uiState.candidates.isNotEmpty()) {
+                                Box {
+                                    IconButton(
+                                        onClick = { showSortMenu = true },
+                                        enabled = !uiState.isProcessing
+                                    ) {
+                                        Icon(Icons.Rounded.FilterList, contentDescription = "Sort")
+                                    }
+                                    DropdownMenu(
+                                        expanded = showSortMenu,
+                                        onDismissRequest = { showSortMenu = false }
+                                    ) {
+                                        CandidateSortMode.entries.forEach { mode ->
+                                            DropdownMenuItem(
+                                                text = { Text(mode.displayName) },
+                                                leadingIcon = {
+                                                    if (uiState.sortMode == mode) {
+                                                        Icon(Icons.Rounded.Check, contentDescription = null)
+                                                    }
+                                                },
+                                                onClick = {
+                                                    viewModel.setSortMode(mode)
+                                                    showSortMenu = false
+                                                }
+                                            )
+                                        }
+                                        HorizontalDivider()
+                                        if (uiState.pendingVideoCandidates.isNotEmpty()) {
+                                            DropdownMenuItem(
+                                                text = { Text("Top Videos") },
+                                                leadingIcon = { Icon(Icons.Rounded.Videocam, contentDescription = null) },
+                                                onClick = {
+                                                    viewModel.selectTopVideos()
+                                                    showSortMenu = false
+                                                }
+                                            )
+                                        }
+                                        DropdownMenuItem(
+                                            text = { Text("Select All") },
+                                            onClick = {
+                                                viewModel.selectAllEligible(true)
+                                                showSortMenu = false
+                                            }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Clear") },
+                                            onClick = {
+                                                viewModel.selectAllEligible(false)
+                                                showSortMenu = false
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    )
+                },
+                bottomBar = {
+                    if (uiState.selectedCount > 0) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surface,
+                            tonalElevation = 4.dp,
+                            shadowElevation = 8.dp
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                            ) {
+                                val n = uiState.selectedCount
+                                val label = when {
+                                    settingsState.isBackupOnlyMode -> "Back Up $n (Keep Originals)"
+                                    settingsState.keepLocalProxyInPhotos -> "Compress $n"
+                                    else -> "Backup $n"
+                                }
+                                GradientPrimaryButton(
+                                    text = label,
+                                    icon = if (!settingsState.isBackupOnlyMode && settingsState.keepLocalProxyInPhotos) {
+                                        Icons.Rounded.AutoAwesome
+                                    } else {
+                                        Icons.Rounded.CloudUpload
+                                    },
+                                    enabled = !uiState.isProcessing,
+                                    onClick = {
+                                        showManualPickerDialog = false
+                                        viewModel.startProcessingSelectedPhotos()
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
+                    }
+                }
+            ) { dialogPadding ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(dialogPadding)
+                ) {
+                    if (uiState.candidates.isEmpty()) {
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                SunnyMascot(mood = if (uiState.isScanning) MascotMood.UPLOADING else MascotMood.CELEBRATE, size = 96.dp)
+                                Text(
+                                    text = if (uiState.isScanning) "Scanning library…" else "Everything is backed up",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    } else {
+                        SummaryHeader(
+                            uiState = uiState,
+                            isBackupOnlyMode = settingsState.isBackupOnlyMode,
+                            keepLocalProxy = settingsState.keepLocalProxyInPhotos,
+                            onToggleKeepLocal = { settings.setKeepLocalProxyInPhotos(it) },
+                            onSelectVideos = { viewModel.selectTopVideos() }
+                        )
+                        LazyColumn(modifier = Modifier.fillMaxSize()) {
+                            items(uiState.candidates, key = { it.id }) { item ->
+                                LaunchedEffect(item.id) {
+                                    viewModel.loadThumbnailIfNeeded(item)
+                                }
+                                CandidateRow(
+                                    item = item,
+                                    thumbnail = uiState.thumbnails[item.id],
+                                    onClick = { viewModel.toggleSelection(item.id) }
+                                )
+                                HorizontalDivider(
+                                    thickness = 0.5.dp,
+                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
@@ -205,128 +540,12 @@ fun CompressScreen(
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background
                 ),
-                navigationIcon = {
-                    IconButton(
-                        onClick = { viewModel.scanLibrary() },
-                        enabled = !uiState.isScanning && !uiState.isProcessing
-                    ) {
-                        if (uiState.isScanning) {
-                            CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                        } else {
-                            Icon(Icons.Rounded.Refresh, contentDescription = "Scan")
-                        }
-                    }
-                },
                 actions = {
-                    IconButton(
-                        onClick = { viewModel.openDuplicateCleaner() },
-                        enabled = !uiState.isProcessing
-                    ) {
-                        Icon(Icons.Rounded.ContentCopy, contentDescription = "Remove Duplicates")
-                    }
-
-                    IconButton(
-                        onClick = {
-                            detectProxyPicker.launch(
-                                androidx.activity.result.PickVisualMediaRequest(
-                                    ActivityResultContracts.PickVisualMedia.ImageAndVideo
-                                )
-                            )
-                        },
-                        enabled = !uiState.isInspectingGalleryUris && !uiState.isProcessing
-                    ) {
-                        Icon(Icons.Rounded.ImageSearch, contentDescription = "Check Proxy")
-                    }
-
-                    if (uiState.candidates.isNotEmpty()) {
-                        Box {
-                            IconButton(
-                                onClick = { showMenu = true },
-                                enabled = !uiState.isProcessing
-                            ) {
-                                Icon(Icons.Rounded.FilterList, contentDescription = "Sort")
-                            }
-                            DropdownMenu(
-                                expanded = showMenu,
-                                onDismissRequest = { showMenu = false }
-                            ) {
-                                CandidateSortMode.entries.forEach { mode ->
-                                    DropdownMenuItem(
-                                        text = { Text(mode.displayName) },
-                                        leadingIcon = {
-                                            if (uiState.sortMode == mode) {
-                                                Icon(Icons.Rounded.Check, contentDescription = null)
-                                            }
-                                        },
-                                        onClick = {
-                                            viewModel.setSortMode(mode)
-                                            showMenu = false
-                                        }
-                                    )
-                                }
-                                HorizontalDivider()
-                                if (uiState.pendingVideoCandidates.isNotEmpty()) {
-                                    DropdownMenuItem(
-                                        text = { Text("Top Videos") },
-                                        leadingIcon = { Icon(Icons.Rounded.Videocam, contentDescription = null) },
-                                        onClick = {
-                                            viewModel.selectTopVideos()
-                                            showMenu = false
-                                        }
-                                    )
-                                }
-                                DropdownMenuItem(
-                                    text = { Text("Select All") },
-                                    onClick = {
-                                        viewModel.selectAllEligible(true)
-                                        showMenu = false
-                                    }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Clear") },
-                                    onClick = {
-                                        viewModel.selectAllEligible(false)
-                                        showMenu = false
-                                    }
-                                )
-                            }
-                        }
+                    IconButton(onClick = { showMoreToolsSheet = true }) {
+                        Icon(Icons.Rounded.MoreHoriz, contentDescription = "More tools")
                     }
                 }
             )
-        },
-        bottomBar = {
-            if (uiState.selectedCount > 0) {
-                Surface(
-                    color = MaterialTheme.colorScheme.surface,
-                    tonalElevation = 4.dp,
-                    shadowElevation = 8.dp
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 10.dp)
-                    ) {
-                        val n = uiState.selectedCount
-                        val label = when {
-                            settingsState.isBackupOnlyMode -> "Back Up $n (Keep Originals)"
-                            settingsState.keepLocalProxyInPhotos -> "Compress $n"
-                            else -> "Backup $n"
-                        }
-                        GradientPrimaryButton(
-                            text = label,
-                            icon = if (!settingsState.isBackupOnlyMode && settingsState.keepLocalProxyInPhotos) {
-                                Icons.Rounded.AutoAwesome
-                            } else {
-                                Icons.Rounded.CloudUpload
-                            },
-                            enabled = !uiState.isProcessing,
-                            onClick = { viewModel.startProcessingSelectedPhotos() },
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                }
-            }
         }
     ) { padding ->
         Box(
@@ -334,163 +553,105 @@ fun CompressScreen(
                 .fillMaxSize()
                 .padding(padding)
         ) {
-            Column(modifier = Modifier.fillMaxSize()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 24.dp, vertical = 16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Spacer(modifier = Modifier.weight(1f))
+
+                // 1. Calm Hero Area (Sunny Mascot + Crisp Status Title & Subtitle)
+                SunnyMascot(mood = heroMood, size = 138.dp)
+                Spacer(modifier = Modifier.height(18.dp))
+                Text(
+                    text = heroTitle,
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.ExtraBold,
+                    textAlign = TextAlign.Center,
+                    color = MaterialTheme.colorScheme.onBackground
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = heroSubtitle,
+                    style = MaterialTheme.typography.bodyMedium,
+                    textAlign = TextAlign.Center,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.widthIn(max = 300.dp)
+                )
+
+                Spacer(modifier = Modifier.height(24.dp))
+
+                // 2. Compact Read-Only Status Summary Card (2–3 calm metrics + live progress only while running)
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    if (uiState.accessLevel == MediaAccessLevel.LIMITED_ACCESS) {
-                        CompactBannerCard(tint = PhotoHubAmber) {
-                            Icon(Icons.Rounded.Warning, contentDescription = null, tint = PhotoHubAmber, modifier = Modifier.size(18.dp))
-                            Text(
-                                text = "Limited Access",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Button(
-                                onClick = { openAppSettings(context) },
-                                colors = ButtonDefaults.buttonColors(containerColor = PhotoHubOrange),
-                                shape = CircleShape,
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                modifier = Modifier.height(32.dp)
-                            ) {
-                                Text("Allow All", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                            }
-                        }
-                    }
-
-                    AnimatedVisibility(
-                        visible = !settingsState.isBackupOnlyMode && bgState.stagedItems.isNotEmpty() && !uiState.isProcessing && !uiState.isAwaitingDeleteConfirmation
+                    Column(
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        val count = bgState.stagedItems.size
-                        val sizeStr = Formatter.formatFileSize(context, bgState.stagedSavedBytes)
-                        CompactBannerCard(tint = PhotoHubMint) {
-                            Icon(Icons.Rounded.Verified, contentDescription = null, tint = PhotoHubMint, modifier = Modifier.size(20.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "$count Ready",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Text(
-                                    text = "Free ~$sizeStr",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Button(
-                                onClick = { viewModel.openStagedCleanupPreview() },
-                                enabled = !uiState.isLoadingCleanupPreview,
-                                colors = ButtonDefaults.buttonColors(containerColor = PhotoHubOrange),
-                                shape = CircleShape,
-                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
-                                modifier = Modifier.height(34.dp)
-                            ) {
-                                Text(if (uiState.isLoadingCleanupPreview) "…" else "Delete", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                            }
-                            IconButton(onClick = { bgManager.clearAllStagedItems() }, modifier = Modifier.size(26.dp)) {
-                                Icon(Icons.Rounded.Close, contentDescription = "Dismiss", modifier = Modifier.size(16.dp))
-                            }
-                        }
-                    }
-
-                    AnimatedVisibility(visible = activeBgCount > 0) {
-                        CompactBannerCard(tint = PhotoHubOrange) {
-                            PulsingStatusDot(color = PhotoHubOrange)
-                            Text(
-                                text = "Uploading $activeBgCount",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.weight(1f)
-                            )
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = PhotoHubOrange
-                            )
-                        }
-                    }
-
-                    AnimatedVisibility(visible = uiState.recentlyDeletedNoticeCount > 0) {
-                        val sizeStr = Formatter.formatFileSize(context, uiState.recentlyDeletedNoticeBytes)
-                        CompactBannerCard(tint = PhotoHubAmber) {
-                            Icon(Icons.Rounded.DeleteSweep, contentDescription = null, tint = PhotoHubOrange, modifier = Modifier.size(18.dp))
-                            Text(
-                                text = "Empty Trash · ~$sizeStr",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.weight(1f)
-                            )
-                            TextButton(
-                                onClick = {
-                                    runCatching {
-                                        val intent = Intent(Intent.ACTION_VIEW).apply {
-                                            type = "image/*"
-                                            flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                                        }
-                                        context.startActivity(intent)
-                                    }
-                                },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-                            ) {
-                                Text("Gallery", fontWeight = FontWeight.Bold)
-                            }
-                            IconButton(onClick = { viewModel.dismissRecentlyDeletedNotice() }, modifier = Modifier.size(24.dp)) {
-                                Icon(Icons.Rounded.Close, contentDescription = "Dismiss", modifier = Modifier.size(15.dp))
-                            }
-                        }
-                    }
-
-                    uiState.statusBanner?.takeIf { it.isNotBlank() }?.let { banner ->
-                        CompactBannerCard(tint = PhotoHubOrange) {
-                            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = PhotoHubOrange, modifier = Modifier.size(16.dp))
-                            Text(
-                                banner,
-                                style = MaterialTheme.typography.bodySmall,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                    }
-
-                    AnimatedVisibility(visible = uiState.isProcessing) {
-                        Surface(
-                            shape = RoundedCornerShape(18.dp),
-                            color = MaterialTheme.colorScheme.surface,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                            modifier = Modifier.fillMaxWidth()
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(
-                                modifier = Modifier.padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                SunnyMascot(mood = MascotMood.UPLOADING, size = 50.dp)
-                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    val pct = (uiState.overallProgressFraction * 100f).toInt()
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text(
-                                            text = "$pct%",
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.ExtraBold,
-                                            color = PhotoHubOrange
-                                        )
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text(
-                                            text = "· ${uiState.completedCount}/${uiState.totalToProcess}",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
+                            val backedUpCount = settingsState.serverStorage?.itemCount
+                            BackupMetricItem(
+                                label = "Backed Up",
+                                value = backedUpCount?.toString() ?: "—",
+                                modifier = Modifier.weight(1f)
+                            )
+                            val savedTotal = uiState.totalSavedBytes + bgState.stagedSavedBytes
+                            BackupMetricItem(
+                                label = "Space Saved",
+                                value = if (savedTotal > 0L) Formatter.formatFileSize(context, savedTotal) else "0 B",
+                                valueColor = if (savedTotal > 0L) PhotoHubMint else MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.weight(1f)
+                            )
+                            BackupMetricItem(
+                                label = "Status",
+                                value = when {
+                                    uiState.isProcessing || activeBgCount > 0 -> "Syncing"
+                                    pendingCount > 0 -> "$pendingCount Left"
+                                    isAutoOn -> "Auto On"
+                                    else -> "Paused"
+                                },
+                                valueColor = when {
+                                    uiState.isProcessing || activeBgCount > 0 -> PhotoHubOrange
+                                    isCaughtUp -> PhotoHubMint
+                                    else -> MaterialTheme.colorScheme.onSurface
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+
+                        AnimatedVisibility(visible = uiState.isProcessing || activeBgCount > 0 || uiState.isScanning) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                if (uiState.isProcessing) {
+                                    val animatedProgress by animateFloatAsState(
+                                        targetValue = uiState.overallProgressFraction.coerceIn(0f, 1f),
+                                        label = "backupProgress"
+                                    )
                                     LinearProgressIndicator(
-                                        progress = { uiState.overallProgressFraction },
+                                        progress = { animatedProgress },
                                         color = PhotoHubOrange,
                                         trackColor = PhotoHubOrange.copy(alpha = 0.16f),
-                                        modifier = Modifier.fillMaxWidth().height(7.dp).clip(CircleShape)
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(7.dp)
+                                            .clip(CircleShape)
+                                    )
+                                } else {
+                                    LinearProgressIndicator(
+                                        color = PhotoHubOrange,
+                                        trackColor = PhotoHubOrange.copy(alpha = 0.16f),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(7.dp)
+                                            .clip(CircleShape)
                                     )
                                 }
                             }
@@ -498,110 +659,80 @@ fun CompressScreen(
                     }
                 }
 
-                if (uiState.candidates.isEmpty()) {
-                    Column(
+                Spacer(modifier = Modifier.weight(1.2f))
+
+                // 3. Single Primary Action Button ("Auto Backup") in the thumb zone
+                val primaryLabel = when {
+                    uiState.accessLevel == MediaAccessLevel.DENIED -> "Allow Photos Access"
+                    uiState.isProcessing -> "Backing up ${uiState.completedCount} / ${maxOf(1, uiState.totalToProcess)}…"
+                    uiState.isScanning -> "Checking Library…"
+                    isCaughtUp -> "Auto Backup On"
+                    else -> "Auto Backup"
+                }
+                val primaryIcon = when {
+                    uiState.accessLevel == MediaAccessLevel.DENIED -> Icons.Rounded.PhotoLibrary
+                    uiState.isProcessing -> Icons.Rounded.Pause
+                    isCaughtUp -> Icons.Rounded.CheckCircle
+                    else -> Icons.Rounded.Bolt
+                }
+
+                if (isCaughtUp) {
+                    Surface(
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            viewModel.scanAndAutoCompressIfEnabled(forceNow = true)
+                        },
+                        shape = CircleShape,
+                        color = PhotoHubMint.copy(alpha = 0.15f),
+                        border = BorderStroke(1.5.dp, PhotoHubMint.copy(alpha = 0.45f)),
                         modifier = Modifier
-                            .fillMaxSize()
-                            .padding(24.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
+                            .fillMaxWidth()
+                            .height(58.dp)
                     ) {
-                        SunnyMascot(mood = heroMood, size = 132.dp)
-                        Spacer(modifier = Modifier.height(14.dp))
-                        Text(
-                            text = when {
-                                uiState.accessLevel == MediaAccessLevel.DENIED -> "Photos Access"
-                                uiState.isScanning -> "Scanning…"
-                                activeBgCount > 0 -> "Syncing…"
-                                else -> "Ready"
-                            },
-                            style = MaterialTheme.typography.headlineSmall,
-                            fontWeight = FontWeight.ExtraBold,
-                            textAlign = TextAlign.Center
-                        )
-
-                        if (uiState.totalSavedBytes > 0L) {
-                            Spacer(modifier = Modifier.height(8.dp))
-                            WarmStatChip(
-                                text = "Saved ${Formatter.formatFileSize(context, uiState.totalSavedBytes)}",
+                        Row(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                imageVector = primaryIcon,
+                                contentDescription = null,
                                 tint = PhotoHubMint,
-                                icon = Icons.Rounded.AutoAwesome
+                                modifier = Modifier.size(22.dp)
                             )
-                        }
-
-                        Spacer(modifier = Modifier.height(22.dp))
-
-                        if (uiState.accessLevel == MediaAccessLevel.DENIED) {
-                            GradientPrimaryButton(
-                                text = "Allow Photos",
-                                icon = Icons.Rounded.PhotoLibrary,
-                                onClick = { openAppSettings(context) }
-                            )
-                        } else {
-                            GradientPrimaryButton(
-                                text = "Auto Backup",
-                                icon = Icons.Rounded.Bolt,
-                                enabled = !uiState.isScanning && !uiState.isProcessing,
-                                onClick = { viewModel.scanAndAutoCompressIfEnabled(forceNow = true) },
-                                modifier = Modifier.widthIn(min = 210.dp)
-                            )
-                            Spacer(modifier = Modifier.height(10.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                SoftOrangeButton(
-                                    text = "Pick",
-                                    icon = Icons.Rounded.Checklist,
-                                    enabled = !uiState.isScanning && !uiState.isProcessing,
-                                    onClick = { viewModel.scanLibrary() }
-                                )
-                                SoftOrangeButton(
-                                    text = "Check Proxy",
-                                    icon = Icons.Rounded.ImageSearch,
-                                    enabled = !uiState.isInspectingGalleryUris && !uiState.isProcessing,
-                                    onClick = {
-                                        detectProxyPicker.launch(
-                                            androidx.activity.result.PickVisualMediaRequest(
-                                                ActivityResultContracts.PickVisualMedia.ImageAndVideo
-                                            )
-                                        )
-                                    }
-                                )
-                            }
-                            Spacer(modifier = Modifier.height(10.dp))
-                            SoftOrangeButton(
-                                text = "Remove Duplicates",
-                                icon = Icons.Rounded.ContentCopy,
-                                enabled = !uiState.isProcessing,
-                                onClick = { viewModel.openDuplicateCleaner() },
-                                modifier = Modifier.widthIn(min = 210.dp)
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = primaryLabel,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = MaterialTheme.colorScheme.onSurface
                             )
                         }
                     }
                 } else {
-                    SummaryHeader(
-                        uiState = uiState,
-                        isBackupOnlyMode = settingsState.isBackupOnlyMode,
-                        keepLocalProxy = settingsState.keepLocalProxyInPhotos,
-                        onToggleKeepLocal = { settings.setKeepLocalProxyInPhotos(it) },
-                        onSelectVideos = { viewModel.selectTopVideos() }
-                    )
-
-                    LazyColumn(modifier = Modifier.fillMaxSize()) {
-                        items(uiState.candidates, key = { it.id }) { item ->
-                            LaunchedEffect(item.id) {
-                                viewModel.loadThumbnailIfNeeded(item)
+                    GradientPrimaryButton(
+                        text = primaryLabel,
+                        icon = primaryIcon,
+                        enabled = !uiState.isScanning,
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            when {
+                                uiState.accessLevel == MediaAccessLevel.DENIED -> openAppSettings(context)
+                                uiState.isProcessing -> viewModel.pauseActiveBackup()
+                                else -> {
+                                    settings.setNightlyAutoBackupEnabled(true)
+                                    bgManager.scheduleBackgroundWorkersIfEnabled()
+                                    viewModel.scanAndAutoCompressIfEnabled(forceNow = true)
+                                }
                             }
-                            CandidateRow(
-                                item = item,
-                                thumbnail = uiState.thumbnails[item.id],
-                                onClick = { viewModel.toggleSelection(item.id) }
-                            )
-                            HorizontalDivider(
-                                thickness = 0.5.dp,
-                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
-                            )
-                        }
-                    }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(58.dp)
+                    )
                 }
+
+                Spacer(modifier = Modifier.height(10.dp))
             }
 
             if (uiState.isInspectingGalleryUris) {
@@ -628,22 +759,89 @@ fun CompressScreen(
 }
 
 @Composable
-private fun CompactBannerCard(
-    tint: Color,
-    content: @Composable RowScope.() -> Unit
+private fun BackupMetricItem(
+    label: String,
+    value: String,
+    valueColor: Color = MaterialTheme.colorScheme.onSurface,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        Text(
+            text = value,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.ExtraBold,
+            color = valueColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun MoreToolRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    subtitle: String,
+    tint: Color = PhotoHubOrange,
+    enabled: Boolean = true,
+    onClick: () -> Unit
 ) {
     Surface(
+        onClick = onClick,
+        enabled = enabled,
         shape = RoundedCornerShape(16.dp),
-        color = tint.copy(alpha = 0.12f),
-        border = BorderStroke(1.dp, tint.copy(alpha = 0.25f)),
+        color = Color.Transparent,
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 12.dp)
+                .alpha(if (enabled) 1f else 0.45f),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            content = content
-        )
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = tint.copy(alpha = 0.14f),
+                modifier = Modifier.size(40.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
+                }
+            }
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Icon(
+                imageVector = Icons.Rounded.ChevronRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                modifier = Modifier.size(18.dp)
+            )
+        }
     }
 }
 

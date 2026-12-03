@@ -14,7 +14,11 @@ const fsp = require('fs/promises');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
-const { computeBufferSha256, computeFileSha256 } = require('../models/hashIndexModel');
+const {
+  computeBufferSha256,
+  computeFileSha256,
+  extractDateFromFilename,
+} = require('../models/hashIndexModel');
 const {
   isS3Configured,
   buildS3ObjectKey,
@@ -85,34 +89,168 @@ function sanitizeFilename(rawName, mimeType, fallbackHash) {
   return base;
 }
 
-function parseDateFolder(rawDate) {
-  let date = new Date();
-  let hasExplicitTime = true;
-  if (rawDate !== undefined && rawDate !== null && String(rawDate).trim() !== '') {
-    const rawStr = String(rawDate).trim();
-    const ymdMatch = rawStr.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-    if (ymdMatch) {
-      const y = Number(ymdMatch[1]);
-      const m = Number(ymdMatch[2]);
-      const d = Number(ymdMatch[3]);
-      date = new Date(y, m - 1, d, 12, 0, 0, 0);
-      hasExplicitTime = false;
-    } else {
-      const parsed = new Date(rawStr);
-      if (!Number.isNaN(parsed.getTime())) {
-        date = parsed;
-      }
-    }
+function isValidCalendarYmd(y, m, d) {
+  if (y < 1990 || y > 2099 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const check = new Date(Date.UTC(y, m - 1, d));
+  return (
+    check.getUTCFullYear() === y &&
+    check.getUTCMonth() === m - 1 &&
+    check.getUTCDate() === d
+  );
+}
+
+/**
+ * Parses a raw date input into `{ year, dateFolder, dateObj, takenAt }` without
+ * shifting explicit calendar dates or timezone-offset ISO timestamps by the server's
+ * local timezone. Returns `null` if `rawDate` is empty or unparseable.
+ */
+function tryParseDateFolder(rawDate) {
+  if (rawDate === undefined || rawDate === null) return null;
+  const rawStr = String(rawDate).trim();
+  if (!rawStr) return null;
+
+  // 1. Explicit date-only string: YYYY-MM-DD (or YYYY:MM:DD)
+  const ymdMatch = rawStr.match(/^(\d{4})[:-](\d{2})[:-](\d{2})$/);
+  if (ymdMatch) {
+    const y = Number(ymdMatch[1]);
+    const m = Number(ymdMatch[2]);
+    const d = Number(ymdMatch[3]);
+    if (!isValidCalendarYmd(y, m, d)) return null;
+    const yyyy = String(y).padStart(4, '0');
+    const mm = String(m).padStart(2, '0');
+    const dd = String(d).padStart(2, '0');
+    return {
+      year: yyyy,
+      dateFolder: `${yyyy}-${mm}-${dd}`,
+      dateObj: new Date(Date.UTC(y, m - 1, d, 12, 0, 0, 0)),
+      takenAt: null,
+    };
   }
-  const yyyy = String(date.getFullYear());
-  const mm = String(date.getMonth() + 1).padStart(2, '0');
-  const dd = String(date.getDate()).padStart(2, '0');
+
+  // 2. ISO-8601 / EXIF timestamp with date + time + optional timezone offset (Z or ±HH:MM / ±HHMM)
+  const isoMatch = rawStr.match(
+    /^(\d{4})[:-](\d{2})[:-](\d{2})[T\s](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?$/i
+  );
+  if (isoMatch) {
+    const y = Number(isoMatch[1]);
+    const m = Number(isoMatch[2]);
+    const d = Number(isoMatch[3]);
+    const hh = Number(isoMatch[4]);
+    const mmNum = Number(isoMatch[5]);
+    const ss = Number(isoMatch[6]);
+    if (!isValidCalendarYmd(y, m, d) || hh > 23 || mmNum > 59 || ss > 59) return null;
+    const yyyy = String(y).padStart(4, '0');
+    const mm = String(m).padStart(2, '0');
+    const dd = String(d).padStart(2, '0');
+    const tzRaw = isoMatch[7] || '';
+    let parsed = null;
+    if (tzRaw) {
+      const tzNorm = /^[+-]\d{4}$/.test(tzRaw)
+        ? `${tzRaw.slice(0, 3)}:${tzRaw.slice(3)}`
+        : tzRaw.toUpperCase();
+      const normIso = `${yyyy}-${mm}-${dd}T${String(hh).padStart(2, '0')}:${String(mmNum).padStart(2, '0')}:${String(ss).padStart(2, '0')}${tzNorm}`;
+      parsed = new Date(normIso);
+    } else {
+      parsed = new Date(y, m - 1, d, hh, mmNum, ss);
+    }
+    if (!parsed || Number.isNaN(parsed.getTime())) return null;
+    return {
+      year: yyyy,
+      dateFolder: `${yyyy}-${mm}-${dd}`,
+      dateObj: parsed,
+      takenAt: parsed.toISOString(),
+    };
+  }
+
+  // 3. Fallback: generic parseable Date string (e.g. RFC 2822)
+  const parsed = new Date(rawStr);
+  if (Number.isNaN(parsed.getTime())) return null;
+  const yyyy = String(parsed.getUTCFullYear()).padStart(4, '0');
+  const mm = String(parsed.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(parsed.getUTCDate()).padStart(2, '0');
   return {
     year: yyyy,
     dateFolder: `${yyyy}-${mm}-${dd}`,
-    dateObj: date,
-    takenAt: hasExplicitTime ? date.toISOString() : null,
+    dateObj: parsed,
+    takenAt: parsed.toISOString(),
   };
+}
+
+function parseDateFolder(rawDate) {
+  const parsed = tryParseDateFolder(rawDate);
+  if (parsed) return parsed;
+  const now = new Date();
+  const yyyy = String(now.getFullYear()).padStart(4, '0');
+  const mm = String(now.getMonth() + 1).padStart(2, '0');
+  const dd = String(now.getDate()).padStart(2, '0');
+  return {
+    year: yyyy,
+    dateFolder: `${yyyy}-${mm}-${dd}`,
+    dateObj: now,
+    takenAt: now.toISOString(),
+  };
+}
+
+/**
+ * Resolves the canonical target folder date (`year`, `dateFolder`) and `takenAt` using
+ * true media-time priority:
+ *   1. Embedded media capture time (`exifMeta`: EXIF DateTimeOriginal/Digitized/DateTime,
+ *      QuickTime `com.apple.quicktime.creationdate`, or MP4/MOV `moov -> mvhd` `creation_time`)
+ *   2. Explicit `photoDate` (`X-Photo-Date` / `body.photoDate`)
+ *   3. Filename date pattern (`extractDateFromFilename`, e.g. `IMG_20240519_143022.jpg`)
+ *   4. Fallback client/OS timestamp (`createdAt` / `X-Created-At`, e.g. browser `file.lastModified`)
+ *   5. Server current time (`new Date()`)
+ */
+function resolveCaptureDate({ exifMeta = null, photoDate = '', originalName = '', createdAt = '' } = {}) {
+  // 1. Embedded media capture time (EXIF / QuickTime / MP4 mvhd)
+  if (exifMeta && (exifMeta.day || exifMeta.takenAt)) {
+    if (exifMeta.day && /^(\d{4})-(\d{2})-(\d{2})$/.test(exifMeta.day)) {
+      const y = Number(exifMeta.day.slice(0, 4));
+      const m = Number(exifMeta.day.slice(5, 7));
+      const d = Number(exifMeta.day.slice(8, 10));
+      if (isValidCalendarYmd(y, m, d)) {
+        const parsedTaken = exifMeta.takenAt ? new Date(exifMeta.takenAt) : null;
+        const validTaken = parsedTaken && !Number.isNaN(parsedTaken.getTime()) ? parsedTaken : null;
+        return {
+          year: exifMeta.day.slice(0, 4),
+          dateFolder: exifMeta.day,
+          dateObj: validTaken || new Date(Date.UTC(y, m - 1, d, 12, 0, 0, 0)),
+          takenAt: validTaken ? validTaken.toISOString() : null,
+        };
+      }
+    }
+    const parsedExif = tryParseDateFolder(exifMeta.takenAt || exifMeta.day);
+    if (parsedExif) return parsedExif;
+  }
+
+  // 2. Explicit capture date header/field (`X-Photo-Date` / `body.photoDate`)
+  const parsedPhotoDate = tryParseDateFolder(photoDate);
+  if (parsedPhotoDate) return parsedPhotoDate;
+
+  // 3. Filename date pattern (screenshots, WhatsApp, Android exports without EXIF)
+  const fileDate = extractDateFromFilename(originalName);
+  if (fileDate && fileDate.day && /^(\d{4})-(\d{2})-(\d{2})$/.test(fileDate.day)) {
+    const y = Number(fileDate.day.slice(0, 4));
+    const m = Number(fileDate.day.slice(5, 7));
+    const d = Number(fileDate.day.slice(8, 10));
+    if (isValidCalendarYmd(y, m, d)) {
+      const parsedTaken = fileDate.takenAt ? new Date(fileDate.takenAt) : null;
+      const validTaken = parsedTaken && !Number.isNaN(parsedTaken.getTime()) ? parsedTaken : null;
+      return {
+        year: fileDate.day.slice(0, 4),
+        dateFolder: fileDate.day,
+        dateObj: validTaken || new Date(Date.UTC(y, m - 1, d, 12, 0, 0, 0)),
+        takenAt: validTaken ? validTaken.toISOString() : null,
+      };
+    }
+  }
+
+  // 4. Fallback client/OS timestamp (`X-Created-At` / `body.createdAt`)
+  const parsedCreatedAt = tryParseDateFolder(createdAt);
+  if (parsedCreatedAt) return parsedCreatedAt;
+
+  // 5. Server current time
+  return parseDateFolder(null);
 }
 
 const TRANSIENT_LOCK_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
@@ -326,7 +464,8 @@ async function storeAndVerifyPhoto({
   buffer,
   originalName,
   mimeType,
-  createdAt,
+  photoDate = '',
+  createdAt = '',
   expectedHash,
   strictChecksum = false,
   storageDir,
@@ -456,11 +595,12 @@ async function storeAndVerifyPhoto({
 
     // 2. Extract EXIF/GPS/date metadata (JPEG, HEIC/HEIF, MOV/MP4, PNG, WebP, TIFF) and determine date folder
     const exifMeta = parseMediaExifFromBuffer(buffer);
-    const effectiveCreatedAt =
-      createdAt !== undefined && createdAt !== null && String(createdAt).trim() !== ''
-        ? createdAt
-        : (exifMeta && (exifMeta.takenAt || exifMeta.day)) || '';
-    const { year, dateFolder, dateObj, takenAt } = parseDateFolder(effectiveCreatedAt);
+    const { year, dateFolder, dateObj, takenAt } = resolveCaptureDate({
+      exifMeta,
+      photoDate,
+      originalName,
+      createdAt,
+    });
     const geo = resolveGeoFields({ exifMeta, gpsLat, gpsLng, locationLabel });
     const safeName = sanitizeFilename(originalName, mimeType, actualHash);
 
@@ -623,7 +763,8 @@ async function finalizeStagedUpload({
   actualHash,
   originalName,
   mimeType,
-  createdAt,
+  photoDate = '',
+  createdAt = '',
   expectedHash,
   strictChecksum = false,
   storageDir,
@@ -742,11 +883,12 @@ async function finalizeStagedUpload({
     const exifMeta =
       (await readMediaExifMetadata(stagingPath)) ||
       parseMediaExifFromBuffer(head);
-    const effectiveCreatedAt =
-      createdAt !== undefined && createdAt !== null && String(createdAt).trim() !== ''
-        ? createdAt
-        : (exifMeta && (exifMeta.takenAt || exifMeta.day)) || '';
-    const { year, dateFolder, dateObj, takenAt } = parseDateFolder(effectiveCreatedAt);
+    const { year, dateFolder, dateObj, takenAt } = resolveCaptureDate({
+      exifMeta,
+      photoDate,
+      originalName,
+      createdAt,
+    });
     const geo = resolveGeoFields({ exifMeta, gpsLat, gpsLng, locationLabel });
     const safeName = sanitizeFilename(originalName, mimeType, actualHash);
 
@@ -907,7 +1049,8 @@ async function storeAndVerifyStream({
   req,
   originalName,
   mimeType,
-  createdAt,
+  photoDate = '',
+  createdAt = '',
   expectedHash,
   strictChecksum = false,
   storageDir,
@@ -1006,6 +1149,7 @@ async function storeAndVerifyStream({
       actualHash,
       originalName,
       mimeType,
+      photoDate,
       createdAt,
       expectedHash,
       strictChecksum,
@@ -1033,4 +1177,5 @@ module.exports = {
   assertMinimumFreeDisk,
   sanitizeFilename,
   parseDateFolder,
+  resolveCaptureDate,
 };

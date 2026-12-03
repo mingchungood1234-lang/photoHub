@@ -3011,105 +3011,292 @@ button:disabled {
   color: #fff;
 }
 
-/* ==================== TIMELINE DATE SCRUBBER ==================== */
+/* ==================== HIERARCHICAL STICKY-YEAR TIMELINE SCRUBBER ==================== */
+
+html {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(249, 115, 22, 0.3) transparent;
+}
+
+html::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+html::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+html::-webkit-scrollbar-thumb {
+  background: rgba(249, 115, 22, 0.28);
+  border-radius: 999px;
+}
+
+html::-webkit-scrollbar-thumb:hover {
+  background: rgba(249, 115, 22, 0.55);
+}
+
+[data-theme="dark"] html,
+html[data-theme="dark"] {
+  scrollbar-color: rgba(251, 146, 60, 0.34) transparent;
+}
+
+.gallery-timeline {
+  padding-right: 78px;
+}
 
 .timeline-scrubber {
   position: fixed;
-  right: 8px;
+  right: 10px;
   top: 50%;
   transform: translateY(-50%);
   z-index: 65;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   user-select: none;
-  touch-action: none;
+  -webkit-user-select: none;
   pointer-events: none;
+  transition: opacity 0.28s ease;
+}
+
+.scrubber-shell {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  width: 64px;
+  max-height: min(68vh, 520px);
+  border-radius: 18px;
+  background: var(--card-glass);
+  border: 1px solid var(--border);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.12);
+  overflow: hidden;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease, opacity 0.25s ease;
+}
+
+.timeline-scrubber:not(:hover):not(.is-dragging):not(.is-active-scroll) .scrubber-rail {
+  opacity: 0.48;
+}
+
+.timeline-scrubber:hover .scrubber-shell,
+.timeline-scrubber.is-dragging .scrubber-shell,
+.timeline-scrubber.is-active-scroll .scrubber-shell {
+  border-color: rgba(249, 115, 22, 0.5);
+  box-shadow: 0 12px 32px rgba(249, 115, 22, 0.18);
+}
+
+.timeline-scrubber:hover .scrubber-rail,
+.timeline-scrubber.is-dragging .scrubber-rail,
+.timeline-scrubber.is-active-scroll .scrubber-rail {
+  opacity: 1;
+}
+
+.scrubber-active-year {
+  flex-shrink: 0;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  background: var(--soft-peach);
+  color: var(--orange);
+  font: inherit;
+  font-size: 0.74rem;
+  font-weight: 900;
+  letter-spacing: -0.02em;
+  line-height: 1;
+  padding: 8px 6px;
+  text-align: center;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.16s ease, color 0.16s ease;
+}
+
+.scrubber-active-year:hover {
+  background: var(--orange);
+  color: #fff;
 }
 
 .scrubber-rail {
   pointer-events: auto;
   display: flex;
   flex-direction: column;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 3px;
-  min-height: 150px;
-  max-height: min(62vh, 460px);
-  padding: 10px 6px;
-  border-radius: 999px;
-  background: var(--card-glass);
-  border: 1px solid var(--border);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+  align-items: stretch;
+  gap: 2px;
+  padding: 6px 5px 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  touch-action: none;
   cursor: ns-resize;
-  transition: opacity 0.2s ease, border-color 0.2s ease;
+  transition: opacity 0.25s ease;
 }
 
-.scrubber-rail:hover,
-.timeline-scrubber.is-dragging .scrubber-rail {
-  border-color: var(--orange);
+.scrubber-rail::-webkit-scrollbar {
+  display: none;
 }
 
-.scrubber-tick {
+.scrubber-year-group {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 1px;
+  padding-bottom: 4px;
+}
+
+.scrubber-year-group + .scrubber-year-group {
+  border-top: 1px solid var(--border);
+  padding-top: 5px;
+}
+
+.scrubber-year-btn {
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.68rem;
+  font-weight: 900;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+  padding: 3px 4px;
+  border-radius: 7px;
+  text-align: center;
+  cursor: pointer;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+
+.scrubber-year-btn:hover,
+.scrubber-year-btn.is-active {
+  color: var(--orange);
+  background: var(--soft-peach);
+}
+
+.scrubber-year-btn.is-pinned {
+  display: none;
+}
+
+.scrubber-month-group {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 1px;
+}
+
+.scrubber-month-btn {
   border: 0;
   background: transparent;
   color: var(--muted);
   font: inherit;
   font-size: 0.65rem;
-  font-weight: 800;
-  letter-spacing: -0.01em;
-  line-height: 1;
-  padding: 2px 4px;
-  border-radius: 6px;
+  font-weight: 700;
+  line-height: 1.25;
+  padding: 2px 5px;
+  border-radius: 7px;
   cursor: pointer;
-  display: inline-flex;
+  display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 4px;
   white-space: nowrap;
-  transition: color 0.15s ease, transform 0.15s ease, background 0.15s ease;
+  transition: color 0.15s ease, background 0.15s ease;
 }
 
-.scrubber-tick::after {
+.scrubber-month-btn::after {
   content: '';
-  width: 5px;
-  height: 5px;
+  width: 4px;
+  height: 4px;
   border-radius: 50%;
   background: var(--border);
   flex-shrink: 0;
   transition: background 0.15s ease, transform 0.15s ease;
 }
 
-.scrubber-tick.is-major::after {
-  width: 7px;
-  height: 7px;
-  background: var(--muted);
-}
-
-.scrubber-tick:hover,
-.scrubber-tick.is-active {
+.scrubber-month-btn:hover,
+.scrubber-month-group.is-active > .scrubber-month-btn {
   color: var(--orange);
   background: var(--soft-peach);
+  font-weight: 800;
 }
 
-.scrubber-tick:hover::after,
-.scrubber-tick.is-active::after {
+.scrubber-month-btn:hover::after,
+.scrubber-month-group.is-active > .scrubber-month-btn::after {
   background: var(--orange);
-  transform: scale(1.25);
+  transform: scale(1.3);
+}
+
+.scrubber-days {
+  display: none;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+  padding: 1px 4px 3px 8px;
+}
+
+.scrubber-month-group.is-active > .scrubber-days,
+.scrubber-month-group:hover > .scrubber-days {
+  display: flex;
+}
+
+.scrubber-day-btn {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.6rem;
+  font-weight: 700;
+  line-height: 1.2;
+  padding: 1px 4px;
+  border-radius: 5px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  transition: color 0.14s ease, background 0.14s ease;
+}
+
+.scrubber-day-btn::before {
+  content: '·';
+  opacity: 0.7;
+}
+
+.scrubber-day-btn:hover,
+.scrubber-day-btn.is-active {
+  color: var(--orange);
+  background: var(--soft-peach);
+  font-weight: 800;
 }
 
 .scrubber-pill {
+  position: fixed;
+  right: 84px;
+  top: 50%;
+  transform: translateY(-50%);
   pointer-events: none;
-  padding: 6px 12px;
+  padding: 7px 14px;
   border-radius: 999px;
-  background: linear-gradient(135deg, var(--orange), var(--deep-orange));
-  color: #fff;
+  background: var(--card-glass);
+  border: 1px solid rgba(249, 115, 22, 0.42);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  color: var(--ink);
   font-size: 0.78rem;
   font-weight: 800;
   white-space: nowrap;
-  box-shadow: 0 10px 24px rgba(249, 115, 22, 0.35);
-  animation: fadeQuick 0.14s ease;
+  box-shadow: 0 10px 26px rgba(249, 115, 22, 0.22);
+  transition: opacity 0.18s ease, top 0.08s ease-out;
+  z-index: 66;
+}
+
+.scrubber-pill::before {
+  content: '';
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--orange);
+  margin-right: 7px;
+  vertical-align: middle;
 }
 
 /* ==================== LIGHTBOX QUALITY TOGGLE & SLIDESHOW ==================== */
@@ -3153,20 +3340,40 @@ button:disabled {
   flex-shrink: 0;
 }
 
-@media (max-width: 760px) {
+@media (max-width: 768px) {
+  .gallery-timeline {
+    padding-right: 0;
+  }
   .timeline-scrubber {
-    right: 4px;
+    right: 8px;
+    top: auto;
+    bottom: 84px;
+    transform: none;
+    opacity: 0;
+    pointer-events: none;
+  }
+  .timeline-scrubber.is-active-scroll,
+  .timeline-scrubber.is-dragging {
+    opacity: 1;
+  }
+  .scrubber-shell {
+    width: auto;
+    border-radius: 999px;
+    max-height: none;
+    touch-action: none;
+  }
+  .scrubber-active-year {
+    border-bottom: 0;
+    padding: 8px 14px;
+    font-size: 0.76rem;
+    touch-action: none;
   }
   .scrubber-rail {
-    padding: 8px 4px;
-    max-height: 52vh;
-  }
-  .scrubber-tick span {
     display: none;
   }
-  .scrubber-tick.is-major span {
-    display: inline;
-    font-size: 0.6rem;
+  .scrubber-pill {
+    right: 12px;
+    display: none;
   }
   .lb-pill-btn {
     height: 32px;

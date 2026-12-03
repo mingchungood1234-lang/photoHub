@@ -4,9 +4,12 @@ import UIKit
 
 struct LibraryView: View {
     @ObservedObject var viewModel: CompressorViewModel
+    @ObservedObject private var settings: AppSettings
     @ObservedObject private var bgManager: BackgroundBackupManager
     @AppStorage("keepLocalProxyInPhotos") private var keepLocalProxyInPhotos: Bool = true
     @AppStorage("backupStorageMode") private var backupStorageModeRaw: String = BackupStorageMode.optimizeStorage.rawValue
+    @State private var showingMoreToolsSheet: Bool = false
+    @State private var showingManualPickerSheet: Bool = false
     @State private var showingProxyDetectorPicker: Bool = false
     @State private var showingCleanupPreviewSheet: Bool = false
     @State private var showingDuplicateCleanerSheet: Bool = false
@@ -17,6 +20,7 @@ struct LibraryView: View {
 
     init(viewModel: CompressorViewModel) {
         self.viewModel = viewModel
+        self._settings = ObservedObject(wrappedValue: viewModel.settings)
         self._bgManager = ObservedObject(wrappedValue: BackgroundBackupManager.shared)
     }
 
@@ -24,17 +28,71 @@ struct LibraryView: View {
         max(viewModel.backgroundActiveCount, bgManager.activeBackgroundUploadCount)
     }
 
+    private var pendingCount: Int {
+        viewModel.candidates.filter { !$0.state.isFinished }.count
+    }
+
+    private var isDenied: Bool {
+        viewModel.permissionStatus == .denied || viewModel.permissionStatus == .restricted
+    }
+
+    private var isBusy: Bool {
+        viewModel.isProcessing || activeBgCount > 0 || viewModel.isScanning
+    }
+
+    private var isAutoOn: Bool {
+        settings.nightlyAutoBackupEnabled
+    }
+
+    private var isCaughtUp: Bool {
+        isAutoOn && !isBusy && pendingCount == 0 && !isDenied
+    }
+
     private var heroMood: MascotMood {
-        if viewModel.permissionStatus == .denied || viewModel.permissionStatus == .restricted {
+        if isDenied {
             return .alert
         }
-        if viewModel.isScanning || viewModel.isProcessing || activeBgCount > 0 {
+        if isBusy {
             return .uploading
         }
-        if !bgManager.stagedItems.isEmpty || viewModel.totalSavedBytes > 0 {
+        if isCaughtUp || !bgManager.stagedItems.isEmpty || viewModel.totalSavedBytes > 0 {
             return .celebrate
         }
         return .happy
+    }
+
+    private var heroTitle: String {
+        if isDenied { return "Photos Access Needed" }
+        if viewModel.isProcessing { return "Backing Up Photos" }
+        if activeBgCount > 0 { return "Backing Up in Background" }
+        if viewModel.isScanning { return "Checking Library…" }
+        if pendingCount > 0 {
+            return "\(pendingCount) \(pendingCount == 1 ? "Item" : "Items") Waiting"
+        }
+        if isAutoOn { return "All Photos Backed Up" }
+        return "Auto Backup Paused"
+    }
+
+    private var heroSubtitle: String {
+        if isDenied {
+            return "Allow Photos access so Sunny can keep your memories safe."
+        }
+        if viewModel.isProcessing {
+            return "Backing up \(viewModel.completedCount) of \(max(1, viewModel.totalToProcess)) · tap below to pause."
+        }
+        if activeBgCount > 0 {
+            return "Uploading \(activeBgCount) \(activeBgCount == 1 ? "item" : "items") quietly in the background."
+        }
+        if viewModel.isScanning {
+            return "Looking for new photos and videos to protect."
+        }
+        if pendingCount > 0 {
+            return "Tap Auto Backup to protect them automatically."
+        }
+        if isAutoOn {
+            return "New photos and videos back up automatically."
+        }
+        return "Turn on Auto Backup to keep your library safe."
     }
 
     var body: some View {
@@ -43,96 +101,38 @@ struct LibraryView: View {
                 PhotoHubPalette.canvas.ignoresSafeArea()
 
                 VStack(spacing: 0) {
-                    VStack(spacing: 8) {
-                        if viewModel.permissionStatus == .limited {
-                            compactBanner(tint: PhotoHubPalette.warmAmber) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .foregroundColor(PhotoHubPalette.warmAmber)
-                                Text("Limited Access")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundColor(PhotoHubPalette.ink)
-                                Spacer()
-                                Button("Allow All") {
-                                    if let url = URL(string: UIApplication.openSettingsURLString) {
-                                        UIApplication.shared.open(url)
-                                    }
-                                }
-                                .font(.caption.weight(.bold))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(PhotoHubPalette.orange, in: Capsule())
-                                .foregroundColor(.white)
-                            }
-                        }
+                    Spacer()
 
-                        if !isBackupOnlyMode && !bgManager.stagedItems.isEmpty && !viewModel.isProcessing && !viewModel.isAwaitingDeleteConfirmation {
-                            overnightReadyBanner
-                        }
+                    // 1. Calm Hero Area (Sunny Mascot + Crisp 1-Line Title & Subtitle)
+                    VStack(spacing: 12) {
+                        SunnyMascotView(mood: heroMood, size: 138)
 
-                        if activeBgCount > 0 {
-                            compactBanner(tint: PhotoHubPalette.orange) {
-                                AnimatedPulseDot(color: PhotoHubPalette.orange)
-                                let pct = Int((bgManager.liveBackgroundProgress * 100).rounded())
-                                Text(pct > 0 ? "Uploading \(activeBgCount) · \(pct)%" : "Uploading \(activeBgCount)")
-                                    .font(.caption.weight(.semibold).monospacedDigit())
-                                    .foregroundColor(PhotoHubPalette.ink)
-                                Spacer()
-                                if bgManager.liveBackgroundProgress > 0 {
-                                    ProgressView(value: bgManager.liveBackgroundProgress)
-                                        .tint(PhotoHubPalette.orange)
-                                        .frame(width: 72)
-                                }
-                            }
-                        }
+                        Text(heroTitle)
+                            .font(.system(size: 25, weight: .heavy, design: .rounded))
+                            .foregroundColor(PhotoHubPalette.ink)
+                            .multilineTextAlignment(.center)
 
-                        if viewModel.recentlyDeletedNoticeCount > 0 {
-                            recentlyDeletedWarningBanner
-                        }
-
-                        if let banner = viewModel.statusBanner, !banner.isEmpty {
-                            compactBanner(tint: PhotoHubPalette.orange) {
-                                Image(systemName: "sparkles")
-                                    .font(.caption.weight(.bold))
-                                    .foregroundColor(PhotoHubPalette.orange)
-                                Text(banner)
-                                    .font(.caption.weight(.medium))
-                                    .foregroundColor(PhotoHubPalette.ink)
-                                    .lineLimit(2)
-                                Spacer()
-                            }
-                        }
-
-                        if viewModel.isProcessing {
-                            activeProcessingCard
-                        }
+                        Text(heroSubtitle)
+                            .font(.subheadline)
+                            .foregroundColor(PhotoHubPalette.muted)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 300)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.top, 8)
-                    .animation(.spring(response: 0.35, dampingFraction: 0.8), value: viewModel.isProcessing)
-                    .animation(.spring(response: 0.35, dampingFraction: 0.8), value: bgManager.stagedItems.count)
+                    .padding(.bottom, 24)
 
-                    if viewModel.candidates.isEmpty {
-                        emptyHeroView
-                    } else {
-                        summaryHeader
-                            .padding(.top, 8)
-                        List {
-                            ForEach(viewModel.candidates) { item in
-                                PhotoCandidateRow(
-                                    item: item,
-                                    onToggleSelect: {
-                                        viewModel.toggleSelection(for: item.id)
-                                    }
-                                )
-                                .listRowBackground(PhotoHubPalette.card)
-                                .onAppear {
-                                    viewModel.loadThumbnailIfNeeded(for: item.id)
-                                }
-                            }
-                        }
-                        .listStyle(.plain)
-                    }
+                    // 2. Compact Read-Only Status Summary Card (2–3 calm metrics + live progress only while running)
+                    statusSummaryCard
+
+                    Spacer(minLength: 28)
+
+                    // 3. Single Primary Action Button ("Auto Backup") anchored in the thumb zone
+                    primaryAutoBackupButton
+                        .padding(.bottom, 14)
                 }
+                .padding(.horizontal, 24)
+                .padding(.vertical, 12)
+                .animation(.spring(response: 0.35, dampingFraction: 0.82), value: viewModel.isProcessing)
+                .animation(.spring(response: 0.35, dampingFraction: 0.82), value: isCaughtUp)
             }
             .overlay {
                 if viewModel.isInspectingGalleryPicks {
@@ -154,68 +154,21 @@ struct LibraryView: View {
             .navigationTitle("Backup")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
-                        viewModel.scanLibrary()
+                        showingMoreToolsSheet = true
                     } label: {
-                        if viewModel.isScanning {
-                            ProgressView()
-                                .tint(PhotoHubPalette.orange)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                        }
+                        Image(systemName: "ellipsis.circle")
+                            .font(.title3)
                     }
-                    .disabled(viewModel.isScanning || viewModel.isProcessing)
-                }
-
-                ToolbarItemGroup(placement: .navigationBarTrailing) {
-                    Button {
-                        showingDuplicateCleanerSheet = true
-                    } label: {
-                        Image(systemName: "doc.on.doc")
-                    }
-                    .accessibilityLabel("Remove Duplicates")
-                    .disabled(viewModel.isProcessing)
-
-                    Button {
-                        showingProxyDetectorPicker = true
-                    } label: {
-                        Image(systemName: "magnifyingglass")
-                    }
-                    .disabled(viewModel.isInspectingGalleryPicks || viewModel.isProcessing)
-
-                    if !viewModel.candidates.isEmpty {
-                        Menu {
-                            Picker("Sort", selection: Binding(
-                                get: { viewModel.sortMode },
-                                set: { viewModel.setSortMode($0) }
-                            )) {
-                                ForEach(CandidateSortMode.allCases) { mode in
-                                    Text(mode.displayName).tag(mode)
-                                }
-                            }
-
-                            if !viewModel.pendingVideoCandidates.isEmpty {
-                                Button {
-                                    viewModel.selectTopVideos()
-                                } label: {
-                                    Label("Top Videos", systemImage: "video.fill")
-                                }
-                            }
-
-                            Button("Select All") { viewModel.selectAllEligible(true) }
-                            Button("Clear") { viewModel.selectAllEligible(false) }
-                        } label: {
-                            Image(systemName: "line.3.horizontal.decrease.circle")
-                        }
-                        .disabled(viewModel.isProcessing)
-                    }
+                    .accessibilityLabel("More Tools")
                 }
             }
-            .safeAreaInset(edge: .bottom) {
-                if viewModel.selectedCount > 0 {
-                    actionBar
-                }
+            .sheet(isPresented: $showingMoreToolsSheet) {
+                moreToolsSheet
+            }
+            .sheet(isPresented: $showingManualPickerSheet) {
+                manualPickerSheet
             }
             .sheet(isPresented: $showingCleanupPreviewSheet) {
                 CleanupPreviewSheet(
@@ -329,183 +282,341 @@ struct LibraryView: View {
         }
     }
 
-    @ViewBuilder
-    private func compactBanner<Content: View>(
-        tint: Color,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        HStack(spacing: 10) {
-            content()
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(tint.opacity(0.24), lineWidth: 1)
-        )
-    }
+    private var statusSummaryCard: some View {
+        let backedUpCountText = settings.serverStorage?.itemCount.map { "\($0)" } ?? "—"
+        let totalSaved = viewModel.totalSavedBytes + bgManager.stagedSavedBytes
+        let savedText = totalSaved > 0
+            ? ByteCountFormatter.string(fromByteCount: totalSaved, countStyle: .file)
+            : "0 B"
+        let statusText: String = {
+            if viewModel.isProcessing || activeBgCount > 0 { return "Syncing" }
+            if pendingCount > 0 { return "\(pendingCount) Left" }
+            return isAutoOn ? "Auto On" : "Paused"
+        }()
+        let statusColor: Color = {
+            if viewModel.isProcessing || activeBgCount > 0 { return PhotoHubPalette.orange }
+            if isCaughtUp { return PhotoHubPalette.mint }
+            return PhotoHubPalette.ink
+        }()
 
-    private var emptyHeroView: some View {
-        VStack(spacing: 18) {
-            Spacer()
-
-            SunnyMascotView(mood: heroMood, size: 130)
-
-            Text(
-                (viewModel.permissionStatus == .denied || viewModel.permissionStatus == .restricted)
-                ? "Photos Access"
-                : (viewModel.isScanning ? "Scanning…" : (activeBgCount > 0 ? "Syncing…" : "Ready"))
-            )
-            .font(.system(size: 26, weight: .heavy, design: .rounded))
-            .foregroundColor(PhotoHubPalette.ink)
-
-            if viewModel.totalSavedBytes > 0 {
-                WarmStatPill(
-                    icon: "sparkles",
-                    text: "Saved \(ByteCountFormatter.string(fromByteCount: viewModel.totalSavedBytes, countStyle: .file))",
-                    tint: PhotoHubPalette.mint
+        return VStack(spacing: 14) {
+            HStack(spacing: 8) {
+                metricColumn(value: backedUpCountText, label: "Backed Up", color: PhotoHubPalette.ink)
+                metricColumn(
+                    value: savedText,
+                    label: "Space Saved",
+                    color: totalSaved > 0 ? PhotoHubPalette.mint : PhotoHubPalette.ink
                 )
+                metricColumn(value: statusText, label: "Status", color: statusColor)
             }
 
-            if viewModel.permissionStatus == .denied || viewModel.permissionStatus == .restricted {
-                Button("Allow Photos") {
-                    if let url = URL(string: UIApplication.openSettingsURLString) {
-                        UIApplication.shared.open(url)
-                    }
-                }
-                .buttonStyle(PhotoHubPrimaryButtonStyle())
-            } else {
-                VStack(spacing: 10) {
-                    Button {
-                        viewModel.scanAndAutoCompressIfEnabled(forceNow: true)
-                    } label: {
-                        Label("Auto Backup", systemImage: "bolt.fill")
-                            .frame(minWidth: 210)
-                    }
-                    .buttonStyle(PhotoHubPrimaryButtonStyle())
-                    .disabled(viewModel.isScanning || viewModel.isProcessing)
-
-                    HStack(spacing: 10) {
-                        Button {
-                            viewModel.scanLibrary()
-                        } label: {
-                            Label("Pick", systemImage: "checklist")
-                        }
-                        .buttonStyle(PhotoHubSoftButtonStyle())
-                        .disabled(viewModel.isScanning || viewModel.isProcessing)
-
-                        Button {
-                            showingProxyDetectorPicker = true
-                        } label: {
-                            Label("Check Proxy", systemImage: "magnifyingglass")
-                        }
-                        .buttonStyle(PhotoHubSoftButtonStyle())
-                        .disabled(viewModel.isInspectingGalleryPicks || viewModel.isProcessing)
-                    }
-
-                    Button {
-                        showingDuplicateCleanerSheet = true
-                    } label: {
-                        Label("Remove Duplicates", systemImage: "doc.on.doc")
-                            .frame(minWidth: 210)
-                    }
-                    .buttonStyle(PhotoHubSoftButtonStyle())
-                    .disabled(viewModel.isProcessing)
-                }
-            }
-
-            Spacer()
-        }
-        .padding(.horizontal, 24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private var activeProcessingCard: some View {
-        let pct = Int((viewModel.overallProgressFraction * 100).rounded())
-        return HStack(spacing: 12) {
-            SunnyMascotView(mood: .uploading, size: 52)
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("\(pct)%")
-                        .font(.subheadline.weight(.heavy).monospacedDigit())
-                        .foregroundColor(PhotoHubPalette.orange)
-                    Text("· \(viewModel.completedCount)/\(viewModel.totalToProcess)")
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundColor(PhotoHubPalette.muted)
-                    Spacer()
-                }
-                ProgressView(value: viewModel.overallProgressFraction, total: 1.0)
+            if viewModel.isProcessing {
+                ProgressView(value: min(1.0, max(0.0, viewModel.overallProgressFraction)), total: 1.0)
+                    .tint(PhotoHubPalette.orange)
+            } else if activeBgCount > 0 && bgManager.liveBackgroundProgress > 0 {
+                ProgressView(value: min(1.0, max(0.0, bgManager.liveBackgroundProgress)), total: 1.0)
+                    .tint(PhotoHubPalette.orange)
+            } else if activeBgCount > 0 || viewModel.isScanning {
+                ProgressView()
                     .tint(PhotoHubPalette.orange)
             }
         }
-        .padding(12)
-        .background(PhotoHubPalette.card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
+        .frame(maxWidth: .infinity)
+        .background(PhotoHubPalette.card, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
                 .stroke(PhotoHubPalette.cardBorder, lineWidth: 1)
         )
     }
 
-    private var overnightReadyBanner: some View {
-        let sizeStr = ByteCountFormatter.string(fromByteCount: bgManager.stagedSavedBytes, countStyle: .file)
-        return compactBanner(tint: PhotoHubPalette.mint) {
-            Image(systemName: "checkmark.seal.fill")
-                .foregroundColor(PhotoHubPalette.mint)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("\(bgManager.stagedItems.count) Ready")
-                    .font(.subheadline.weight(.bold))
-                    .foregroundColor(PhotoHubPalette.ink)
-                Text("Free ~\(sizeStr)")
-                    .font(.caption.weight(.medium))
-                    .foregroundColor(PhotoHubPalette.muted)
-            }
-            Spacer()
-            Button("Review & Free") {
-                showingCleanupPreviewSheet = true
-            }
-            .font(.caption.weight(.bold))
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(PhotoHubPalette.orangeGradient, in: Capsule())
-            .foregroundColor(.white)
+    private func metricColumn(value: String, label: String, color: Color) -> some View {
+        VStack(spacing: 3) {
+            Text(value)
+                .font(.headline.weight(.heavy).monospacedDigit())
+                .foregroundColor(color)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            Text(label)
+                .font(.caption2.weight(.medium))
+                .foregroundColor(PhotoHubPalette.muted)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity)
+    }
 
+    @ViewBuilder
+    private var primaryAutoBackupButton: some View {
+        if isCaughtUp {
             Button {
-                bgManager.clearAllStagedItems()
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                viewModel.scanAndAutoCompressIfEnabled(forceNow: true)
             } label: {
-                Image(systemName: "xmark")
-                    .font(.caption2.weight(.bold))
-                    .foregroundColor(PhotoHubPalette.muted)
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.title3.weight(.bold))
+                        .foregroundColor(PhotoHubPalette.mint)
+                    Text("Auto Backup On")
+                        .font(.headline.weight(.heavy))
+                        .foregroundColor(PhotoHubPalette.ink)
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 56)
+                .background(PhotoHubPalette.mint.opacity(0.15), in: Capsule())
+                .overlay(
+                    Capsule().stroke(PhotoHubPalette.mint.opacity(0.45), lineWidth: 1.5)
+                )
             }
             .buttonStyle(.plain)
+        } else {
+            let labelText: String = {
+                if isDenied { return "Allow Photos Access" }
+                if viewModel.isProcessing {
+                    return "Backing up \(viewModel.completedCount) / \(max(1, viewModel.totalToProcess))…"
+                }
+                if viewModel.isScanning { return "Checking Library…" }
+                return "Auto Backup"
+            }()
+            let iconName: String = {
+                if isDenied { return "photo.on.rectangle" }
+                if viewModel.isProcessing { return "pause.fill" }
+                return "bolt.fill"
+            }()
+
+            Button {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                if isDenied {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
+                    }
+                } else if viewModel.isProcessing {
+                    viewModel.pauseActiveBackup()
+                } else {
+                    settings.nightlyAutoBackupEnabled = true
+                    bgManager.requestNotificationPermissionAndSchedule(settings: settings)
+                    viewModel.scanAndAutoCompressIfEnabled(forceNow: true)
+                }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: iconName)
+                        .font(.headline.weight(.bold))
+                    Text(labelText)
+                        .font(.headline.weight(.heavy))
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 26)
+            }
+            .buttonStyle(PhotoHubPrimaryButtonStyle())
+            .disabled(viewModel.isScanning)
         }
     }
 
-    private var recentlyDeletedWarningBanner: some View {
-        let sizeStr = ByteCountFormatter.string(fromByteCount: viewModel.recentlyDeletedNoticeBytes, countStyle: .file)
-        return compactBanner(tint: PhotoHubPalette.warmAmber) {
-            Image(systemName: "trash.fill")
-                .foregroundColor(PhotoHubPalette.orange)
-            Text("Empty Trash · ~\(sizeStr)")
-                .font(.caption.weight(.semibold))
-                .foregroundColor(PhotoHubPalette.ink)
-            Spacer()
-            Button("Photos") {
-                if let url = URL(string: "photos-redirect://") {
-                    UIApplication.shared.open(url)
+    private var moreToolsSheet: some View {
+        AdaptiveNavigationStack {
+            List {
+                Section("Library Tools") {
+                    Button {
+                        showingMoreToolsSheet = false
+                        if viewModel.candidates.isEmpty && !viewModel.isScanning {
+                            viewModel.scanLibrary()
+                        }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            showingManualPickerSheet = true
+                        }
+                    } label: {
+                        Label(
+                            pendingCount > 0 ? "Select Photos Manually (\(pendingCount))" : "Select Photos Manually",
+                            systemImage: "checklist"
+                        )
+                    }
+
+                    Button {
+                        showingMoreToolsSheet = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            showingDuplicateCleanerSheet = true
+                        }
+                    } label: {
+                        Label("Remove Duplicates", systemImage: "doc.on.doc")
+                    }
+                    .disabled(viewModel.isProcessing)
+
+                    Button {
+                        showingMoreToolsSheet = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            showingProxyDetectorPicker = true
+                        }
+                    } label: {
+                        Label("Check or Restore Proxy", systemImage: "magnifyingglass")
+                    }
+                    .disabled(viewModel.isInspectingGalleryPicks || viewModel.isProcessing)
+
+                    if !isBackupOnlyMode && !bgManager.stagedItems.isEmpty && !viewModel.isProcessing {
+                        let sizeStr = ByteCountFormatter.string(fromByteCount: bgManager.stagedSavedBytes, countStyle: .file)
+                        Button {
+                            showingMoreToolsSheet = false
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                showingCleanupPreviewSheet = true
+                            }
+                        } label: {
+                            Label("Free Space (\(bgManager.stagedItems.count) Ready · ~\(sizeStr))", systemImage: "sparkles")
+                                .foregroundColor(PhotoHubPalette.mint)
+                        }
+                    }
+
+                    if viewModel.recentlyDeletedNoticeCount > 0 {
+                        let sizeStr = ByteCountFormatter.string(fromByteCount: viewModel.recentlyDeletedNoticeBytes, countStyle: .file)
+                        Button {
+                            showingMoreToolsSheet = false
+                            if let url = URL(string: "photos-redirect://") {
+                                UIApplication.shared.open(url)
+                            }
+                        } label: {
+                            Label("Open Recently Deleted (~\(sizeStr))", systemImage: "trash")
+                                .foregroundColor(PhotoHubPalette.orange)
+                        }
+                    }
+
+                    Button {
+                        showingMoreToolsSheet = false
+                        viewModel.scanLibrary()
+                    } label: {
+                        Label("Scan Library Now", systemImage: "arrow.clockwise")
+                    }
+                    .disabled(viewModel.isScanning || viewModel.isProcessing)
+                }
+
+                Section("Auto Backup") {
+                    Button {
+                        showingMoreToolsSheet = false
+                        if isAutoOn {
+                            settings.nightlyAutoBackupEnabled = false
+                            bgManager.scheduleNightlyBackupIfEnabled(settings: settings)
+                            if viewModel.isProcessing {
+                                viewModel.pauseActiveBackup()
+                            }
+                        } else {
+                            settings.nightlyAutoBackupEnabled = true
+                            bgManager.requestNotificationPermissionAndSchedule(settings: settings)
+                            viewModel.scanAndAutoCompressIfEnabled(forceNow: true)
+                        }
+                    } label: {
+                        Label(
+                            isAutoOn ? "Pause Auto Backup" : "Turn On Auto Backup",
+                            systemImage: isAutoOn ? "pause.circle" : "bolt.fill"
+                        )
+                        .foregroundColor(isAutoOn ? PhotoHubPalette.muted : PhotoHubPalette.orange)
+                    }
+
+                    if viewModel.permissionStatus == .limited {
+                        Button {
+                            showingMoreToolsSheet = false
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
+                        } label: {
+                            Label("Allow Full Photos Access", systemImage: "exclamationmark.triangle")
+                                .foregroundColor(PhotoHubPalette.warmAmber)
+                        }
+                    }
                 }
             }
-            .font(.caption.weight(.bold))
-            .foregroundColor(PhotoHubPalette.deepOrange)
-
-            Button {
-                viewModel.dismissRecentlyDeletedNotice()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption2.weight(.bold))
-                    .foregroundColor(PhotoHubPalette.muted)
+            .navigationTitle("More Tools")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Done") {
+                        showingMoreToolsSheet = false
+                    }
+                }
             }
-            .buttonStyle(.plain)
+        }
+    }
+
+    private var manualPickerSheet: some View {
+        AdaptiveNavigationStack {
+            VStack(spacing: 0) {
+                if viewModel.candidates.isEmpty {
+                    VStack(spacing: 12) {
+                        Spacer()
+                        SunnyMascotView(mood: viewModel.isScanning ? .uploading : .celebrate, size: 96)
+                        Text(viewModel.isScanning ? "Scanning library…" : "Everything is backed up")
+                            .font(.headline.weight(.bold))
+                            .foregroundColor(PhotoHubPalette.ink)
+                        Spacer()
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(PhotoHubPalette.canvas)
+                } else {
+                    summaryHeader
+                    List {
+                        ForEach(viewModel.candidates) { item in
+                            PhotoCandidateRow(
+                                item: item,
+                                onToggleSelect: {
+                                    viewModel.toggleSelection(for: item.id)
+                                }
+                            )
+                            .listRowBackground(PhotoHubPalette.card)
+                            .onAppear {
+                                viewModel.loadThumbnailIfNeeded(for: item.id)
+                            }
+                        }
+                    }
+                    .listStyle(.plain)
+                }
+            }
+            .navigationTitle("Select Photos")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("Close") {
+                        showingManualPickerSheet = false
+                    }
+                }
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    Button {
+                        viewModel.scanLibrary()
+                    } label: {
+                        if viewModel.isScanning {
+                            ProgressView().tint(PhotoHubPalette.orange)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                    }
+                    .disabled(viewModel.isScanning || viewModel.isProcessing)
+
+                    if !viewModel.candidates.isEmpty {
+                        Menu {
+                            Picker("Sort", selection: Binding(
+                                get: { viewModel.sortMode },
+                                set: { viewModel.setSortMode($0) }
+                            )) {
+                                ForEach(CandidateSortMode.allCases) { mode in
+                                    Text(mode.displayName).tag(mode)
+                                }
+                            }
+                            if !viewModel.pendingVideoCandidates.isEmpty {
+                                Button {
+                                    viewModel.selectTopVideos()
+                                } label: {
+                                    Label("Top Videos", systemImage: "video.fill")
+                                }
+                            }
+                            Button("Select All") { viewModel.selectAllEligible(true) }
+                            Button("Clear") { viewModel.selectAllEligible(false) }
+                        } label: {
+                            Image(systemName: "line.3.horizontal.decrease.circle")
+                        }
+                        .disabled(viewModel.isProcessing)
+                    }
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                if viewModel.selectedCount > 0 {
+                    actionBar
+                }
+            }
         }
     }
 
@@ -585,6 +696,7 @@ struct LibraryView: View {
 
     private var actionBar: some View {
         Button {
+            showingManualPickerSheet = false
             viewModel.startProcessingSelectedPhotos()
         } label: {
             HStack(spacing: 8) {

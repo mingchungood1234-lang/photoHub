@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/web/styles.css?v=21" />
+  <link rel="stylesheet" href="/web/styles.css?v=22" />
 </head>
 <body>
   <!-- Animated Sunny Boot Splash Screen -->
@@ -468,10 +468,18 @@
       <!-- Timeline Grid Container -->
       <div id="galleryTimeline" class="gallery-timeline"></div>
 
-      <!-- Draggable Timeline Date Scrubber (fast jump across months & years) -->
+      <!-- Draggable Hierarchical Timeline Date Scrubber (Sticky Year -> Month -> Date) -->
       <aside id="timelineScrubber" class="timeline-scrubber hidden" aria-label="Jump to date">
         <div id="scrubberPill" class="scrubber-pill hidden" aria-hidden="true"></div>
-        <div id="scrubberRail" class="scrubber-rail"></div>
+        <div class="scrubber-shell">
+          <button
+            type="button"
+            id="scrubberActiveYear"
+            class="scrubber-active-year hidden"
+            title="Jump to top of year"
+          ></button>
+          <div id="scrubberRail" class="scrubber-rail" role="slider" aria-orientation="vertical" aria-label="Timeline scrubber"></div>
+        </div>
       </aside>
 
       <!-- Infinite Scroll Sentinel / Load More -->
@@ -807,6 +815,6 @@
     </div>
   </footer>
 
-  <script src="/web/app.js?v=21" defer></script>
+  <script src="/web/app.js?v=22" defer></script>
 </body>
 </html>

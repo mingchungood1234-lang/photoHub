@@ -16,6 +16,7 @@ const {
   assertWithinQuota,
   sanitizeFilename,
   parseDateFolder,
+  resolveCaptureDate,
 } = require('../services/storageService');
 const {
   isS3Configured,
@@ -73,10 +74,8 @@ function createUploadController({ config, contextService, proxyQueue = null, chu
             ? safeDecodeURIComponent(req.headers['x-file-name'])
             : '';
           const mimeType = String(req.headers['content-type'] || 'application/octet-stream');
-          const createdAt =
-            req.headers['x-photo-date'] ||
-            req.headers['x-created-at'] ||
-            '';
+          const photoDate = req.headers['x-photo-date'] || '';
+          const createdAt = req.headers['x-created-at'] || '';
           const expectedHash =
             req.headers['x-file-sha256'] ||
             req.headers['x-file-hash'] ||
@@ -99,6 +98,7 @@ function createUploadController({ config, contextService, proxyQueue = null, chu
             req,
             originalName,
             mimeType,
+            photoDate,
             createdAt,
             expectedHash,
             strictChecksum,
@@ -163,10 +163,12 @@ function createUploadController({ config, contextService, proxyQueue = null, chu
 
         const bodyFields =
           req.body && !Buffer.isBuffer(req.body) ? req.body : {};
-        const createdAt =
-          bodyFields.createdAt ||
+        const photoDate =
           bodyFields.photoDate ||
           req.headers['x-photo-date'] ||
+          '';
+        const createdAt =
+          bodyFields.createdAt ||
           req.headers['x-created-at'] ||
           '';
         const expectedHash =
@@ -242,6 +244,7 @@ function createUploadController({ config, contextService, proxyQueue = null, chu
           buffer,
           originalName: customName,
           mimeType,
+          photoDate,
           createdAt,
           expectedHash,
           strictChecksum,
@@ -302,7 +305,7 @@ function createUploadController({ config, contextService, proxyQueue = null, chu
           });
         }
 
-        const { fileName, mimeType, createdAt, expectedHash, fileSize } = req.body || {};
+        const { fileName, mimeType, photoDate, createdAt, expectedHash, fileSize } = req.body || {};
         const cleanHash = String(expectedHash || '').trim().toLowerCase();
         if (!cleanHash || cleanHash.length !== 64) {
           return res.status(400).json({
@@ -338,7 +341,11 @@ function createUploadController({ config, contextService, proxyQueue = null, chu
           await contextService.assertDiskFreeForUpload(Number(fileSize) || 0);
         }
 
-        const { year, dateFolder } = parseDateFolder(createdAt);
+        const { year, dateFolder } = resolveCaptureDate({
+          photoDate,
+          originalName: fileName,
+          createdAt,
+        });
         const safeName = sanitizeFilename(fileName, mimeType, cleanHash);
         const objectKey = buildS3ObjectKey({
           folderName,
@@ -383,7 +390,7 @@ function createUploadController({ config, contextService, proxyQueue = null, chu
           });
         }
 
-        const { objectKey, expectedHash, fileName, createdAt } = req.body || {};
+        const { objectKey, expectedHash, fileName, photoDate, createdAt } = req.body || {};
         if (!objectKey || !expectedHash) {
           return res.status(400).json({
             success: false,
@@ -433,7 +440,11 @@ function createUploadController({ config, contextService, proxyQueue = null, chu
         const quotaBytes = contextService.getQuotaBytesForContext(req.userContext);
         assertWithinQuota(hashIndex, quotaBytes, size);
 
-        const { dateFolder, takenAt } = parseDateFolder(createdAt);
+        const { dateFolder, takenAt } = resolveCaptureDate({
+          photoDate,
+          originalName: fileName || path.basename(cleanObjectKey),
+          createdAt,
+        });
         const record = await hashIndex.set(actualSha256, {
           hash: actualSha256,
           diskHash: actualSha256,
@@ -508,7 +519,8 @@ function createUploadController({ config, contextService, proxyQueue = null, chu
           chunkSize: body.chunkSize,
           expectedHash: body.expectedHash || body.sha256 || '',
           strictChecksum: Boolean(body.strictChecksum),
-          createdAt: body.createdAt || body.photoDate || '',
+          photoDate: body.photoDate || '',
+          createdAt: body.createdAt || '',
           gpsLat: body.gpsLat,
           gpsLng: body.gpsLng,
           locationLabel: body.locationLabel,

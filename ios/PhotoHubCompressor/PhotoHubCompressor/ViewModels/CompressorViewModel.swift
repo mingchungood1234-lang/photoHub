@@ -364,6 +364,16 @@ final class CompressorViewModel: ObservableObject {
         recentlyDeletedNoticeBytes = 0
     }
 
+    func pauseActiveBackup() {
+        activeUploadTask?.cancel()
+        activeUploadTask = nil
+        deepProxyScanTask?.cancel()
+        deepProxyScanTask = nil
+        isProcessing = false
+        isScanning = false
+        statusBanner = "Backup paused."
+    }
+
     func triggerStagedOvernightCleanupPrompt() {
         let staged = BackgroundBackupManager.shared.stagedItems
         guard !staged.isEmpty else { return }

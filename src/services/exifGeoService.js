@@ -13,7 +13,9 @@
 
 const fsp = require('fs/promises');
 
-const EXIF_SCHEMA_VERSION = 2;
+const EXIF_SCHEMA_VERSION = 3;
+const QUICKTIME_EPOCH_OFFSET_SEC = 2082844800; // 1904-01-01T00:00:00Z -> 1970-01-01T00:00:00Z
+const MIN_VALID_MEDIA_UNIX_SEC = Date.UTC(1990, 0, 1) / 1000;
 
 // Curated global offline reverse-geocoding gazetteer: [name, lat, lng]
 const WORLD_CITIES = [
@@ -216,8 +218,9 @@ function formatYmd(y, m, d) {
 }
 
 function parseExifDateString(str) {
-  const m = String(str || '').match(
-    /^(\d{4})[:-](\d{2})[:-](\d{2})[T\s](\d{2}):(\d{2}):(\d{2})/
+  const isoStr = String(str || '').trim();
+  const m = isoStr.match(
+    /^(\d{4})[:-](\d{2})[:-](\d{2})[T\s](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?/i
   );
   if (!m) return null;
   const y = Number(m[1]);
@@ -227,13 +230,85 @@ function parseExifDateString(str) {
   const mm = Number(m[5]);
   const ss = Number(m[6]);
   if (!isValidYmd(y, mo, d) || hh > 23 || mm > 59 || ss > 59) return null;
-  const isoStr = String(str || '').trim();
-  const parsedIso = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(isoStr) ? new Date(isoStr) : null;
-  const dt = parsedIso && !Number.isNaN(parsedIso.getTime()) ? parsedIso : new Date(y, mo - 1, d, hh, mm, ss);
+
+  let dt = null;
+  const tzRaw = m[7] || '';
+  if (tzRaw) {
+    const tzNorm = /^[+-]\d{4}$/.test(tzRaw)
+      ? `${tzRaw.slice(0, 3)}:${tzRaw.slice(3)}`
+      : tzRaw.toUpperCase();
+    const normalizedIso = `${formatYmd(y, mo, d)}T${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}${tzNorm}`;
+    const parsedIso = new Date(normalizedIso);
+    if (!Number.isNaN(parsedIso.getTime())) {
+      dt = parsedIso;
+    }
+  } else if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(isoStr)) {
+    const parsedIso = new Date(isoStr);
+    if (!Number.isNaN(parsedIso.getTime())) {
+      dt = parsedIso;
+    }
+  }
+  if (!dt) {
+    dt = new Date(y, mo - 1, d, hh, mm, ss);
+  }
   if (Number.isNaN(dt.getTime())) return null;
+  return {
+    // Always preserve the wall-clock calendar date from EXIF/QuickTime so a UTC server
+    // never shifts a local capture timestamp (e.g. 2026-08-15T00:30:00+08:00) by 1 day.
+    day: formatYmd(y, mo, d),
+    takenAt: dt.toISOString(),
+  };
+}
+
+/**
+ * Parses an ISO BMFF `mvhd` (Movie Header Box) `creation_time` field.
+ * Version 0: 32-bit big-endian seconds since 1904-01-01T00:00:00Z at dataStart + 4.
+ * Version 1: 64-bit big-endian seconds since 1904-01-01T00:00:00Z at dataStart + 4.
+ */
+function parseMvhdCreationDate(buf, dataStart, end) {
+  if (!Buffer.isBuffer(buf) || dataStart < 0 || dataStart + 8 > end || end > buf.length) {
+    return null;
+  }
+  const version = buf[dataStart];
+  let qtSeconds = 0;
+  if (version === 0) {
+    qtSeconds = buf.readUInt32BE(dataStart + 4);
+  } else if (version === 1) {
+    if (dataStart + 12 > end) return null;
+    const hi = buf.readUInt32BE(dataStart + 4);
+    const lo = buf.readUInt32BE(dataStart + 8);
+    qtSeconds = hi * 4294967296 + lo;
+  } else {
+    return null;
+  }
+  if (!Number.isFinite(qtSeconds) || qtSeconds <= 0) return null;
+  const unixSec = qtSeconds - QUICKTIME_EPOCH_OFFSET_SEC;
+  const maxValidUnixSec = Math.floor(Date.now() / 1000) + 2 * 86400;
+  if (unixSec < MIN_VALID_MEDIA_UNIX_SEC || unixSec > maxValidUnixSec) return null;
+  const dt = new Date(unixSec * 1000);
+  if (Number.isNaN(dt.getTime())) return null;
+  const y = dt.getUTCFullYear();
+  const mo = dt.getUTCMonth() + 1;
+  const d = dt.getUTCDate();
+  if (!isValidYmd(y, mo, d)) return null;
   return {
     day: formatYmd(y, mo, d),
     takenAt: dt.toISOString(),
+  };
+}
+
+function mergeMediaExifMetadata(primary, secondary) {
+  if (!primary) return secondary || null;
+  if (!secondary) return primary;
+  const hasPrimaryGps = typeof primary.gpsLat === 'number' && typeof primary.gpsLng === 'number';
+  const hasSecondaryGps = typeof secondary.gpsLat === 'number' && typeof secondary.gpsLng === 'number';
+  return {
+    day: primary.day || secondary.day || null,
+    takenAt: primary.takenAt || secondary.takenAt || null,
+    cameraModel: primary.cameraModel || secondary.cameraModel || null,
+    gpsLat: hasPrimaryGps ? primary.gpsLat : hasSecondaryGps ? secondary.gpsLat : null,
+    gpsLng: hasPrimaryGps ? primary.gpsLng : hasSecondaryGps ? secondary.gpsLng : null,
+    locationLabel: primary.locationLabel || secondary.locationLabel || null,
   };
 }
 
@@ -907,9 +982,38 @@ function parseIsoBmffExifFromBuffer(buf) {
         }
       }
     } else if (box.type === 'moov') {
-      const qtRes = parseQuickTimeMetaOrUdtaBuffer(buf, box.dataStart, box.end);
-      if (qtRes && typeof qtRes.gpsLat === 'number') return qtRes;
-      if (qtRes && !fallbackResult) fallbackResult = qtRes;
+      let moovResult = null;
+      let mvhdDate = null;
+      let mp = box.dataStart;
+      while (mp + 8 <= box.end) {
+        const child = readBoxHeaderFromBuffer(buf, mp, box.end);
+        if (!child) break;
+        if (child.type === 'mvhd') {
+          if (!mvhdDate) {
+            mvhdDate = parseMvhdCreationDate(buf, child.dataStart, child.end);
+          }
+        } else if (child.type === 'meta' || child.type === 'udta') {
+          const qtRes = parseQuickTimeMetaOrUdtaBuffer(buf, child.start, child.end);
+          if (qtRes) {
+            moovResult = mergeMediaExifMetadata(moovResult, qtRes);
+          }
+        }
+        mp = child.end;
+      }
+      if (mvhdDate) {
+        moovResult = mergeMediaExifMetadata(moovResult, {
+          day: mvhdDate.day,
+          takenAt: mvhdDate.takenAt,
+          cameraModel: null,
+          gpsLat: null,
+          gpsLng: null,
+          locationLabel: null,
+        });
+      }
+      if (moovResult && typeof moovResult.gpsLat === 'number') return moovResult;
+      if (moovResult) {
+        fallbackResult = mergeMediaExifMetadata(fallbackResult, moovResult);
+      }
     }
     pos = box.end;
   }
@@ -1015,17 +1119,39 @@ async function readIsoBmffExifFromFile(fh, fileSize) {
       // Walk direct children of `moov` without loading large `trak` sample tables into RAM
       let mp = box.dataStart;
       let childCount = 0;
+      let moovResult = null;
+      let mvhdDate = null;
       while (mp + 8 <= box.end && childCount < 64) {
         childCount += 1;
         const child = await readBoxHeaderFromFile(fh, mp, box.end);
         if (!child) break;
-        if ((child.type === 'meta' || child.type === 'udta') && child.size <= 2 * 1024 * 1024) {
+        if (child.type === 'mvhd' && child.size <= 4096) {
+          if (!mvhdDate) {
+            const mvhdBuf = await readSliceFromFile(fh, child.dataStart, Math.min(child.end - child.dataStart, 32));
+            mvhdDate = parseMvhdCreationDate(mvhdBuf, 0, mvhdBuf.length);
+          }
+        } else if ((child.type === 'meta' || child.type === 'udta') && child.size <= 2 * 1024 * 1024) {
           const childBuf = await readSliceFromFile(fh, child.start, child.size);
           const res = parseQuickTimeMetaOrUdtaBuffer(childBuf, 0, childBuf.length);
-          if (res && typeof res.gpsLat === 'number') return res;
-          if (res && !bestFallback) bestFallback = res;
+          if (res) {
+            moovResult = mergeMediaExifMetadata(moovResult, res);
+          }
         }
         mp = child.end;
+      }
+      if (mvhdDate) {
+        moovResult = mergeMediaExifMetadata(moovResult, {
+          day: mvhdDate.day,
+          takenAt: mvhdDate.takenAt,
+          cameraModel: null,
+          gpsLat: null,
+          gpsLng: null,
+          locationLabel: null,
+        });
+      }
+      if (moovResult && typeof moovResult.gpsLat === 'number') return moovResult;
+      if (moovResult) {
+        bestFallback = mergeMediaExifMetadata(bestFallback, moovResult);
       }
     }
 

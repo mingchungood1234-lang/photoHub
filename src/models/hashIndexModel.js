@@ -1482,4 +1482,5 @@ module.exports = {
   HashIndex,
   computeBufferSha256,
   computeFileSha256,
+  extractDateFromFilename,
 };

@@ -2332,100 +2332,319 @@
     }
   }
 
-  // ==================== DRAGGABLE TIMELINE DATE SCRUBBER ====================
-  let scrubberPillHideTimer = null;
-  let scrubberScrollRaf = null;
-  let scrubberInitialized = false;
+  // ==================== HIERARCHICAL STICKY-YEAR TIMELINE SCRUBBER ====================
+  const SCRUBBER_MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const SCRUBBER_MONTHS_LONG = [
+    'January', 'February', 'March', 'April', 'May', 'June',
+    'July', 'August', 'September', 'October', 'November', 'December',
+  ];
 
-  function formatScrubberShortLabel(secKey, secLabel) {
-    if (!secKey || secKey === 'undated') return '—';
-    const yMatch = /^(\d{4})(?:-(\d{2}))?/.exec(String(secKey));
-    if (yMatch) {
-      const yr = yMatch[1];
-      const mo = yMatch[2] ? Number(yMatch[2]) : 0;
-      if (state.grouping === 'year' || !mo) return yr;
-      const moShort = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][mo - 1] || '';
-      return `${moShort} '${yr.slice(-2)}`;
+  let scrubberPillHideTimer = null;
+  let scrubberActiveScrollTimer = null;
+  let scrubberScrollRaf = null;
+  let scrubberMeasureRaf = null;
+  let scrubberInitialized = false;
+  let scrubberResizeObserver = null;
+  let scrubberCachedSections = [];
+  let scrubberYearFirstIndex = new Map();
+  let scrubberActiveYearStr = '';
+  let scrubberLastActiveSecIdx = -1;
+
+  function parseScrubberSectionMeta(secKey, secLabel) {
+    const raw = String(secKey || '').trim();
+    const m = /^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$/.exec(raw);
+    if (m) {
+      const year = m[1];
+      const monthNum = m[2] ? Number(m[2]) : 0;
+      const dayNum = m[3] ? Number(m[3]) : 0;
+      const monthKey = monthNum >= 1 && monthNum <= 12 ? `${year}-${String(monthNum).padStart(2, '0')}` : '';
+      const monthShort = monthNum >= 1 && monthNum <= 12 ? SCRUBBER_MONTHS_SHORT[monthNum - 1] : '';
+      const monthLong = monthNum >= 1 && monthNum <= 12 ? SCRUBBER_MONTHS_LONG[monthNum - 1] : '';
+      const fullLabel = dayNum
+        ? `${monthShort} ${dayNum}, ${year}`
+        : monthLong
+          ? `${monthLong} ${year}`
+          : year;
+      const mobileLabel = dayNum
+        ? `${year} · ${monthShort} ${dayNum}`
+        : monthShort
+          ? `${year} · ${monthShort}`
+          : year;
+      return {
+        year,
+        monthNum,
+        monthKey,
+        monthShort,
+        dayNum,
+        fullLabel,
+        mobileLabel,
+      };
     }
-    return String(secLabel || '').slice(0, 8);
+    const fallback = String(secLabel || 'Undated');
+    return {
+      year: 'Other',
+      monthNum: 0,
+      monthKey: '',
+      monthShort: '',
+      dayNum: 0,
+      fullLabel: fallback,
+      mobileLabel: fallback,
+    };
   }
 
-  function showScrubberPill(label, { sticky = false } = {}) {
+  function rebuildScrubberOffsetCache() {
+    const sectionEls = document.querySelectorAll('#galleryTimeline .timeline-section');
+    const next = [];
+    for (let i = 0; i < sectionEls.length; i++) {
+      const el = sectionEls[i];
+      const key = el.dataset.secKey || '';
+      const label = el.dataset.secLabel || '';
+      const meta = parseScrubberSectionMeta(key, label);
+      next.push({
+        index: i,
+        el,
+        top: el.offsetTop,
+        key,
+        label,
+        ...meta,
+      });
+    }
+    scrubberCachedSections = next;
+  }
+
+  function scheduleScrubberOffsetCacheRebuild() {
+    if (scrubberMeasureRaf) return;
+    scrubberMeasureRaf = requestAnimationFrame(() => {
+      scrubberMeasureRaf = null;
+      rebuildScrubberOffsetCache();
+      updateScrubberActiveOnScroll({ markActivity: false });
+    });
+  }
+
+  function showScrubberPill(label, { sticky = false, clientY = null } = {}) {
     const pill = $('scrubberPill');
     if (!pill || !label) return;
     pill.textContent = label;
+    if (typeof clientY === 'number' && Number.isFinite(clientY)) {
+      const clampedY = Math.max(88, Math.min(window.innerHeight - 52, clientY));
+      pill.style.top = `${Math.round(clampedY)}px`;
+    }
     pill.classList.remove('hidden');
     clearTimeout(scrubberPillHideTimer);
     if (!sticky) {
       scrubberPillHideTimer = setTimeout(() => {
         pill.classList.add('hidden');
-      }, 1100);
+      }, 900);
     }
   }
 
-  function scrollToTimelineSectionIndex(secIdx, { instant = false, stickyPill = false } = {}) {
-    const sectionEls = document.querySelectorAll('#galleryTimeline .timeline-section');
-    if (sectionEls.length === 0) return;
-    const clamped = Math.max(0, Math.min(sectionEls.length - 1, secIdx));
-    const target = sectionEls[clamped];
-    if (!target) return;
-    const rect = target.getBoundingClientRect();
-    const offsetTop = window.scrollY + rect.top - 118;
-    window.scrollTo({ top: Math.max(0, offsetTop), behavior: instant ? 'auto' : 'smooth' });
-    showScrubberPill(target.dataset.secLabel || '', { sticky: stickyPill });
-    highlightActiveScrubberTick(clamped);
+  function markScrubberScrollActivity(delayMs = 1200) {
+    const aside = $('timelineScrubber');
+    if (!aside || aside.classList.contains('hidden')) return;
+    aside.classList.add('is-active-scroll');
+    clearTimeout(scrubberActiveScrollTimer);
+    scrubberActiveScrollTimer = setTimeout(() => {
+      aside.classList.remove('is-active-scroll');
+    }, delayMs);
   }
 
-  function highlightActiveScrubberTick(activeSecIdx) {
-    const ticks = document.querySelectorAll('#scrubberRail .scrubber-tick');
-    if (ticks.length === 0) return;
-    let bestTick = ticks[0];
-    let bestDist = Infinity;
-    for (const tick of ticks) {
-      const idx = Number(tick.dataset.secIndex || 0);
-      const dist = Math.abs(idx - activeSecIdx);
-      if (dist < bestDist) {
-        bestDist = dist;
-        bestTick = tick;
+  function scrollToTimelineSectionIndex(secIdx, { instant = false, stickyPill = false, clientY = null } = {}) {
+    if (scrubberCachedSections.length === 0) rebuildScrubberOffsetCache();
+    if (scrubberCachedSections.length === 0) return;
+    const clamped = Math.max(0, Math.min(scrubberCachedSections.length - 1, secIdx));
+    const entry = scrubberCachedSections[clamped];
+    if (!entry) return;
+    const timelineEl = $('galleryTimeline');
+    const timelineOffset = timelineEl ? timelineEl.offsetTop : 0;
+    const targetY = Math.max(0, timelineOffset + entry.top - 118);
+    window.scrollTo({ top: targetY, behavior: instant ? 'auto' : 'smooth' });
+    applyActiveScrubberState(clamped, { showPill: true, stickyPill, clientY });
+  }
+
+  function applyActiveScrubberState(activeSecIdx, { showPill = false, stickyPill = false, clientY = null } = {}) {
+    const entry = scrubberCachedSections[activeSecIdx];
+    if (!entry) return;
+    const rail = $('scrubberRail');
+    const activeYearBtn = $('scrubberActiveYear');
+    const isMobile = window.matchMedia && window.matchMedia('(max-width: 768px)').matches;
+
+    // 1. Update pinned sticky year badge (desktop: '2026', mobile: '2026 · Dec 3')
+    if (activeYearBtn) {
+      const badgeText = isMobile ? entry.mobileLabel : entry.year;
+      if (activeYearBtn.textContent !== badgeText) {
+        activeYearBtn.textContent = badgeText;
       }
-      tick.classList.remove('is-active');
+      activeYearBtn.dataset.year = entry.year;
+      activeYearBtn.classList.remove('hidden');
     }
-    if (bestTick) bestTick.classList.add('is-active');
+
+    if (scrubberLastActiveSecIdx !== activeSecIdx || scrubberActiveYearStr !== entry.year) {
+      scrubberLastActiveSecIdx = activeSecIdx;
+      scrubberActiveYearStr = entry.year;
+
+      if (rail) {
+        // Hide the duplicate inline year header for whichever year is currently pinned at the top
+        const yearBtns = rail.querySelectorAll('.scrubber-year-btn');
+        for (const yBtn of yearBtns) {
+          const isThisYear = yBtn.dataset.year === entry.year;
+          yBtn.classList.toggle('is-active', isThisYear);
+          yBtn.classList.toggle('is-pinned', state.grouping !== 'year' && isThisYear);
+        }
+
+        // Highlight active month group (expands its nested date ticks in day mode)
+        let activeMonthEl = null;
+        const monthGroups = rail.querySelectorAll('.scrubber-month-group');
+        for (const mg of monthGroups) {
+          const isThisMonth = Boolean(entry.monthKey && mg.dataset.monthKey === entry.monthKey);
+          mg.classList.toggle('is-active', isThisMonth);
+          if (isThisMonth) activeMonthEl = mg;
+        }
+
+        // Highlight active date tick
+        let activeDayEl = null;
+        const dayBtns = rail.querySelectorAll('.scrubber-day-btn');
+        for (const dBtn of dayBtns) {
+          const isThisDay = Number(dBtn.dataset.secIndex) === activeSecIdx;
+          dBtn.classList.toggle('is-active', isThisDay);
+          if (isThisDay) activeDayEl = dBtn;
+        }
+
+        // Auto-scroll the rail gently if active item drifts outside its visible window
+        const focusEl = activeDayEl || activeMonthEl || rail.querySelector('.scrubber-year-btn.is-active');
+        if (focusEl && rail.scrollHeight > rail.clientHeight + 8) {
+          const elTop = focusEl.offsetTop;
+          const elBottom = elTop + focusEl.offsetHeight;
+          const viewTop = rail.scrollTop;
+          const viewBottom = viewTop + rail.clientHeight;
+          if (elTop < viewTop + 16 || elBottom > viewBottom - 16) {
+            const desiredTop = Math.max(0, elTop - rail.clientHeight / 2 + focusEl.offsetHeight / 2);
+            rail.scrollTo({ top: desiredTop, behavior: 'auto' });
+          }
+        }
+      }
+    }
+
+    if (showPill && !isMobile) {
+      let pillY = clientY;
+      if (pillY === null && rail) {
+        const activeTarget =
+          rail.querySelector('.scrubber-day-btn.is-active') ||
+          rail.querySelector('.scrubber-month-group.is-active > .scrubber-month-btn') ||
+          rail.querySelector('.scrubber-year-btn.is-active');
+        if (activeTarget) {
+          const r = activeTarget.getBoundingClientRect();
+          pillY = r.top + r.height / 2;
+        }
+      }
+      showScrubberPill(entry.fullLabel, { sticky: stickyPill, clientY: pillY });
+    }
   }
 
-  function updateScrubberActiveOnScroll() {
+  function findActiveSectionIndexAtScrollY(scrollY) {
+    const list = scrubberCachedSections;
+    if (list.length === 0) return 0;
+    const timelineEl = $('galleryTimeline');
+    const baseOffset = timelineEl ? timelineEl.offsetTop : 0;
+    const probeY = scrollY - baseOffset + 160;
+    let lo = 0;
+    let hi = list.length - 1;
+    let ans = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (list[mid].top <= probeY) {
+        ans = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return ans;
+  }
+
+  function updateScrubberActiveOnScroll({ markActivity = true } = {}) {
     const aside = $('timelineScrubber');
     if (!aside || aside.classList.contains('hidden') || state.activeView !== 'gallery') return;
-    const sectionEls = document.querySelectorAll('#galleryTimeline .timeline-section');
-    if (sectionEls.length === 0) return;
-    let activeIdx = 0;
-    for (let i = 0; i < sectionEls.length; i++) {
-      const top = sectionEls[i].getBoundingClientRect().top;
-      if (top <= 160) activeIdx = i;
-      else break;
-    }
-    highlightActiveScrubberTick(activeIdx);
+    if (scrubberCachedSections.length === 0) rebuildScrubberOffsetCache();
+    if (scrubberCachedSections.length === 0) return;
+    const activeIdx = findActiveSectionIndexAtScrollY(window.scrollY);
+    if (markActivity) markScrubberScrollActivity(1200);
+    applyActiveScrubberState(activeIdx, { showPill: false });
   }
 
   function initTimelineScrubber() {
     if (scrubberInitialized) return;
     const aside = $('timelineScrubber');
     const rail = $('scrubberRail');
+    const activeYearBtn = $('scrubberActiveYear');
     if (!aside || !rail) return;
     scrubberInitialized = true;
 
     let dragging = false;
+    let dragStartY = 0;
+    let dragMoved = false;
+
     const scrubFromClientY = (clientY, instant) => {
-      const sectionEls = document.querySelectorAll('#galleryTimeline .timeline-section');
-      if (sectionEls.length === 0) return;
-      const rect = rail.getBoundingClientRect();
-      const ratio = rect.height > 0 ? Math.max(0, Math.min(1, (clientY - rect.top) / rect.height)) : 0;
-      const idx = Math.round(ratio * (sectionEls.length - 1));
-      scrollToTimelineSectionIndex(idx, { instant, stickyPill: dragging });
+      if (scrubberCachedSections.length === 0) rebuildScrubberOffsetCache();
+      if (scrubberCachedSections.length === 0) return;
+      const isMobile = window.matchMedia && window.matchMedia('(max-width: 768px)').matches;
+      let ratio = 0;
+      if (isMobile) {
+        const usableTop = 96;
+        const usableBottom = Math.max(usableTop + 120, window.innerHeight - 96);
+        ratio = Math.max(0, Math.min(1, (clientY - usableTop) / (usableBottom - usableTop)));
+      } else {
+        const rect = rail.getBoundingClientRect();
+        ratio = rect.height > 0 ? Math.max(0, Math.min(1, (clientY - rect.top) / rect.height)) : 0;
+      }
+      const idx = Math.round(ratio * (scrubberCachedSections.length - 1));
+      scrollToTimelineSectionIndex(idx, { instant, stickyPill: dragging, clientY });
     };
 
+    if (activeYearBtn) {
+      activeYearBtn.addEventListener('pointerdown', (e) => {
+        const isMobile = window.matchMedia && window.matchMedia('(max-width: 768px)').matches;
+        if (isMobile) {
+          dragging = true;
+          dragStartY = e.clientY;
+          dragMoved = false;
+          aside.classList.add('is-dragging');
+          markScrubberScrollActivity(2000);
+          if (activeYearBtn.setPointerCapture) {
+            try { activeYearBtn.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+          }
+        }
+      });
+      activeYearBtn.addEventListener('pointermove', (e) => {
+        if (!dragging) return;
+        if (Math.abs(e.clientY - dragStartY) > 5) dragMoved = true;
+        if (dragMoved) {
+          scrubFromClientY(e.clientY, true);
+        }
+      });
+      const endMobileDrag = () => {
+        if (!dragging) return;
+        dragging = false;
+        aside.classList.remove('is-dragging');
+        markScrubberScrollActivity(1200);
+      };
+      activeYearBtn.addEventListener('pointerup', endMobileDrag);
+      activeYearBtn.addEventListener('pointercancel', endMobileDrag);
+      activeYearBtn.addEventListener('click', () => {
+        if (dragMoved) {
+          dragMoved = false;
+          return;
+        }
+        const yr = activeYearBtn.dataset.year;
+        const firstIdx = yr && scrubberYearFirstIndex.has(yr) ? scrubberYearFirstIndex.get(yr) : 0;
+        scrollToTimelineSectionIndex(firstIdx, { instant: false, stickyPill: false });
+      });
+    }
+
     rail.addEventListener('pointerdown', (e) => {
+      const clickedBtn = e.target && e.target.closest ? e.target.closest('[data-sec-index]') : null;
       dragging = true;
+      dragStartY = e.clientY;
+      dragMoved = false;
       aside.classList.add('is-dragging');
       if (rail.setPointerCapture) {
         try {
@@ -2434,11 +2653,24 @@
           // ignore
         }
       }
-      scrubFromClientY(e.clientY, false);
+      if (clickedBtn) {
+        const targetIdx = Number(clickedBtn.dataset.secIndex || 0);
+        scrollToTimelineSectionIndex(targetIdx, { instant: false, stickyPill: true, clientY: e.clientY });
+      } else {
+        scrubFromClientY(e.clientY, false);
+      }
     });
 
     rail.addEventListener('pointermove', (e) => {
-      if (!dragging) return;
+      if (!dragging) {
+        const hoveredBtn = e.target && e.target.closest ? e.target.closest('[data-sec-index]') : null;
+        if (hoveredBtn) {
+          const entry = scrubberCachedSections[Number(hoveredBtn.dataset.secIndex || 0)];
+          if (entry) showScrubberPill(entry.fullLabel, { sticky: false, clientY: e.clientY });
+        }
+        return;
+      }
+      if (Math.abs(e.clientY - dragStartY) > 4) dragMoved = true;
       scrubFromClientY(e.clientY, true);
     });
 
@@ -2451,6 +2683,7 @@
         const pill = $('scrubberPill');
         if (pill) pill.classList.add('hidden');
       }, 900);
+      markScrubberScrollActivity(1200);
     };
     rail.addEventListener('pointerup', endDrag);
     rail.addEventListener('pointercancel', endDrag);
@@ -2461,74 +2694,139 @@
         if (dragging || scrubberScrollRaf) return;
         scrubberScrollRaf = requestAnimationFrame(() => {
           scrubberScrollRaf = null;
-          updateScrubberActiveOnScroll();
+          updateScrubberActiveOnScroll({ markActivity: true });
         });
       },
       { passive: true }
     );
+
+    window.addEventListener('resize', scheduleScrubberOffsetCacheRebuild, { passive: true });
+    if (typeof ResizeObserver === 'function') {
+      const timelineEl = $('galleryTimeline');
+      if (timelineEl) {
+        scrubberResizeObserver = new ResizeObserver(() => scheduleScrubberOffsetCacheRebuild());
+        scrubberResizeObserver.observe(timelineEl);
+      }
+    }
   }
 
   function renderTimelineScrubber(sections) {
     const aside = $('timelineScrubber');
     const rail = $('scrubberRail');
+    const activeYearBtn = $('scrubberActiveYear');
     if (!aside || !rail) return;
     initTimelineScrubber();
 
-    if (!Array.isArray(sections) || sections.length < 3 || state.activeView !== 'gallery') {
+    if (!Array.isArray(sections) || sections.length < 2 || state.activeView !== 'gallery') {
       aside.classList.add('hidden');
       rail.innerHTML = '';
+      scrubberCachedSections = [];
+      scrubberYearFirstIndex.clear();
+      scrubberActiveYearStr = '';
+      scrubberLastActiveSecIdx = -1;
+      if (activeYearBtn) activeYearBtn.classList.add('hidden');
       return;
     }
 
-    // Pick up to 16 evenly spaced anchor ticks + year transitions so even 500-day libraries stay sleek
-    const maxTicks = 16;
-    const chosenIndices = new Set([0, sections.length - 1]);
-    let prevYear = null;
-    for (let i = 0; i < sections.length; i++) {
-      const y = /^(\d{4})/.exec(String(sections[i].key || ''))?.[1] || null;
-      if (y && y !== prevYear) {
-        chosenIndices.add(i);
-        prevYear = y;
+    rebuildScrubberOffsetCache();
+    scrubberYearFirstIndex.clear();
+    scrubberActiveYearStr = '';
+    scrubberLastActiveSecIdx = -1;
+
+    // Build descending Year -> Month -> Date hierarchy from rendered sections
+    const yearGroups = [];
+    const yearMap = new Map();
+
+    for (let i = 0; i < scrubberCachedSections.length; i++) {
+      const s = scrubberCachedSections[i];
+      if (!yearMap.has(s.year)) {
+        const yGroup = { year: s.year, firstIndex: i, months: [], monthMap: new Map() };
+        yearMap.set(s.year, yGroup);
+        yearGroups.push(yGroup);
+        scrubberYearFirstIndex.set(s.year, i);
       }
-    }
-    const sortedInitial = Array.from(chosenIndices).sort((a, b) => a - b);
-    let finalIndices = sortedInitial;
-    if (finalIndices.length > maxTicks) {
-      const sampled = [];
-      for (let k = 0; k < maxTicks; k++) {
-        const pos = Math.round((k / (maxTicks - 1)) * (finalIndices.length - 1));
-        sampled.push(finalIndices[pos]);
+      const yGroup = yearMap.get(s.year);
+
+      if (state.grouping !== 'year' && s.monthKey) {
+        if (!yGroup.monthMap.has(s.monthKey)) {
+          const mGroup = {
+            monthKey: s.monthKey,
+            monthShort: s.monthShort,
+            firstIndex: i,
+            days: [],
+          };
+          yGroup.monthMap.set(s.monthKey, mGroup);
+          yGroup.months.push(mGroup);
+        }
+        const mGroup = yGroup.monthMap.get(s.monthKey);
+        if (state.grouping === 'day' && s.dayNum > 0) {
+          mGroup.days.push({ dayNum: s.dayNum, secIndex: i, fullLabel: s.fullLabel });
+        }
       }
-      finalIndices = Array.from(new Set(sampled));
-    } else if (finalIndices.length < Math.min(maxTicks, sections.length)) {
-      const step = Math.max(1, Math.floor(sections.length / Math.min(maxTicks, sections.length)));
-      for (let i = 0; i < sections.length && chosenIndices.size < maxTicks; i += step) {
-        chosenIndices.add(i);
-      }
-      finalIndices = Array.from(chosenIndices).sort((a, b) => a - b);
     }
 
     rail.innerHTML = '';
-    const seenYears = new Set();
-    for (const idx of finalIndices) {
-      const sec = sections[idx];
-      const yr = /^(\d{4})/.exec(String(sec.key || ''))?.[1] || '';
-      const isMajor = Boolean(yr && !seenYears.has(yr));
-      if (yr) seenYears.add(yr);
+    const frag = document.createDocumentFragment();
 
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `scrubber-tick${isMajor ? ' is-major' : ''}`;
-      btn.dataset.secIndex = String(idx);
-      btn.title = sec.label;
-      const span = document.createElement('span');
-      span.textContent = isMajor ? yr : formatScrubberShortLabel(sec.key, sec.label);
-      btn.appendChild(span);
-      rail.appendChild(btn);
+    for (const yGroup of yearGroups) {
+      const yWrap = document.createElement('div');
+      yWrap.className = 'scrubber-year-group';
+      yWrap.dataset.year = yGroup.year;
+
+      const yBtn = document.createElement('button');
+      yBtn.type = 'button';
+      yBtn.className = 'scrubber-year-btn';
+      yBtn.dataset.year = yGroup.year;
+      yBtn.dataset.secIndex = String(yGroup.firstIndex);
+      yBtn.title = `Jump to ${yGroup.year}`;
+      yBtn.textContent = yGroup.year;
+      yWrap.appendChild(yBtn);
+
+      if (state.grouping !== 'year') {
+        for (const mGroup of yGroup.months) {
+          const mWrap = document.createElement('div');
+          mWrap.className = 'scrubber-month-group';
+          mWrap.dataset.monthKey = mGroup.monthKey;
+
+          const mBtn = document.createElement('button');
+          mBtn.type = 'button';
+          mBtn.className = 'scrubber-month-btn';
+          mBtn.dataset.secIndex = String(mGroup.firstIndex);
+          mBtn.title = `${mGroup.monthShort} ${yGroup.year}`;
+          mBtn.textContent = mGroup.monthShort;
+          mWrap.appendChild(mBtn);
+
+          if (state.grouping === 'day' && mGroup.days.length > 0) {
+            const dWrap = document.createElement('div');
+            dWrap.className = 'scrubber-days';
+            // Show up to 12 evenly distributed or all days if <= 12 so the active month stays sleek
+            const maxDays = 14;
+            const daysToRender =
+              mGroup.days.length <= maxDays
+                ? mGroup.days
+                : mGroup.days.filter((_, idx) => idx === 0 || idx === mGroup.days.length - 1 || idx % Math.ceil(mGroup.days.length / maxDays) === 0);
+            for (const d of daysToRender) {
+              const dBtn = document.createElement('button');
+              dBtn.type = 'button';
+              dBtn.className = 'scrubber-day-btn';
+              dBtn.dataset.secIndex = String(d.secIndex);
+              dBtn.title = d.fullLabel;
+              dBtn.textContent = String(d.dayNum);
+              dWrap.appendChild(dBtn);
+            }
+            mWrap.appendChild(dWrap);
+          }
+
+          yWrap.appendChild(mWrap);
+        }
+      }
+
+      frag.appendChild(yWrap);
     }
 
+    rail.appendChild(frag);
     aside.classList.remove('hidden');
-    updateScrubberActiveOnScroll();
+    updateScrubberActiveOnScroll({ markActivity: false });
   }
 
   // Infinite scroll sentinel observer
