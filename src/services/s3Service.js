@@ -141,6 +141,7 @@ function createPresignedUrl({
   objectKey,
   expiresIn = 900,
   query = null,
+  contentLength = null,
 }) {
   const now = new Date();
   const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
@@ -150,6 +151,22 @@ function createPresignedUrl({
     objectKey
   );
 
+  const upperMethod = String(method || 'PUT').toUpperCase();
+  const headerEntries = [['host', host]];
+  const parsedLen = Number(contentLength);
+  if (
+    upperMethod === 'PUT' &&
+    Number.isFinite(parsedLen) &&
+    Number.isInteger(parsedLen) &&
+    parsedLen > 0
+  ) {
+    headerEntries.push(['content-length', String(parsedLen)]);
+  }
+  headerEntries.sort((a, b) => a[0].localeCompare(b[0]));
+
+  const signedHeaders = headerEntries.map(([k]) => k).join(';');
+  const canonicalHeaders = headerEntries.map(([k, v]) => `${k}:${v}\n`).join('');
+
   const credentialScope = `${dateStamp}/${region}/s3/aws4_request`;
   const queryParams = {
     ...(query || {}),
@@ -157,16 +174,14 @@ function createPresignedUrl({
     'X-Amz-Credential': `${s3Config.accessKeyId}/${credentialScope}`,
     'X-Amz-Date': amzDate,
     'X-Amz-Expires': String(expiresIn),
-    'X-Amz-SignedHeaders': 'host',
+    'X-Amz-SignedHeaders': signedHeaders,
   };
 
   const canonicalQueryString = buildCanonicalQueryString(queryParams);
-  const canonicalHeaders = `host:${host}\n`;
-  const signedHeaders = 'host';
   const payloadHash = 'UNSIGNED-PAYLOAD';
 
   const canonicalRequest = [
-    method.toUpperCase(),
+    upperMethod,
     canonicalUri,
     canonicalQueryString,
     canonicalHeaders,
@@ -777,6 +792,63 @@ async function verifyS3ObjectChecksum({ s3Config, objectKey, expectedSha256 }) {
 }
 
 /**
+ * Lists objects under an optional S3 prefix using ListObjectsV2 (`list-type=2`).
+ * Returns `{ objects: [{ key, size, lastModified }], isTruncated, nextContinuationToken }`.
+ */
+async function listS3Objects({ s3Config, prefix = '', maxKeys = 1000, continuationToken = null }) {
+  const query = {
+    'list-type': '2',
+    'max-keys': String(Math.min(1000, Math.max(1, Number(maxKeys) || 1000))),
+  };
+  if (prefix) {
+    query.prefix = String(prefix).replace(/^\/+/, '');
+  }
+  if (continuationToken) {
+    query['continuation-token'] = String(continuationToken);
+  }
+  const response = await signedS3Fetch({
+    s3Config,
+    method: 'GET',
+    objectKey: '',
+    query,
+  });
+  const xml = await response.text();
+  if (!response.ok) {
+    const err = new Error(`Failed to list S3 objects (HTTP ${response.status})`);
+    err.statusCode = 502;
+    throw err;
+  }
+  const objects = [];
+  const itemRe = /<Contents>([\s\S]*?)<\/Contents>/gi;
+  let m;
+  while ((m = itemRe.exec(xml)) !== null) {
+    const block = m[1];
+    const keyMatch = /<Key>([\s\S]*?)<\/Key>/i.exec(block);
+    if (!keyMatch) continue;
+    const sizeMatch = /<Size>(\d+)<\/Size>/i.exec(block);
+    const lmMatch = /<LastModified>([\s\S]*?)<\/LastModified>/i.exec(block);
+    const key = keyMatch[1]
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'");
+    objects.push({
+      key,
+      size: sizeMatch ? Number(sizeMatch[1]) || 0 : 0,
+      lastModified: lmMatch ? lmMatch[1].trim() : null,
+    });
+  }
+  const truncMatch = /<IsTruncated>(true|false)<\/IsTruncated>/i.exec(xml);
+  const nextMatch = /<NextContinuationToken>([\s\S]*?)<\/NextContinuationToken>/i.exec(xml);
+  return {
+    objects,
+    isTruncated: Boolean(truncMatch && truncMatch[1].toLowerCase() === 'true'),
+    nextContinuationToken: nextMatch ? nextMatch[1].trim() : null,
+  };
+}
+
+/**
  * Deletes an object from MEGA S4/S3/MinIO/R2 using a SigV4 pre-signed DELETE URL.
  * Treats HTTP 404 as already deleted so retries stay idempotent.
  */
@@ -800,6 +872,62 @@ async function deleteS3Object({ s3Config, objectKey }) {
   throw err;
 }
 
+/**
+ * MEGA S4 rate-safe bulk S3 deletion: chunks `objectKeys` into batches of `<= 100`
+ * and executes deletes with bounded concurrency (`<= 4`) so large Trash empties,
+ * account deletions, and orphan sweeps never trigger `SlowDown` throttling.
+ */
+async function deleteS3ObjectsBatch({
+  s3Config,
+  objectKeys = [],
+  batchSize = 100,
+  concurrency = 4,
+  deleteFn = null,
+}) {
+  const uniqueKeys = Array.from(
+    new Set(
+      (objectKeys || [])
+        .map((k) => String(k || '').trim())
+        .filter(Boolean)
+    )
+  );
+  if (uniqueKeys.length === 0) {
+    return { deletedCount: 0, failedKeys: [], batches: 0 };
+  }
+  const safeBatchSize = Math.min(100, Math.max(1, Math.floor(Number(batchSize) || 100)));
+  const safeConcurrency = Math.min(4, Math.max(1, Math.floor(Number(concurrency) || 4)));
+  const execDelete =
+    typeof deleteFn === 'function'
+      ? deleteFn
+      : (key) => deleteS3Object({ s3Config, objectKey: key });
+
+  let deletedCount = 0;
+  const failedKeys = [];
+  let batches = 0;
+
+  for (let i = 0; i < uniqueKeys.length; i += safeBatchSize) {
+    const chunk = uniqueKeys.slice(i, i + safeBatchSize);
+    batches += 1;
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(safeConcurrency, chunk.length) }, async () => {
+      while (cursor < chunk.length) {
+        const idx = cursor;
+        cursor += 1;
+        const key = chunk[idx];
+        try {
+          await execDelete(key);
+          deletedCount += 1;
+        } catch {
+          failedKeys.push(key);
+        }
+      }
+    });
+    await Promise.all(workers);
+  }
+
+  return { deletedCount, failedKeys, batches };
+}
+
 module.exports = {
   isS3Configured,
   isPrimaryS3Backend,
@@ -814,5 +942,7 @@ module.exports = {
   fetchS3ObjectBuffer,
   streamS3ObjectToResponse,
   verifyS3ObjectChecksum,
+  listS3Objects,
   deleteS3Object,
+  deleteS3ObjectsBatch,
 };

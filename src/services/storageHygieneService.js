@@ -13,6 +13,11 @@ const fs = require('fs');
 const fsp = require('fs/promises');
 const path = require('path');
 const { resolveThumbCacheDir } = require('./proxyService');
+const {
+  isS3Configured,
+  listS3Objects,
+  deleteS3ObjectsBatch,
+} = require('./s3Service');
 
 const DEFAULT_MIN_TEMP_AGE_MS = 30 * 60 * 1000; // 30 minutes
 const DEFAULT_CHUNK_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
@@ -128,12 +133,29 @@ function collectKnownHashesFromIndex(hashIndex) {
   return known;
 }
 
+function collectKnownS3KeysFromContexts(contexts) {
+  const keys = new Set();
+  for (const ctx of contexts) {
+    if (!ctx || !ctx.hashIndex || !ctx.hashIndex.records) continue;
+    for (const entry of ctx.hashIndex.records.values()) {
+      if (!entry) continue;
+      if (entry.relativePath) keys.add(String(entry.relativePath).trim());
+      if (entry.proxyRelativePath) keys.add(String(entry.proxyRelativePath).trim());
+      if (entry.videoProxyRelativePath) keys.add(String(entry.videoProxyRelativePath).trim());
+    }
+  }
+  return keys;
+}
+
 async function runStorageHygiene({
   config,
   contextService,
   chunkedUploadService = null,
+  pendingS3UploadStore = null,
   minTempAgeMs = DEFAULT_MIN_TEMP_AGE_MS,
   chunkTtlMs = DEFAULT_CHUNK_TTL_MS,
+  s3OrphanMaxAgeMs = null,
+  sweepUnindexedS3Orphans = false,
 } = {}) {
   const now = Date.now();
   const tempCutoffMs = now - Math.max(0, Number(minTempAgeMs) || 0);
@@ -142,6 +164,8 @@ async function runStorageHygiene({
   let expiredChunkSessions = 0;
   let removedTempFiles = 0;
   let removedOrphanThumbs = 0;
+  let s3OrphansDeleted = 0;
+  let s3OrphansReclaimedBytes = 0;
   let freedBytes = 0;
 
   if (chunkedUploadService && typeof chunkedUploadService.cleanupStaleSessions === 'function') {
@@ -241,10 +265,115 @@ async function runStorageHygiene({
     }
   }
 
+  // 4. Sweep expired abandoned S3 presigned uploads (and optional >24h unindexed S3 orphans)
+  if (config && config.s3 && isS3Configured(config.s3)) {
+    const knownS3Keys = collectKnownS3KeysFromContexts(contexts);
+    const orphanGraceMs =
+      s3OrphanMaxAgeMs !== null && s3OrphanMaxAgeMs !== undefined
+        ? Math.max(0, Number(s3OrphanMaxAgeMs) || 0)
+        : Math.max(1, Number(config.s3OrphanMaxAgeMinutes) || 60) * 60 * 1000;
+
+    if (pendingS3UploadStore && typeof pendingS3UploadStore.listExpired === 'function') {
+      const expiredPending = pendingS3UploadStore.listExpired(orphanGraceMs, now);
+      if (expiredPending.length > 0) {
+        const keysToDelete = [];
+        const keysToPruneFromTracker = [];
+        const sizeByKey = new Map();
+
+        for (const entry of expiredPending) {
+          keysToPruneFromTracker.push(entry.objectKey);
+          // Safety guard: NEVER delete an S3 object if ANY active or trashed HashIndex record references it
+          if (!knownS3Keys.has(entry.objectKey)) {
+            keysToDelete.push(entry.objectKey);
+            sizeByKey.set(entry.objectKey, Math.max(0, Number(entry.expectedSize) || 0));
+          }
+        }
+
+        if (keysToDelete.length > 0) {
+          const batchRes = await deleteS3ObjectsBatch({
+            s3Config: config.s3,
+            objectKeys: keysToDelete,
+            batchSize: 100,
+            concurrency: 4,
+          });
+          const failedSet = new Set(batchRes.failedKeys || []);
+          s3OrphansDeleted += batchRes.deletedCount;
+          for (const k of keysToDelete) {
+            if (!failedSet.has(k)) {
+              const sz = sizeByKey.get(k) || 0;
+              s3OrphansReclaimedBytes += sz;
+              freedBytes += sz;
+            }
+          }
+          // Only remove tracker entries that succeeded (or were already confirmed in HashIndex)
+          const removable = keysToPruneFromTracker.filter((k) => !failedSet.has(k));
+          await pendingS3UploadStore.removeMany(removable);
+        } else if (keysToPruneFromTracker.length > 0) {
+          await pendingS3UploadStore.removeMany(keysToPruneFromTracker);
+        }
+      }
+    }
+
+    if (sweepUnindexedS3Orphans) {
+      const unindexedCutoffMs = now - 24 * 60 * 60 * 1000;
+      const basePrefix = String(config.s3.prefix || '').trim().replace(/^\/+|\/+$/g, '');
+      const unindexedKeys = [];
+      const sizeByKey = new Map();
+
+      for (const ctx of contexts) {
+        const folderPrefix = [basePrefix, ctx.folderName].filter(Boolean).join('/');
+        if (!folderPrefix) continue;
+        let token = null;
+        do {
+          try {
+            const page = await listS3Objects({
+              s3Config: config.s3,
+              prefix: `${folderPrefix}/`,
+              continuationToken: token,
+            });
+            for (const obj of page.objects) {
+              if (!obj || !obj.key) continue;
+              if (obj.key.includes('/.proxies/')) continue;
+              if (knownS3Keys.has(obj.key)) continue;
+              const lmMs = obj.lastModified ? Date.parse(obj.lastModified) : 0;
+              if (lmMs > 0 && lmMs <= unindexedCutoffMs) {
+                unindexedKeys.push(obj.key);
+                sizeByKey.set(obj.key, obj.size || 0);
+              }
+            }
+            token = page.isTruncated ? page.nextContinuationToken : null;
+          } catch {
+            token = null;
+          }
+        } while (token);
+      }
+
+      if (unindexedKeys.length > 0) {
+        const batchRes = await deleteS3ObjectsBatch({
+          s3Config: config.s3,
+          objectKeys: unindexedKeys,
+          batchSize: 100,
+          concurrency: 4,
+        });
+        const failedSet = new Set(batchRes.failedKeys || []);
+        s3OrphansDeleted += batchRes.deletedCount;
+        for (const k of unindexedKeys) {
+          if (!failedSet.has(k)) {
+            const sz = sizeByKey.get(k) || 0;
+            s3OrphansReclaimedBytes += sz;
+            freedBytes += sz;
+          }
+        }
+      }
+    }
+  }
+
   return {
     removedTempFiles,
     removedOrphanThumbs,
     expiredChunkSessions,
+    s3OrphansDeleted,
+    s3OrphansReclaimedBytes,
     freedBytes,
     scannedFolders: contexts.length,
     ranAt: new Date().toISOString(),

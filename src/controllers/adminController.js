@@ -35,6 +35,7 @@ function createAdminController({
   albumStore = null,
   proxyQueue = null,
   chunkedUploadService = null,
+  pendingS3UploadStore = null,
 }) {
   function getHashIndexForFolderKey(folderKey) {
     if (!folderKey || folderKey === '__ROOT__' || folderKey === '/') {
@@ -299,11 +300,19 @@ function createAdminController({
           req.body && req.body.minTempAgeMs !== undefined
             ? Math.max(0, Number(req.body.minTempAgeMs) || 0)
             : 30 * 60 * 1000;
+        const sweepUnindexedS3Orphans = Boolean(req.body && req.body.sweepUnindexedS3Orphans);
+        const s3OrphanMaxAgeMs =
+          req.body && req.body.s3OrphanMaxAgeMs !== undefined
+            ? Math.max(0, Number(req.body.s3OrphanMaxAgeMs) || 0)
+            : null;
         const report = await runStorageHygiene({
           config,
           contextService,
           chunkedUploadService,
+          pendingS3UploadStore,
           minTempAgeMs,
+          s3OrphanMaxAgeMs,
+          sweepUnindexedS3Orphans,
         });
         return res.json({
           success: true,
@@ -346,27 +355,57 @@ function createAdminController({
 
     async updateUserQuota(req, res) {
       try {
-        const { sub, email, quotaGb } = req.body || {};
-        const target = String(sub || email || '').trim();
+        const body = req.body || {};
+        const paramId = req.params && req.params.id ? decodeURIComponent(req.params.id) : '';
+        const target = String(paramId || body.sub || body.email || '').trim();
         if (!target) {
           return res.status(400).json({
             success: false,
-            error: 'Missing "sub" or "email" in JSON body.',
+            error: 'Missing user identifier ("id" param, "sub", or "email").',
           });
         }
-        const parsedGb = Number(quotaGb);
-        if (!Number.isFinite(parsedGb) || parsedGb < 0) {
+
+        const updatePayload = {};
+        if (body.plan !== undefined) {
+          updatePayload.plan = body.plan;
+        }
+        if (body.subscriptionExpiresAt !== undefined) {
+          updatePayload.subscriptionExpiresAt = body.subscriptionExpiresAt;
+        }
+        if (body.quotaBytes !== undefined) {
+          if (body.quotaBytes === null) {
+            updatePayload.quotaBytes = null;
+          } else {
+            const parsedBytes = Number(body.quotaBytes);
+            if (!Number.isFinite(parsedBytes) || parsedBytes < 0) {
+              return res.status(400).json({
+                success: false,
+                error: '"quotaBytes" must be a non-negative number or null.',
+              });
+            }
+            updatePayload.quotaBytes = parsedBytes === 0 ? null : Math.floor(parsedBytes);
+          }
+        } else if (body.quotaGb !== undefined) {
+          const parsedGb = Number(body.quotaGb);
+          if (!Number.isFinite(parsedGb) || parsedGb < 0) {
+            return res.status(400).json({
+              success: false,
+              error: '"quotaGb" must be a non-negative number (0 resets to default/free tier).',
+            });
+          }
+          updatePayload.quotaBytes = parsedGb === 0 ? null : gbToBytes(parsedGb);
+        } else if (body.plan === undefined && body.subscriptionExpiresAt === undefined) {
           return res.status(400).json({
             success: false,
-            error: '"quotaGb" must be a non-negative number (0 resets to default/unlimited).',
+            error: 'Provide at least one of "plan", "quotaGb", "quotaBytes", or "subscriptionExpiresAt".',
           });
         }
-        const newBytes = parsedGb === 0 ? null : gbToBytes(parsedGb);
-        const updated = await userDirectory.setQuotaOverride(target, newBytes);
+
+        const updated = await userDirectory.updateUserPlan(target, updatePayload);
         if (!updated) {
           return res.status(404).json({
             success: false,
-            error: 'Google user record not found in users.json.',
+            error: 'User record not found in users.json.',
           });
         }
         return res.json({
@@ -374,7 +413,7 @@ function createAdminController({
           user: updated,
         });
       } catch (err) {
-        return res.status(500).json({ success: false, error: err.message });
+        return res.status(err.statusCode || 500).json({ success: false, error: err.message });
       }
     },
 

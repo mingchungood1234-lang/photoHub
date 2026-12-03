@@ -217,10 +217,39 @@ function getConfig(overrides = {}) {
         ? rawEnvMaxMb
         : 50000;
 
+  const DEFAULT_FREE_QUOTA_BYTES_FALLBACK = 20 * 1024 * 1024 * 1024; // 20 GiB
+  const freeTierQuotaBytes = (() => {
+    if (overrides.freeTierQuotaBytes !== undefined) {
+      return Math.max(0, Number(overrides.freeTierQuotaBytes) || 0);
+    }
+    if (overrides.defaultFreeQuotaBytes !== undefined) {
+      return Math.max(0, Number(overrides.defaultFreeQuotaBytes) || 0);
+    }
+    if (process.env.DEFAULT_FREE_QUOTA_BYTES !== undefined && String(process.env.DEFAULT_FREE_QUOTA_BYTES).trim() !== '') {
+      return Math.max(0, Number(process.env.DEFAULT_FREE_QUOTA_BYTES) || 0);
+    }
+    if (overrides.freeTierQuotaGb !== undefined) {
+      return gbToBytes(overrides.freeTierQuotaGb);
+    }
+    if (process.env.FREE_TIER_QUOTA_GB !== undefined && String(process.env.FREE_TIER_QUOTA_GB).trim() !== '') {
+      return gbToBytes(process.env.FREE_TIER_QUOTA_GB);
+    }
+    return DEFAULT_FREE_QUOTA_BYTES_FALLBACK;
+  })();
+
   const defaultQuotaBytes =
     overrides.defaultQuotaBytes !== undefined
       ? Math.max(0, Number(overrides.defaultQuotaBytes) || 0)
       : gbToBytes(overrides.defaultQuotaGb ?? process.env.DEFAULT_QUOTA_GB ?? 0);
+
+  const s3OrphanMaxAgeMinutes = Math.max(
+    1,
+    Number(overrides.s3OrphanMaxAgeMinutes ?? process.env.S3_ORPHAN_MAX_AGE_MINUTES ?? 60) || 60
+  );
+  const quotaReservationTtlMinutes = Math.max(
+    1,
+    Number(overrides.quotaReservationTtlMinutes ?? process.env.QUOTA_RESERVATION_TTL_MINUTES ?? 20) || 20
+  );
 
   const userQuotaMap = parsePairMap(
     overrides.userQuotas ?? process.env.USER_QUOTAS ?? '',
@@ -325,8 +354,11 @@ function getConfig(overrides = {}) {
       overrides.userNodeMap ?? process.env.USER_NODE_MAP ?? '',
       (v) => String(v).trim()
     ),
+    freeTierQuotaBytes,
     defaultQuotaBytes,
     userQuotaMap, // Map<lowercaseIdentifier, quotaBytes>
+    s3OrphanMaxAgeMinutes,
+    quotaReservationTtlMinutes,
     serverCapacityBytes: gbToBytes(
       overrides.serverCapacityGb ?? process.env.SERVER_CAPACITY_GB ?? 0
     ),

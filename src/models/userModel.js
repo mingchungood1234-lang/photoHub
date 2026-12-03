@@ -337,6 +337,13 @@ class UserDirectory {
       if (parsed && typeof parsed === 'object') {
         for (const [sub, rec] of Object.entries(parsed)) {
           if (rec && (rec.folderName !== undefined || rec.email)) {
+            // Seamlessly migrate legacy users.json entries with default plan/subscription fields
+            if (!rec.plan || (rec.plan !== 'free' && rec.plan !== 'pro')) {
+              rec.plan = 'free';
+            }
+            if (rec.subscriptionExpiresAt === undefined) {
+              rec.subscriptionExpiresAt = null;
+            }
             this.usersBySub.set(sub, rec);
           }
         }
@@ -393,6 +400,55 @@ class UserDirectory {
     return record;
   }
 
+  async updateUserPlan(userIdOrEmail, { plan, quotaBytes, subscriptionExpiresAt } = {}) {
+    const key = String(userIdOrEmail || '').trim();
+    const record = this.getBySub(key) || this.getByEmail(key);
+    if (!record) return null;
+
+    if (plan !== undefined) {
+      const cleanPlan = String(plan || 'free').trim().toLowerCase();
+      if (cleanPlan !== 'free' && cleanPlan !== 'pro') {
+        const err = new Error('Invalid plan. Must be "free" or "pro".');
+        err.statusCode = 400;
+        throw err;
+      }
+      record.plan = cleanPlan;
+    } else if (!record.plan) {
+      record.plan = 'free';
+    }
+
+    if (quotaBytes !== undefined) {
+      if (quotaBytes === null) {
+        delete record.quotaBytesOverride;
+        record.quotaBytes = null;
+      } else {
+        const cleanBytes = Math.max(0, Number(quotaBytes) || 0);
+        record.quotaBytesOverride = cleanBytes;
+        record.quotaBytes = cleanBytes;
+      }
+    }
+
+    if (subscriptionExpiresAt !== undefined) {
+      if (subscriptionExpiresAt === null || subscriptionExpiresAt === '') {
+        record.subscriptionExpiresAt = null;
+      } else {
+        const parsed = new Date(subscriptionExpiresAt);
+        if (Number.isNaN(parsed.getTime())) {
+          const err = new Error('Invalid "subscriptionExpiresAt" ISO-8601 timestamp.');
+          err.statusCode = 400;
+          throw err;
+        }
+        record.subscriptionExpiresAt = parsed.toISOString();
+      }
+    } else if (record.subscriptionExpiresAt === undefined) {
+      record.subscriptionExpiresAt = null;
+    }
+
+    this.usersBySub.set(record.sub, record);
+    await this.persist();
+    return record;
+  }
+
   async updateAssignedNode(subOrEmail, { nodeId, assignedUrl }) {
     const key = String(subOrEmail || '').trim();
     const record = this.getBySub(key) || this.getByEmail(key);
@@ -441,6 +497,11 @@ class UserDirectory {
       folderName,
       nodeId,
       assignedUrl: serverUrl,
+      plan: (existing && existing.plan) || 'free',
+      subscriptionExpiresAt:
+        existing && existing.subscriptionExpiresAt !== undefined
+          ? existing.subscriptionExpiresAt
+          : null,
       quotaBytes,
       ...(existing && existing.quotaBytesOverride !== undefined
         ? { quotaBytesOverride: existing.quotaBytesOverride }

@@ -345,17 +345,22 @@ async function writePhotoFile(targetDir, targetPath, finalFileName, buffer) {
   }
 }
 
-function assertWithinQuota(hashIndex, quotaBytes, incomingBytes = 0) {
+function assertWithinQuota(hashIndex, quotaBytes, incomingBytes = 0, reservedBytes = 0) {
   const limit = Number(quotaBytes) || 0;
   if (limit <= 0) return null;
   const usage = hashIndex.getStorageUsage();
-  if (usage.usedBytes + (Number(incomingBytes) || 0) > limit) {
-    const err = new Error('Storage quota exceeded. Free up space or increase your storage limit.');
+  const reserved = Math.max(0, Number(reservedBytes) || 0);
+  const incoming = Math.max(0, Number(incomingBytes) || 0);
+  if (usage.usedBytes + reserved + incoming > limit) {
+    const err = new Error('Storage quota exceeded. Free up space or upgrade your storage plan.');
     err.statusCode = 507;
+    err.upgradeRequired = true;
     err.storage = {
       ...usage,
+      reservedBytes: reserved,
       quotaBytes: limit,
-      remainingBytes: Math.max(0, limit - usage.usedBytes),
+      remainingBytes: Math.max(0, limit - usage.usedBytes - reserved),
+      upgradeRequired: true,
     };
     throw err;
   }
@@ -748,6 +753,7 @@ async function storeAndVerifyPhoto({
   locationLabel = null,
   s3Config = null,
   folderName = null,
+  quotaReservationService = null,
 }) {
   if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
     const err = new Error('Uploaded photo buffer is empty');
@@ -776,58 +782,77 @@ async function storeAndVerifyPhoto({
     });
     if (earlyResult) return earlyResult;
 
-    const useS3 = Boolean(s3Config && isS3Configured(s3Config));
-    assertWithinQuota(hashIndex, quotaBytes, buffer.length);
-    if (!useS3) {
-      await assertMinimumFreeDisk(storageDir, minFreeDiskBytes, buffer.length);
+    const scopeKey = folderName || '__ROOT__';
+    const reservationId = `buf_${actualHash}_${crypto.randomBytes(4).toString('hex')}`;
+    let reservation = null;
+    if (quotaReservationService && quotaBytes > 0) {
+      const usage = hashIndex.getStorageUsage();
+      reservation = quotaReservationService.reserve({
+        scopeKey,
+        reservationId,
+        bytes: buffer.length,
+        usedBytes: usage.usedBytes,
+        quotaBytes,
+      });
+    } else {
+      assertWithinQuota(hashIndex, quotaBytes, buffer.length);
     }
 
-    const exifMeta = parseMediaExifFromBuffer(buffer);
-    const { year, dateFolder, dateObj, takenAt } = resolveCaptureDate({
-      exifMeta,
-      photoDate,
-      originalName,
-      createdAt,
-    });
-    const geo = resolveGeoFields({ exifMeta, gpsLat, gpsLng, locationLabel });
-    const safeName = sanitizeFilename(originalName, mimeType, actualHash);
+    try {
+      const useS3 = Boolean(s3Config && isS3Configured(s3Config));
+      if (!useS3) {
+        await assertMinimumFreeDisk(storageDir, minFreeDiskBytes, buffer.length);
+      }
 
-    if (useS3) {
-      return storeToS3AndIndex({
-        s3Config,
-        folderName,
+      const exifMeta = parseMediaExifFromBuffer(buffer);
+      const { year, dateFolder, dateObj, takenAt } = resolveCaptureDate({
+        exifMeta,
+        photoDate,
+        originalName,
+        createdAt,
+      });
+      const geo = resolveGeoFields({ exifMeta, gpsLat, gpsLng, locationLabel });
+      const safeName = sanitizeFilename(originalName, mimeType, actualHash);
+
+      if (useS3) {
+        return await storeToS3AndIndex({
+          s3Config,
+          folderName,
+          year,
+          dateFolder,
+          takenAt,
+          exifMeta,
+          geo,
+          safeName,
+          mimeType,
+          actualHash,
+          cleanClientHash,
+          totalBytes: buffer.length,
+          hashIndex,
+          uploadToS3: (objectKey, contentType) =>
+            putS3Buffer({ s3Config, objectKey, buffer, contentType }),
+        });
+      }
+
+      return await verifyDiskAndIndex({
+        storageDir,
         year,
         dateFolder,
+        dateObj,
         takenAt,
         exifMeta,
         geo,
         safeName,
-        mimeType,
         actualHash,
         cleanClientHash,
         totalBytes: buffer.length,
         hashIndex,
-        uploadToS3: (objectKey, contentType) =>
-          putS3Buffer({ s3Config, objectKey, buffer, contentType }),
+        commitToDisk: (targetDir, targetPath, finalFileName) =>
+          writePhotoFile(targetDir, targetPath, finalFileName, buffer),
       });
+    } finally {
+      if (reservation) reservation.release();
     }
-
-    return verifyDiskAndIndex({
-      storageDir,
-      year,
-      dateFolder,
-      dateObj,
-      takenAt,
-      exifMeta,
-      geo,
-      safeName,
-      actualHash,
-      cleanClientHash,
-      totalBytes: buffer.length,
-      hashIndex,
-      commitToDisk: (targetDir, targetPath, finalFileName) =>
-        writePhotoFile(targetDir, targetPath, finalFileName, buffer),
-    });
   });
 }
 
@@ -856,6 +881,8 @@ async function finalizeStagedUpload({
   locationLabel = null,
   s3Config = null,
   folderName = null,
+  quotaReservationService = null,
+  reservationId = null,
 }) {
   const cleanClientHash = normalizeClientHashAndCheckStrict(expectedHash, actualHash, strictChecksum);
 
@@ -876,7 +903,11 @@ async function finalizeStagedUpload({
     }
 
     const useS3 = Boolean(s3Config && isS3Configured(s3Config));
-    assertWithinQuota(hashIndex, quotaBytes, totalBytes);
+    const scopeKey = folderName || '__ROOT__';
+    const otherReserved = quotaReservationService
+      ? quotaReservationService.getReservedBytes(scopeKey, { excludeReservationId: reservationId })
+      : 0;
+    assertWithinQuota(hashIndex, quotaBytes, totalBytes, otherReserved);
     if (!useS3) {
       await assertMinimumFreeDisk(storageDir, minFreeDiskBytes, totalBytes);
     }
@@ -965,6 +996,7 @@ async function storeAndVerifyStream({
   locationLabel = null,
   s3Config = null,
   folderName = null,
+  quotaReservationService = null,
 }) {
   if (req && req.socket && typeof req.socket.setTimeout === 'function') {
     req.socket.setTimeout(0);
@@ -982,6 +1014,38 @@ async function storeAndVerifyStream({
     throw err;
   }
 
+  // Reserve declared Content-Length up front (skipping if client sent expectedHash that already exists as a duplicate!)
+  const scopeKey = folderName || '__ROOT__';
+  const reservationId = `str_${process.pid}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  let reservation = null;
+  const cleanExpectedHash =
+    expectedHash && typeof expectedHash === 'string'
+      ? expectedHash.trim().toLowerCase()
+      : '';
+  let isKnownDuplicate = false;
+  if (cleanExpectedHash.length === 64 && hashIndex) {
+    const existing = await hashIndex.lookup(cleanExpectedHash, { allowStatFastPath: true });
+    if (existing && existing.status !== 'missing') {
+      isKnownDuplicate = true;
+    }
+  }
+  if (
+    quotaReservationService &&
+    quotaBytes > 0 &&
+    !isKnownDuplicate &&
+    Number.isFinite(declaredLen) &&
+    declaredLen > 0
+  ) {
+    const usage = hashIndex.getStorageUsage();
+    reservation = quotaReservationService.reserve({
+      scopeKey,
+      reservationId,
+      bytes: declaredLen,
+      usedBytes: usage.usedBytes,
+      quotaBytes,
+    });
+  }
+
   const stagingPath = path.join(
     stagingBaseDir,
     `.upload_${process.pid}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.tmp`
@@ -990,6 +1054,8 @@ async function storeAndVerifyStream({
   let totalBytes = 0;
   let streamCompleted = false;
   const hasher = crypto.createHash('sha256');
+  const streamCheckQuota = !isKnownDuplicate && quotaBytes > 0 && (!Number.isFinite(declaredLen) || declaredLen <= 0);
+  const baseUsedForStream = streamCheckQuota ? hashIndex.getStorageUsage().usedBytes : 0;
 
   try {
     await new Promise((resolve, reject) => {
@@ -1024,6 +1090,25 @@ async function storeAndVerifyStream({
           err.statusCode = 413;
           fail(err);
           return;
+        }
+        if (streamCheckQuota) {
+          const otherReserved = quotaReservationService
+            ? quotaReservationService.getReservedBytes(scopeKey, { excludeReservationId: reservationId })
+            : 0;
+          if (baseUsedForStream + otherReserved + totalBytes > quotaBytes) {
+            const err = new Error('Storage quota exceeded. Free up space or upgrade your storage plan.');
+            err.statusCode = 507;
+            err.upgradeRequired = true;
+            err.storage = {
+              usedBytes: baseUsedForStream,
+              reservedBytes: otherReserved,
+              quotaBytes,
+              remainingBytes: Math.max(0, quotaBytes - baseUsedForStream - otherReserved),
+              upgradeRequired: true,
+            };
+            fail(err);
+            return;
+          }
         }
         hasher.update(chunk);
       });
@@ -1064,10 +1149,14 @@ async function storeAndVerifyStream({
       locationLabel,
       s3Config,
       folderName,
+      quotaReservationService,
+      reservationId,
     });
   } catch (err) {
     await fsp.unlink(stagingPath).catch(() => {});
     throw err;
+  } finally {
+    if (reservation) reservation.release();
   }
 }
 

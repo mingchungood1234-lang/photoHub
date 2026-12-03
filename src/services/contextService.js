@@ -30,7 +30,7 @@ function formatBytesShort(bytes) {
  * Coordinates per-user storage folders, HashIndex instances, base URL resolution,
  * capacity limits for new user signups, and per-user storage reporting.
  */
-function createContextService(config, { userDirectory = null } = {}) {
+function createContextService(config, { userDirectory = null, quotaReservationService = null } = {}) {
   const folderContexts = new Map(); // folderName -> { folderName, storageDir, hashIndex }
   const pendingFolderInits = new Map();
 
@@ -248,16 +248,66 @@ function createContextService(config, { userDirectory = null } = {}) {
     return `${proto}://${host}`;
   }
 
+  function resolveUserRecord(userCtx) {
+    if (!userDirectory || !userCtx) return null;
+    return (
+      (userCtx.sub && userDirectory.getBySub(userCtx.sub)) ||
+      (userCtx.email && userDirectory.getByEmail(userCtx.email)) ||
+      null
+    );
+  }
+
+  function getUserPlanInfo(userCtx) {
+    const record = resolveUserRecord(userCtx);
+    const storedPlan = (record && record.plan) || 'free';
+    const subscriptionExpiresAt = (record && record.subscriptionExpiresAt) || null;
+    const expMs = subscriptionExpiresAt ? Date.parse(subscriptionExpiresAt) : NaN;
+    const isSubscriptionExpired =
+      storedPlan !== 'free' &&
+      Boolean(subscriptionExpiresAt) &&
+      Number.isFinite(expMs) &&
+      expMs <= Date.now();
+    const effectivePlan = isSubscriptionExpired ? 'free' : storedPlan;
+    return {
+      record,
+      plan: effectivePlan,
+      storedPlan,
+      subscriptionExpiresAt,
+      isSubscriptionExpired,
+    };
+  }
+
   function getQuotaBytesForContext(userCtx) {
-    if (userDirectory && userCtx) {
-      const record =
-        (userCtx.sub && userDirectory.getBySub(userCtx.sub)) ||
-        (userCtx.email && userDirectory.getByEmail(userCtx.email));
-      if (record && record.quotaBytesOverride !== undefined && record.quotaBytesOverride !== null) {
-        return Math.max(0, Number(record.quotaBytesOverride) || 0);
+    const freeFallback =
+      Number(config.defaultQuotaBytes) > 0
+        ? Math.max(0, Number(config.defaultQuotaBytes) || 0)
+        : Math.max(0, Number(config.freeTierQuotaBytes) || 0);
+
+    const { record, plan, isSubscriptionExpired } = getUserPlanInfo(userCtx);
+
+    // 1. Active paid user's explicit quotaBytes
+    if (record && plan !== 'free' && !isSubscriptionExpired) {
+      const paidOverride =
+        record.quotaBytesOverride !== undefined && record.quotaBytesOverride !== null
+          ? Number(record.quotaBytesOverride)
+          : record.quotaBytes !== undefined && record.quotaBytes !== null
+            ? Number(record.quotaBytes)
+            : 0;
+      if (Number.isFinite(paidOverride) && paidOverride > 0) {
+        return Math.floor(paidOverride);
       }
     }
-    return resolveQuotaBytes(
+
+    // If a paid subscription has expired, automatically fall back to the free-tier 20 GiB cap
+    if (isSubscriptionExpired) {
+      return Math.max(0, Number(config.freeTierQuotaBytes) || freeFallback);
+    }
+
+    // 2. Explicit per-user override in users.json (for free/admin-adjusted accounts) or static USER_QUOTAS map
+    if (record && record.quotaBytesOverride !== undefined && record.quotaBytesOverride !== null) {
+      return Math.max(0, Number(record.quotaBytesOverride) || 0);
+    }
+    const staticQuota = resolveQuotaBytes(
       {
         email: userCtx && userCtx.email,
         folderName: userCtx && userCtx.folderName,
@@ -265,6 +315,12 @@ function createContextService(config, { userDirectory = null } = {}) {
       },
       config
     );
+    if (staticQuota > 0) {
+      return staticQuota;
+    }
+
+    // 3. Free-tier quota default (20 GiB)
+    return freeFallback;
   }
 
   async function getDiskSpaceInfo(targetDir = config.storageDir) {
@@ -300,11 +356,21 @@ function createContextService(config, { userDirectory = null } = {}) {
   async function buildStorageSummary(userCtx) {
     const usage = userCtx.hashIndex.getStorageUsage();
     const quotaBytes = getQuotaBytesForContext(userCtx);
+    const { plan, subscriptionExpiresAt } = getUserPlanInfo(userCtx);
+    const scopeKey = (userCtx && userCtx.folderName) || '__ROOT__';
+    const reservedBytes = quotaReservationService
+      ? quotaReservationService.getReservedBytes(scopeKey)
+      : 0;
     const { diskTotalBytes, diskFreeBytes } = await getDiskSpaceInfo(userCtx.storageDir);
     const remainingBytes =
-      quotaBytes > 0 ? Math.max(0, quotaBytes - usage.usedBytes) : diskFreeBytes;
+      quotaBytes > 0 ? Math.max(0, quotaBytes - usage.usedBytes - reservedBytes) : diskFreeBytes;
+    const isOverQuota = quotaBytes > 0 && usage.usedBytes >= quotaBytes;
     return {
+      plan,
+      subscriptionExpiresAt,
+      isOverQuota,
       usedBytes: usage.usedBytes,
+      reservedBytes,
       mastersBytes: usage.mastersBytes,
       proxiesBytes: usage.proxiesBytes,
       itemCount: usage.itemCount,

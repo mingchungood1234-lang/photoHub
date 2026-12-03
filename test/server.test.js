@@ -466,6 +466,7 @@ test('iOS Proxy-Replacement Workflow: strict checksum, proxy registration, batch
           mimeType: 'image/heic',
           createdAt: '2026-11-16T09:00:00Z',
           expectedHash: s3PhotoHash,
+          fileSize: s3PhotoBytes.length,
         }),
       });
       assert.equal(presignRes.status, 200);
@@ -4373,7 +4374,7 @@ test('46. STORAGE_BACKEND=disk (default) preserves direct-to-server local storag
     await ctx.request('/api/upload/presign', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ fileName: 'HYBRID.JPG', expectedHash: hybridHash }),
+      body: JSON.stringify({ fileName: 'HYBRID.JPG', expectedHash: hybridHash, fileSize: hybridS3Bytes.length }),
     })
   ).json();
   assert.equal(presign.success, true);
@@ -7000,4 +7001,326 @@ test('65) EXIF OffsetTimeOriginal (+08:00), TZ-safe parseDateFolder, and live st
   });
   assert.equal(delRes.status, 200);
   assert.equal((await delRes.json()).storage.spaceSavedBytes, 0);
+});
+
+test('66) MEGA S4 20 GB free-tier quotas, plan transitions, reservedBytes race guard, SigV4 Content-Length lock, confirm cleanup, S3 orphan sweep & <=100 batch delete', async (t) => {
+  const { getConfig } = require('../src/config/env');
+  const { createPresignedUrl, deleteS3ObjectsBatch } = require('../src/services/s3Service');
+
+  // 1. Default free-tier quota is 20 GiB (21,474,836,480 bytes)
+  const defaultCfg = getConfig({});
+  assert.equal(defaultCfg.freeTierQuotaBytes, 20 * 1024 * 1024 * 1024);
+
+  // 2. SigV4 presigned PUT with contentLength includes content-length;host in X-Amz-SignedHeaders (sorted)
+  const signedPut = createPresignedUrl({
+    s3Config: {
+      endpoint: 'https://s3.eu-central-1.s4.mega.io',
+      region: 'eu-central-1',
+      bucket: 'photohub-test',
+      accessKeyId: 'AKIAEXAMPLE',
+      secretAccessKey: 'SECRETEXAMPLE',
+      forcePathStyle: true,
+    },
+    method: 'PUT',
+    objectKey: 'user1/2026/2026-12-03/a.jpg',
+    expiresIn: 900,
+    contentLength: 12345,
+  });
+  const parsedSignedUrl = new URL(signedPut);
+  assert.equal(parsedSignedUrl.searchParams.get('X-Amz-SignedHeaders'), 'content-length;host');
+
+  // 3. Batch S3 delete chunks 250 keys into <=100-key batches (3 batches: 100, 100, 50)
+  const deletedKeys = [];
+  const keys250 = Array.from({ length: 250 }, (_, i) => `u/2026/file_${i}.jpg`);
+  const batchOut = await deleteS3ObjectsBatch({
+    s3Config: {},
+    objectKeys: keys250,
+    batchSize: 100,
+    concurrency: 4,
+    deleteFn: async (k) => {
+      deletedKeys.push(k);
+    },
+  });
+  assert.equal(batchOut.deletedCount, 250);
+  assert.equal(batchOut.failedKeys.length, 0);
+  assert.equal(batchOut.batches, 3);
+  assert.equal(deletedKeys.length, 250);
+
+  // 4. Live mock S3 server to test presign, parallel reservedBytes, confirm auto-delete, plan upgrade/expiry & orphan sweep
+  const s3Objects = new Map();
+  const deletedFromMockS3 = [];
+  const mockS3 = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    // Path-style: /bucket/<key>
+    const key = decodeURIComponent(u.pathname.replace(/^\/[^/]+\//, ''));
+    if (req.method === 'PUT') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        s3Objects.set(key, Buffer.concat(chunks));
+        res.writeHead(200);
+        res.end();
+      });
+      return;
+    }
+    if (req.method === 'GET') {
+      const data = s3Objects.get(key);
+      if (!data) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Length': String(data.length) });
+      res.end(data);
+      return;
+    }
+    if (req.method === 'HEAD') {
+      const data = s3Objects.get(key);
+      if (!data) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Length': String(data.length) });
+      res.end();
+      return;
+    }
+    if (req.method === 'DELETE') {
+      s3Objects.delete(key);
+      deletedFromMockS3.push(key);
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(405);
+    res.end();
+  });
+  await new Promise((resolve) => mockS3.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => mockS3.close(resolve)));
+  const s3Port = mockS3.address().port;
+
+  const ctx = await startTestServer({
+    googleClientId: 'g-cid',
+    googleClientSecret: 'g-csec',
+    adminKey: 'admin-secret-66',
+    defaultQuotaBytes: 0,
+    freeTierQuotaBytes: 1000, // simulate 20 GB free tier at 1,000 bytes
+    s3Endpoint: `http://127.0.0.1:${s3Port}`,
+    s3Region: 'us-east-1',
+    s3Bucket: 'testbucket',
+    s3AccessKeyId: 'testkey',
+    s3SecretAccessKey: 'testsecret',
+    s3ForcePathStyle: true,
+    rateLimitEnabled: false,
+    exchangeGoogleCodeForProfile: async () => ({
+      sub: 'sub-quota-user',
+      email: 'freeuser@example.com',
+      name: 'Free User',
+    }),
+  });
+  t.after(() => ctx.cleanup());
+
+  // Sign in via Google OAuth PKCE mock to create a user in users.json
+  const codeVerifier = 'pkce_verifier_mega_s4_quota_test_string_32chars_min';
+  const codeChallenge = crypto
+    .createHash('sha256')
+    .update(codeVerifier, 'utf8')
+    .digest('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '');
+  const startRes = await ctx.request(
+    `/api/auth/google/start?code_challenge=${encodeURIComponent(codeChallenge)}&redirect_uri=${encodeURIComponent('photohub://auth/callback')}`
+  );
+  assert.equal(startRes.status, 302);
+  const signedState = new URL(startRes.headers.location).searchParams.get('state');
+  const cbRes = await ctx.request(
+    `/api/auth/google/callback?code=mock-code&state=${encodeURIComponent(signedState)}`
+  );
+  assert.equal(cbRes.status, 302);
+  const oneTimeCode = new URL(cbRes.headers.location).searchParams.get('code');
+  const loginRes = await ctx.request('/api/auth/exchange', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ code: oneTimeCode, codeVerifier }),
+  });
+  assert.equal(loginRes.status, 200);
+  const { token } = await loginRes.json();
+  const userHeaders = { Authorization: `Bearer ${token}` };
+  const adminHeaders = { 'X-Admin-Key': 'admin-secret-66', 'Content-Type': 'application/json' };
+
+  // Verify initial free-tier quota & plan metadata in /api/whoami and /api/storage
+  const who1 = await (await ctx.request('/api/whoami', { headers: userHeaders })).json();
+  assert.equal(who1.storage.plan, 'free');
+  assert.equal(who1.storage.quotaBytes, 1000);
+  assert.equal(who1.storage.reservedBytes, 0);
+  assert.equal(who1.storage.isOverQuota, false);
+
+  // 5. presignUpload rejects missing fileSize with 400 when quota is active
+  const badPresign = await ctx.request('/api/upload/presign', {
+    method: 'POST',
+    headers: { ...userHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fileName: 'NO_SIZE.JPG', expectedHash: 'a'.repeat(64) }),
+  });
+  assert.equal(badPresign.status, 400);
+
+  // 6. Parallel reservedBytes guard: 3 concurrent presign requests of 400 B each against 1000 B quota
+  //    First two (800 B total) succeed; third (1200 B > 1000 B) is rejected with 507 + upgradeRequired: true!
+  const sha256 = (b) => crypto.createHash('sha256').update(b).digest('hex');
+  const bufA = Buffer.alloc(400, 0x61);
+  const bufB = Buffer.alloc(400, 0x62);
+  const bufC = Buffer.alloc(400, 0x63);
+  const hashA = sha256(bufA);
+  const hashB = sha256(bufB);
+  const hashC = sha256(bufC);
+
+  const [pA, pB, pC] = await Promise.all([
+    ctx.request('/api/upload/presign', {
+      method: 'POST',
+      headers: { ...userHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileName: 'A.JPG', expectedHash: hashA, fileSize: 400 }),
+    }),
+    ctx.request('/api/upload/presign', {
+      method: 'POST',
+      headers: { ...userHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileName: 'B.JPG', expectedHash: hashB, fileSize: 400 }),
+    }),
+    ctx.request('/api/upload/presign', {
+      method: 'POST',
+      headers: { ...userHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileName: 'C.JPG', expectedHash: hashC, fileSize: 400 }),
+    }),
+  ]);
+  const statuses = [pA.status, pB.status, pC.status].sort();
+  assert.deepEqual(statuses, [200, 200, 507]);
+  const pBodies = await Promise.all([pA.json(), pB.json(), pC.json()]);
+  const rejectedBody = pBodies.find((b) => b.success === false);
+  assert.equal(rejectedBody.upgradeRequired, true);
+  const okPresigns = pBodies.filter((b) => b.success === true);
+  assert.equal(okPresigns.length, 2);
+  assert.equal(okPresigns[0].requiredHeaders['Content-Length'], '400');
+
+  // Verify reservedBytes is 800 while both presigns are in flight
+  const stInFlight = await (await ctx.request('/api/storage', { headers: userHeaders })).json();
+  assert.equal(stInFlight.reservedBytes, 800);
+  assert.equal(stInFlight.remainingBytes, 200);
+
+  // 7. Confirm rejection auto-cleanup: upload wrong bytes to okPresigns[1] -> 422 -> object auto-deleted & reservation released!
+  const wrongBytes = Buffer.alloc(400, 0x7f);
+  await fetch(okPresigns[1].uploadUrl, { method: 'PUT', body: wrongBytes });
+  assert.equal(s3Objects.has(okPresigns[1].objectKey), true);
+  const badConfirm = await ctx.request('/api/upload/confirm', {
+    method: 'POST',
+    headers: { ...userHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      objectKey: okPresigns[1].objectKey,
+      expectedHash: okPresigns[1].objectKey.includes(hashA.slice(0, 8)) ? hashA : hashB,
+      fileName: 'BAD.JPG',
+    }),
+  });
+  assert.equal(badConfirm.status, 422);
+  assert.equal(s3Objects.has(okPresigns[1].objectKey), false, 'Rejected 422 S3 object must be auto-deleted');
+  assert.ok(deletedFromMockS3.includes(okPresigns[1].objectKey));
+
+  // Confirm okPresigns[0] legitimately so it is indexed in hashIndex
+  const goodBuf = okPresigns[0].objectKey.includes(hashA.slice(0, 8)) ? bufA : bufB;
+  const goodHash = sha256(goodBuf);
+  await fetch(okPresigns[0].uploadUrl, { method: 'PUT', body: goodBuf });
+  const goodConfirm = await ctx.request('/api/upload/confirm', {
+    method: 'POST',
+    headers: { ...userHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      objectKey: okPresigns[0].objectKey,
+      expectedHash: goodHash,
+      fileName: 'GOOD.JPG',
+    }),
+  });
+  assert.equal(goodConfirm.status, 200);
+
+  // Reservations are now 0
+  const stAfter = await (await ctx.request('/api/storage', { headers: userHeaders })).json();
+  assert.equal(stAfter.reservedBytes, 0);
+  assert.equal(stAfter.usedBytes, 400);
+
+  // 8. Admin live plan upgrade via PATCH /api/admin/users/:id/quota -> allows 2000 B upload!
+  const upgradeRes = await ctx.request('/api/admin/users/sub-quota-user/quota', {
+    method: 'PATCH',
+    headers: adminHeaders,
+    body: JSON.stringify({
+      plan: 'pro',
+      quotaBytes: 5000,
+      subscriptionExpiresAt: new Date(Date.now() + 3600_000).toISOString(),
+    }),
+  });
+  assert.equal(upgradeRes.status, 200);
+
+  const bigBuf = Buffer.alloc(2000, 0x64);
+  const bigUp = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: { ...userHeaders, 'Content-Type': 'image/jpeg', 'X-File-Name': 'PRO_BIG.JPG' },
+    body: bigBuf,
+  });
+  assert.equal(bigUp.status, 200);
+  const bigHash = (await bigUp.json()).hash;
+
+  // 9. Expire subscription -> automatically reverts to 1000 B free-tier quota without restart!
+  //    User now has 2400 B used (> 1000 B): new upload returns 507, while GET and DELETE still work!
+  const expireRes = await ctx.request('/api/admin/users/sub-quota-user/quota', {
+    method: 'PATCH',
+    headers: adminHeaders,
+    body: JSON.stringify({
+      plan: 'pro',
+      quotaBytes: 5000,
+      subscriptionExpiresAt: new Date(Date.now() - 60_000).toISOString(),
+    }),
+  });
+  assert.equal(expireRes.status, 200);
+
+  const whoExp = await (await ctx.request('/api/whoami', { headers: userHeaders })).json();
+  assert.equal(whoExp.storage.plan, 'free');
+  assert.equal(whoExp.storage.quotaBytes, 1000);
+  assert.equal(whoExp.storage.isOverQuota, true);
+
+  const blockedUp = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: { ...userHeaders, 'Content-Type': 'image/jpeg', 'X-File-Name': 'BLOCKED.JPG' },
+    body: Buffer.alloc(50, 0x65),
+  });
+  assert.equal(blockedUp.status, 507);
+  assert.equal((await blockedUp.json()).upgradeRequired, true);
+
+  // Browse & delete still work while over quota
+  const listWhileOver = await ctx.request('/api/photos', { headers: userHeaders });
+  assert.equal(listWhileOver.status, 200);
+  const delBig = await ctx.request(`/api/photo/${bigHash}`, { method: 'DELETE', headers: userHeaders });
+  assert.equal(delBig.status, 200);
+
+  // 10. S3 Orphan Sweep: expired unconfirmed pending presign is deleted, while confirmed object in hashIndex is untouched!
+  const orphanKey = `${whoExp.userFolder}/2026/2026-12-03/orphan_abandoned.jpg`;
+  s3Objects.set(orphanKey, Buffer.alloc(321, 0x70));
+  const pendingStore = ctx.app.locals.pendingS3UploadStore;
+  await pendingStore.record({
+    objectKey: orphanKey,
+    folderName: whoExp.userFolder,
+    expectedHash: 'e'.repeat(64),
+    expectedSize: 321,
+    expiresInSeconds: 1,
+  });
+  // Backdate expiresAt so it is past the orphan grace window
+  pendingStore.entries.get(orphanKey).expiresAt = new Date(Date.now() - 120 * 60 * 1000).toISOString();
+  // Also insert an expired tracker entry for the ALREADY CONFIRMED object to verify it is NEVER deleted
+  await pendingStore.record({
+    objectKey: okPresigns[0].objectKey,
+    folderName: whoExp.userFolder,
+    expectedHash: goodHash,
+    expectedSize: 400,
+    expiresInSeconds: 1,
+  });
+  pendingStore.entries.get(okPresigns[0].objectKey).expiresAt = new Date(Date.now() - 120 * 60 * 1000).toISOString();
+
+  const hygieneReport = await ctx.app.locals.runStorageHygiene({ s3OrphanMaxAgeMs: 60 * 1000 });
+  assert.equal(hygieneReport.s3OrphansDeleted, 1);
+  assert.equal(hygieneReport.s3OrphansReclaimedBytes, 321);
+  assert.equal(s3Objects.has(orphanKey), false, 'Expired unconfirmed S3 orphan must be deleted');
+  assert.equal(s3Objects.has(okPresigns[0].objectKey), true, 'Confirmed S3 object in HashIndex must NEVER be deleted');
 });

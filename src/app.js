@@ -69,6 +69,8 @@ const { SessionStore, parseCookieHeader, SESSION_COOKIE_NAME } = require('./serv
 const { ProxyQueueService } = require('./services/proxyQueueService');
 const { configureProxyService } = require('./services/proxyService');
 const { ChunkedUploadService } = require('./services/chunkedUploadService');
+const { QuotaReservationService } = require('./services/quotaReservationService');
+const { PendingS3UploadStore } = require('./services/pendingS3UploadStore');
 const { runStorageHygiene } = require('./services/storageHygieneService');
 const { runMetadataBackup } = require('./services/metadataBackupService');
 const { mountRoutes } = require('./routes');
@@ -87,7 +89,16 @@ async function createApp(configOverrides = {}) {
   const googleExchangeFn =
     configOverrides.exchangeGoogleCodeForProfile || exchangeGoogleCodeForProfile;
 
-  const contextService = createContextService(config, { userDirectory });
+  const quotaReservationService = new QuotaReservationService({
+    defaultTtlMs: (config.quotaReservationTtlMinutes || 20) * 60 * 1000,
+  });
+  const pendingS3UploadStore = new PendingS3UploadStore(config.dataDir);
+  await pendingS3UploadStore.init();
+
+  const contextService = createContextService(config, {
+    userDirectory,
+    quotaReservationService,
+  });
   await contextService.init();
 
   const shareStore = new ShareStore(config.dataDir);
@@ -104,7 +115,7 @@ async function createApp(configOverrides = {}) {
     (config.videoTranscode && config.videoTranscode.proxyQueueConcurrency) ||
     (config.videoTranscode && config.videoTranscode.hwaccel === 'nvenc' ? 3 : 2);
   const proxyQueue = new ProxyQueueService({ concurrency: queueConcurrency, config });
-  const chunkedUploadService = new ChunkedUploadService();
+  const chunkedUploadService = new ChunkedUploadService({ quotaReservationService });
 
   const nodeAllocationService = createNodeAllocationService({
     config,
@@ -124,14 +135,27 @@ async function createApp(configOverrides = {}) {
   app.locals.isShuttingDown = false;
   app.locals.proxyQueue = proxyQueue;
   app.locals.sessionSecret = sessionSecret;
+  app.locals.quotaReservationService = quotaReservationService;
+  app.locals.pendingS3UploadStore = pendingS3UploadStore;
   app.locals.runStorageHygiene = (opts = {}) =>
-    runStorageHygiene({ config, contextService, chunkedUploadService, ...opts });
+    runStorageHygiene({
+      config,
+      contextService,
+      chunkedUploadService,
+      pendingS3UploadStore,
+      ...opts,
+    });
   app.locals.runMetadataBackup = (opts = {}) =>
     runMetadataBackup({ config, contextService, ...opts });
 
   // Periodic background storage hygiene sweep (every 6h, `.unref()` so tests/CLI exit immediately)
   const hygieneTimer = setInterval(() => {
-    runStorageHygiene({ config, contextService, chunkedUploadService }).catch(() => {});
+    runStorageHygiene({
+      config,
+      contextService,
+      chunkedUploadService,
+      pendingS3UploadStore,
+    }).catch(() => {});
   }, 6 * 60 * 60 * 1000);
   if (typeof hygieneTimer.unref === 'function') {
     hygieneTimer.unref();
@@ -346,13 +370,21 @@ async function createApp(configOverrides = {}) {
       sessionStore,
     }),
     checkController: createCheckController(),
-    uploadController: createUploadController({ config, contextService, proxyQueue, chunkedUploadService }),
+    uploadController: createUploadController({
+      config,
+      contextService,
+      proxyQueue,
+      chunkedUploadService,
+      quotaReservationService,
+      pendingS3UploadStore,
+    }),
     proxyController: createProxyController({ config }),
     photoController: createPhotoController({ config }),
     albumController: createAlbumController({ albumStore }),
     shareController: createShareController({ config, shareStore, contextService, albumStore }),
     adminController: createAdminController({
       config,
+      pendingS3UploadStore,
       contextService,
       userDirectory,
       nodeAllocationService,

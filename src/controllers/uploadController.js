@@ -23,10 +23,18 @@ const {
   buildS3ObjectKey,
   createPresignedUrl,
   verifyS3ObjectChecksum,
+  deleteS3Object,
 } = require('../services/s3Service');
 const { safeDecodeURIComponent } = require('../middleware/securityMiddleware');
 
-function createUploadController({ config, contextService, proxyQueue = null, chunkedUploadService = null }) {
+function createUploadController({
+  config,
+  contextService,
+  proxyQueue = null,
+  chunkedUploadService = null,
+  quotaReservationService = null,
+  pendingS3UploadStore = null,
+}) {
   function getPrimaryS3Config() {
     return isPrimaryS3Backend(config) ? config.s3 : null;
   }
@@ -111,6 +119,7 @@ function createUploadController({ config, contextService, proxyQueue = null, chu
             locationLabel,
             s3Config: getPrimaryS3Config(),
             folderName,
+            quotaReservationService,
           });
 
           result.userFolder = folderName;
@@ -205,6 +214,7 @@ function createUploadController({ config, contextService, proxyQueue = null, chu
               minFreeDiskBytes: config.minFreeDiskBytes,
               s3Config: getPrimaryS3Config(),
               folderName,
+              quotaReservationService,
             });
             itemResult.userFolder = folderName;
             results.push(itemResult);
@@ -243,6 +253,7 @@ function createUploadController({ config, contextService, proxyQueue = null, chu
           locationLabel: bodyFields.locationLabel || null,
           s3Config: getPrimaryS3Config(),
           folderName,
+          quotaReservationService,
         });
 
         result.userFolder = folderName;
@@ -276,6 +287,7 @@ function createUploadController({ config, contextService, proxyQueue = null, chu
           canReplaceWithProxy: false,
           checksumVerified: false,
           error: err.message,
+          ...(err.upgradeRequired ? { upgradeRequired: true } : {}),
           ...(err.storage ? { storage: err.storage } : {}),
         });
       }
@@ -322,9 +334,20 @@ function createUploadController({ config, contextService, proxyQueue = null, chu
         }
 
         const quotaBytes = contextService.getQuotaBytesForContext(req.userContext);
-        assertWithinQuota(hashIndex, quotaBytes, Number(fileSize) || 0);
-        if (!isPrimaryS3Backend(config)) {
-          await contextService.assertDiskFreeForUpload(Number(fileSize) || 0);
+        const parsedFileSize = Number(fileSize);
+        const hasValidSize = Number.isFinite(parsedFileSize) && Number.isInteger(parsedFileSize) && parsedFileSize > 0;
+        if (quotaBytes > 0 && !hasValidSize) {
+          return res.status(400).json({
+            success: false,
+            error: 'Valid positive integer "fileSize" is required when storage quotas are enabled.',
+          });
+        }
+        const effectiveSize = hasValidSize ? parsedFileSize : 0;
+        if (config.maxFileSizeBytes > 0 && effectiveSize > config.maxFileSizeBytes) {
+          return res.status(413).json({
+            success: false,
+            error: 'Uploaded file exceeds maximum upload size.',
+          });
         }
 
         const { year, dateFolder } = resolveCaptureDate({
@@ -342,12 +365,48 @@ function createUploadController({ config, contextService, proxyQueue = null, chu
           prefix: config.s3.prefix,
         });
 
+        const scopeKey = folderName || '__ROOT__';
+        if (quotaReservationService && quotaBytes > 0 && effectiveSize > 0) {
+          quotaReservationService.reserve({
+            scopeKey,
+            reservationId: objectKey,
+            bytes: effectiveSize,
+            ttlMs: 900 * 1000,
+            usedBytes: hashIndex.getStorageUsage().usedBytes,
+            quotaBytes,
+          });
+        } else {
+          assertWithinQuota(hashIndex, quotaBytes, effectiveSize);
+        }
+
+        if (!isPrimaryS3Backend(config)) {
+          try {
+            await contextService.assertDiskFreeForUpload(effectiveSize);
+          } catch (diskErr) {
+            if (quotaReservationService) {
+              quotaReservationService.release(scopeKey, objectKey);
+            }
+            throw diskErr;
+          }
+        }
+
         const uploadUrl = createPresignedUrl({
           s3Config: config.s3,
           method: 'PUT',
           objectKey,
           expiresIn: 900,
+          contentLength: effectiveSize > 0 ? effectiveSize : null,
         });
+
+        if (pendingS3UploadStore) {
+          await pendingS3UploadStore.record({
+            objectKey,
+            folderName,
+            expectedHash: cleanHash,
+            expectedSize: effectiveSize,
+            expiresInSeconds: 900,
+          });
+        }
 
         return res.json({
           success: true,
@@ -355,17 +414,23 @@ function createUploadController({ config, contextService, proxyQueue = null, chu
           uploadUrl,
           objectKey,
           expiresIn: 900,
+          ...(effectiveSize > 0
+            ? { requiredHeaders: { 'Content-Length': String(effectiveSize) } }
+            : {}),
         });
       } catch (err) {
         return res.status(err.statusCode || 500).json({
           success: false,
           error: err.message,
+          ...(err.upgradeRequired ? { upgradeRequired: true } : {}),
           ...(err.storage ? { storage: err.storage } : {}),
         });
       }
     },
 
     async confirmUpload(req, res) {
+      let cleanObjectKey = '';
+      let scopeKey = '__ROOT__';
       try {
         if (!isS3Configured(config.s3)) {
           return res.status(501).json({
@@ -386,8 +451,9 @@ function createUploadController({ config, contextService, proxyQueue = null, chu
           });
         }
 
-        const cleanObjectKey = String(objectKey).trim();
+        cleanObjectKey = String(objectKey).trim();
         const { hashIndex, folderName } = req.userContext;
+        scopeKey = folderName || '__ROOT__';
         // CRITICAL: Enforce strict S3 tenant prefix & block path traversal so users cannot claim another tenant's objects
         if (
           !cleanObjectKey ||
@@ -417,14 +483,46 @@ function createUploadController({ config, contextService, proxyQueue = null, chu
           });
         }
 
-        const { actualSha256, size } = await verifyS3ObjectChecksum({
-          s3Config: config.s3,
-          objectKey: cleanObjectKey,
-          expectedSha256: expectedHash,
-        });
+        const pendingEntry = pendingS3UploadStore ? pendingS3UploadStore.get(cleanObjectKey) : null;
+        let actualSha256;
+        let size;
+        try {
+          const verified = await verifyS3ObjectChecksum({
+            s3Config: config.s3,
+            objectKey: cleanObjectKey,
+            expectedSha256: expectedHash,
+          });
+          actualSha256 = verified.actualSha256;
+          size = verified.size;
 
-        const quotaBytes = contextService.getQuotaBytesForContext(req.userContext);
-        assertWithinQuota(hashIndex, quotaBytes, size);
+          if (pendingEntry && pendingEntry.expectedSize > 0 && size !== pendingEntry.expectedSize) {
+            const sizeErr = new Error(
+              `S3 object size mismatch: expected ${pendingEntry.expectedSize} bytes, got ${size} bytes.`
+            );
+            sizeErr.statusCode = 422;
+            throw sizeErr;
+          }
+
+          const quotaBytes = contextService.getQuotaBytesForContext(req.userContext);
+          const otherReserved = quotaReservationService
+            ? quotaReservationService.getReservedBytes(scopeKey, { excludeReservationId: cleanObjectKey })
+            : 0;
+          assertWithinQuota(hashIndex, quotaBytes, size, otherReserved);
+        } catch (verifyErr) {
+          // Immediately delete rejected/over-quota/checksum-failed S3 objects so unindexed files never occupy paid MEGA S4 storage
+          if (verifyErr.statusCode === 422 || verifyErr.statusCode === 507) {
+            await deleteS3Object({ s3Config: config.s3, objectKey: cleanObjectKey }).catch((delErr) => {
+              console.warn(`[S3ConfirmCleanup] Failed to delete rejected object ${cleanObjectKey}:`, delErr.message);
+            });
+            if (pendingS3UploadStore) {
+              await pendingS3UploadStore.remove(cleanObjectKey).catch(() => {});
+            }
+          }
+          if (quotaReservationService) {
+            quotaReservationService.release(scopeKey, cleanObjectKey);
+          }
+          throw verifyErr;
+        }
 
         const { dateFolder, takenAt } = resolveCaptureDate({
           photoDate,
@@ -442,6 +540,13 @@ function createUploadController({ config, contextService, proxyQueue = null, chu
           takenAt: takenAt || null,
           uploadedAt: new Date().toISOString(),
         });
+
+        if (pendingS3UploadStore) {
+          await pendingS3UploadStore.remove(cleanObjectKey).catch(() => {});
+        }
+        if (quotaReservationService) {
+          quotaReservationService.release(scopeKey, cleanObjectKey);
+        }
 
         const proxyQueued = maybeEnqueueAutoProxy({
           req,
@@ -479,6 +584,7 @@ function createUploadController({ config, contextService, proxyQueue = null, chu
           checksumVerified: false,
           canReplaceWithProxy: false,
           error: err.message,
+          ...(err.upgradeRequired ? { upgradeRequired: true } : {}),
           ...(err.storage ? { storage: err.storage } : {}),
         });
       }

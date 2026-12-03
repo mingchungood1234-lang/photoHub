@@ -9,7 +9,7 @@
 
 const fsp = require('fs/promises');
 const path = require('path');
-const { isS3Configured, isPrimaryS3Backend, deleteObjectFromS3 } = require('../services/s3Service');
+const { isS3Configured, isPrimaryS3Backend, deleteS3ObjectsBatch } = require('../services/s3Service');
 const { buildClearSessionCookieHeaders, isHttpsRequest } = require('../services/sessionStoreService');
 const { logger } = require('../services/loggerService');
 
@@ -74,36 +74,46 @@ function createAccountController({
         let deletedPhotos = 0;
         let deletedS3Objects = 0;
 
-        // 1. Delete all indexed originals & proxies (disk and/or S3)
+        // 1. Delete all indexed originals & proxies (disk and/or rate-safe batched S3)
         if (hashIndex) {
           const allRecords = Array.from(hashIndex.records.values());
           const seenPaths = new Set();
+          const s3KeysToDelete = [];
+          const s3Active = isS3Configured(config.s3);
           for (const rec of allRecords) {
             if (!rec || !rec.relativePath || seenPaths.has(rec.relativePath)) continue;
             seenPaths.add(rec.relativePath);
             deletedPhotos += 1;
-            if (rec.storageType === 's3' && isS3Configured(config.s3)) {
-              await deleteObjectFromS3(config.s3, rec.relativePath).catch(() => {});
-              deletedS3Objects += 1;
+            if (rec.storageType === 's3' && s3Active) {
+              s3KeysToDelete.push(rec.relativePath);
             } else if (storageDir) {
               await fsp.rm(path.join(storageDir, rec.relativePath), { force: true }).catch(() => {});
             }
-            if (rec.proxyPath) {
-              if (rec.proxyStorageType === 's3' && isS3Configured(config.s3)) {
-                await deleteObjectFromS3(config.s3, rec.proxyPath).catch(() => {});
-                deletedS3Objects += 1;
+            const proxyRel = rec.proxyRelativePath || rec.proxyPath;
+            if (proxyRel) {
+              if (rec.proxyStorageType === 's3' && s3Active) {
+                s3KeysToDelete.push(proxyRel);
               } else if (storageDir) {
-                await fsp.rm(path.join(storageDir, rec.proxyPath), { force: true }).catch(() => {});
+                await fsp.rm(path.join(storageDir, proxyRel), { force: true }).catch(() => {});
               }
             }
-            if (rec.videoProxyPath) {
-              if (rec.videoProxyStorageType === 's3' && isS3Configured(config.s3)) {
-                await deleteObjectFromS3(config.s3, rec.videoProxyPath).catch(() => {});
-                deletedS3Objects += 1;
+            const videoProxyRel = rec.videoProxyRelativePath || rec.videoProxyPath;
+            if (videoProxyRel) {
+              if (rec.videoProxyStorageType === 's3' && s3Active) {
+                s3KeysToDelete.push(videoProxyRel);
               } else if (storageDir) {
-                await fsp.rm(path.join(storageDir, rec.videoProxyPath), { force: true }).catch(() => {});
+                await fsp.rm(path.join(storageDir, videoProxyRel), { force: true }).catch(() => {});
               }
             }
+          }
+          if (s3KeysToDelete.length > 0 && s3Active) {
+            const batchRes = await deleteS3ObjectsBatch({
+              s3Config: config.s3,
+              objectKeys: s3KeysToDelete,
+              batchSize: 100,
+              concurrency: 4,
+            });
+            deletedS3Objects += batchRes.deletedCount;
           }
           hashIndex.records.clear();
           hashIndex.proxyToMaster.clear();
