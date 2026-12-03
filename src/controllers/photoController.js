@@ -1255,6 +1255,7 @@ function createPhotoController({ config }) {
           favoriteCount: counts.favoriteCount,
           trashCount: counts.trashCount,
           photo: hashIndex.formatMasterSummary(updated, req.params.hash),
+          storage: hashIndex.getStorageUsage(),
         });
       } catch (err) {
         return res.status(500).json({
@@ -1298,6 +1299,7 @@ function createPhotoController({ config }) {
           trashCount: counts.trashCount,
           photos: updated,
           missing,
+          storage: hashIndex.getStorageUsage(),
         });
       } catch (err) {
         return res.status(err.statusCode || 500).json({

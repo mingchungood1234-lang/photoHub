@@ -65,10 +65,11 @@ function extractDateFromFilename(fileName) {
     const mm = Number(dtMatch[5]);
     const ss = Number(dtMatch[6]);
     if (isValidYmd(y, mo, d) && hh <= 23 && mm <= 59 && ss <= 59) {
-      const dt = new Date(y, mo - 1, d, hh, mm, ss);
+      // Filename timestamps have no timezone offset; keep the exact wall-clock `day`
+      // without fabricating a UTC `takenAt` that could shift to tomorrow in UTC+8.
       return {
         day: formatYmd(y, mo, d),
-        takenAt: Number.isNaN(dt.getTime()) ? null : dt.toISOString(),
+        takenAt: null,
       };
     }
   }
@@ -1379,6 +1380,7 @@ class HashIndex {
       proxiedItemCount,
       proxiedOriginalsBytes,
       proxiedBytes,
+      spaceSavedBytes: estimatedSpaceSavedBytes,
       estimatedSpaceSavedBytes,
     };
     return { ...this._cachedStorageUsage };

@@ -606,11 +606,17 @@ fun CompressScreen(
                                 value = backedUpCount?.toString() ?: "—",
                                 modifier = Modifier.weight(1f)
                             )
-                            val savedTotal = com.photohub.compressor.sync.SpaceSavedCalculator.resolveDisplaySavedBytes(
-                                reconciledLocalBytes = reconciledLocalSavedBytes,
-                                serverEstimatedSavedBytes = settingsState.serverStorage?.estimatedSpaceSavedBytes,
-                                stagedSavedBytes = bgState.stagedSavedBytes
-                            )
+                            val rememberedServerSaved = settingsState.effectiveSpaceSavedBytes
+                            val savedTotal = when {
+                                settingsState.serverStorage?.authoritativeSpaceSavedBytes != null ->
+                                    settingsState.serverStorage!!.authoritativeSpaceSavedBytes!!.coerceAtLeast(0L)
+                                rememberedServerSaved > 0L -> rememberedServerSaved
+                                else -> com.photohub.compressor.sync.SpaceSavedCalculator.resolveDisplaySavedBytes(
+                                    reconciledLocalBytes = reconciledLocalSavedBytes,
+                                    serverEstimatedSavedBytes = null,
+                                    stagedSavedBytes = bgState.stagedSavedBytes
+                                )
+                            }
                             BackupMetricItem(
                                 label = "Space Saved",
                                 value = if (savedTotal > 0L) Formatter.formatFileSize(context, savedTotal) else "0 B",

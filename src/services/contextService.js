@@ -311,6 +311,7 @@ function createContextService(config, { userDirectory = null } = {}) {
       proxiedItemCount: usage.proxiedItemCount || 0,
       proxiedOriginalsBytes: usage.proxiedOriginalsBytes || 0,
       proxiedBytes: usage.proxiedBytes || 0,
+      spaceSavedBytes: usage.spaceSavedBytes || usage.estimatedSpaceSavedBytes || 0,
       estimatedSpaceSavedBytes: usage.estimatedSpaceSavedBytes || 0,
       quotaBytes: quotaBytes > 0 ? quotaBytes : null,
       remainingBytes,

@@ -142,7 +142,8 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
     private let defaults = UserDefaults.standard
     private let isoFormatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime]
+        f.formatOptions = [.withInternetDateTime, .withTimeZone]
+        f.timeZone = TimeZone.current
         return f
     }()
 
@@ -728,7 +729,7 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
             let previewFmt = job.isVideo ? "jpeg" : format.rawValue
             let videoURL = job.isVideo ? proxy.fileURL : nil
 
-            try? await apiClient.registerProxy(
+            let updatedStorage = try? await apiClient.registerProxy(
                 masterHash: job.masterSha256,
                 proxyHash: proxy.sha256,
                 assetId: job.assetId,
@@ -737,6 +738,12 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
                 videoProxyURL: videoURL,
                 deviceProxySize: job.keepLocalProxyInPhotos ? proxy.sizeBytes : nil
             )
+            if updatedStorage == nil && !isBackupOnlyMode {
+                let delta = max(0, job.masterBytes - (job.keepLocalProxyInPhotos ? proxy.sizeBytes : 0))
+                await MainActor.run {
+                    settings.addIncrementalSpaceSavedBytes(delta)
+                }
+            }
 
             if let previewURL {
                 LocalProxyStore.shared.copyPreviewFile(from: previewURL, forHash: job.masterSha256)

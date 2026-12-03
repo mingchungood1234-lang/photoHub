@@ -139,7 +139,12 @@ struct ServerStorageInfo: Codable, Equatable, Sendable {
     let proxiedItemCount: Int?
     let proxiedOriginalsBytes: Int64?
     let proxiedBytes: Int64?
+    let spaceSavedBytes: Int64?
     let estimatedSpaceSavedBytes: Int64?
+
+    var authoritativeSpaceSavedBytes: Int64? {
+        spaceSavedBytes ?? estimatedSpaceSavedBytes
+    }
 
     init(
         usedBytes: Int64,
@@ -153,6 +158,7 @@ struct ServerStorageInfo: Codable, Equatable, Sendable {
         proxiedItemCount: Int? = nil,
         proxiedOriginalsBytes: Int64? = nil,
         proxiedBytes: Int64? = nil,
+        spaceSavedBytes: Int64? = nil,
         estimatedSpaceSavedBytes: Int64? = nil
     ) {
         self.usedBytes = usedBytes
@@ -166,6 +172,7 @@ struct ServerStorageInfo: Codable, Equatable, Sendable {
         self.proxiedItemCount = proxiedItemCount
         self.proxiedOriginalsBytes = proxiedOriginalsBytes
         self.proxiedBytes = proxiedBytes
+        self.spaceSavedBytes = spaceSavedBytes
         self.estimatedSpaceSavedBytes = estimatedSpaceSavedBytes
     }
 
@@ -230,6 +237,8 @@ final class AppSettings: ObservableObject {
     @AppStorage("notifyWhenBackgroundUploadFinishes") var notifyWhenBackgroundUploadFinishes: Bool = true
     @AppStorage("morningReminderHour") var morningReminderHour: Int = 8
     @AppStorage("candidateSortMode") var candidateSortModeRaw: String = CandidateSortMode.largestVideosFirst.rawValue
+    @AppStorage("cachedServerSpaceSavedBytes") var cachedServerSpaceSavedBytes: Int64 = 0
+    @AppStorage("cachedServerProxiedCount") var cachedServerProxiedCount: Int = 0
 
     @Published private(set) var authToken: String
     @Published private(set) var assignedServerURLString: String
@@ -290,10 +299,35 @@ final class AppSettings: ObservableObject {
         }
     }
 
+    var effectiveSpaceSavedBytes: Int64 {
+        if let serverBytes = serverStorage?.authoritativeSpaceSavedBytes {
+            return max(0, serverBytes)
+        }
+        return max(0, cachedServerSpaceSavedBytes)
+    }
+
+    @MainActor
+    func applyServerStorage(_ storage: ServerStorageInfo) {
+        serverStorage = storage
+        if let saved = storage.authoritativeSpaceSavedBytes {
+            cachedServerSpaceSavedBytes = max(0, saved)
+        }
+        if let count = storage.proxiedItemCount {
+            cachedServerProxiedCount = max(0, count)
+        }
+    }
+
+    @MainActor
+    func addIncrementalSpaceSavedBytes(_ deltaBytes: Int64) {
+        guard deltaBytes > 0 else { return }
+        cachedServerSpaceSavedBytes = max(0, cachedServerSpaceSavedBytes) + deltaBytes
+        cachedServerProxiedCount = max(0, cachedServerProxiedCount) + 1
+    }
+
     @MainActor
     func applyServerCapabilities(storage: ServerStorageInfo?, s3Enabled: Bool?) {
         if let storage {
-            serverStorage = storage
+            applyServerStorage(storage)
         }
         if let s3Enabled {
             serverS3Enabled = s3Enabled
@@ -382,6 +416,8 @@ final class AppSettings: ObservableObject {
         if !cleanServer.isEmpty && cleanServer != assignedServerURLString {
             KeychainStore.set(cleanServer, forKey: SessionKeys.assignedServerURL)
             assignedServerURLString = cleanServer
+            cachedServerSpaceSavedBytes = 0
+            cachedServerProxiedCount = 0
         }
         if let nodeId, !nodeId.isEmpty, nodeId != assignedNodeId {
             KeychainStore.set(nodeId, forKey: SessionKeys.assignedNodeId)
@@ -390,10 +426,14 @@ final class AppSettings: ObservableObject {
         if let folderName, folderName != userFolder {
             KeychainStore.set(folderName, forKey: SessionKeys.userFolder)
             userFolder = folderName
+            cachedServerSpaceSavedBytes = 0
+            cachedServerProxiedCount = 0
         }
         if let email, !email.isEmpty, email != userEmail {
             KeychainStore.set(email, forKey: SessionKeys.userEmail)
             userEmail = email
+            cachedServerSpaceSavedBytes = 0
+            cachedServerProxiedCount = 0
         }
         if let name, !name.isEmpty, name != userName {
             KeychainStore.set(name, forKey: SessionKeys.userName)
@@ -411,6 +451,8 @@ final class AppSettings: ObservableObject {
         userName = ""
         userFolder = ""
         serverStorage = nil
+        cachedServerSpaceSavedBytes = 0
+        cachedServerProxiedCount = 0
     }
 
     private static func normalizeURL(_ raw: String, defaultScheme: String = "https") -> URL? {

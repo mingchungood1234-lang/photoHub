@@ -217,7 +217,19 @@ function formatYmd(y, m, d) {
   return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
 }
 
-function parseExifDateString(str) {
+function normalizeTzOffset(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (/^Z$/i.test(s)) return 'Z';
+  const m = s.match(/^([+-])(\d{2}):?(\d{2})$/);
+  if (!m) return '';
+  const hh = Number(m[2]);
+  const mm = Number(m[3]);
+  if (hh > 14 || mm > 59) return '';
+  return `${m[1]}${m[2]}:${m[3]}`;
+}
+
+function parseExifDateString(str, offsetStr = null) {
   const isoStr = String(str || '').trim();
   const m = isoStr.match(
     /^(\d{4})[:-](\d{2})[:-](\d{2})[T\s](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?/i
@@ -231,32 +243,28 @@ function parseExifDateString(str) {
   const ss = Number(m[6]);
   if (!isValidYmd(y, mo, d) || hh > 23 || mm > 59 || ss > 59) return null;
 
-  let dt = null;
-  const tzRaw = m[7] || '';
-  if (tzRaw) {
-    const tzNorm = /^[+-]\d{4}$/.test(tzRaw)
-      ? `${tzRaw.slice(0, 3)}:${tzRaw.slice(3)}`
-      : tzRaw.toUpperCase();
-    const normalizedIso = `${formatYmd(y, mo, d)}T${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}${tzNorm}`;
-    const parsedIso = new Date(normalizedIso);
+  const day = formatYmd(y, mo, d);
+  const timePart = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
+  const tzNorm = normalizeTzOffset(m[7] || offsetStr);
+
+  if (tzNorm) {
+    const parsedIso = new Date(`${day}T${timePart}${tzNorm}`);
     if (!Number.isNaN(parsedIso.getTime())) {
-      dt = parsedIso;
-    }
-  } else if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(isoStr)) {
-    const parsedIso = new Date(isoStr);
-    if (!Number.isNaN(parsedIso.getTime())) {
-      dt = parsedIso;
+      return {
+        // Always preserve the wall-clock calendar date from EXIF/QuickTime so a UTC server
+        // never shifts a local capture timestamp (e.g. 2026-08-15T00:30:00+08:00) by 1 day.
+        day,
+        takenAt: parsedIso.toISOString(),
+      };
     }
   }
-  if (!dt) {
-    dt = new Date(y, mo - 1, d, hh, mm, ss);
-  }
-  if (Number.isNaN(dt.getTime())) return null;
+
+  // No timezone offset present in EXIF: keep the camera's exact wall-clock `day` and
+  // anchor `takenAt` at 12:00:00Z on that calendar day so it stays valid ISO-8601
+  // without ever shifting across midnight into tomorrow/yesterday on UTC+8..UTC-11 devices.
   return {
-    // Always preserve the wall-clock calendar date from EXIF/QuickTime so a UTC server
-    // never shifts a local capture timestamp (e.g. 2026-08-15T00:30:00+08:00) by 1 day.
-    day: formatYmd(y, mo, d),
-    takenAt: dt.toISOString(),
+    day,
+    takenAt: new Date(Date.UTC(y, mo - 1, d, 12, 0, 0)).toISOString(),
   };
 }
 
@@ -465,16 +473,27 @@ function parseTiffExifFromBuffer(buf, tiffStart = 0, limitEnd = buf.length) {
   const cameraModel = combineCameraMakeModel(make, model);
 
   let parsedDate = null;
+  let offsetDateTime = null;
   if (ifd0.has(0x8769)) {
     const exifPtr = readU32(ifd0.get(0x8769).valueOff);
     const exifIfd = scanIfd(exifPtr);
-    const rawOrig =
-      readAsciiTag(exifIfd.get(0x9003), 19) ||
-      readAsciiTag(exifIfd.get(0x9004), 19);
-    parsedDate = parseExifDateString(rawOrig);
+    const offsetOrig = readAsciiTag(exifIfd.get(0x9011), 3);
+    const offsetDig = readAsciiTag(exifIfd.get(0x9012), 3);
+    offsetDateTime = readAsciiTag(exifIfd.get(0x9010), 3);
+
+    const rawOrig = readAsciiTag(exifIfd.get(0x9003), 19);
+    if (rawOrig) {
+      parsedDate = parseExifDateString(rawOrig, offsetOrig || offsetDig || offsetDateTime);
+    }
+    if (!parsedDate) {
+      const rawDig = readAsciiTag(exifIfd.get(0x9004), 19);
+      if (rawDig) {
+        parsedDate = parseExifDateString(rawDig, offsetDig || offsetOrig || offsetDateTime);
+      }
+    }
   }
   if (!parsedDate) {
-    parsedDate = parseExifDateString(readAsciiTag(ifd0.get(0x0132), 19));
+    parsedDate = parseExifDateString(readAsciiTag(ifd0.get(0x0132), 19), offsetDateTime);
   }
 
   let gpsLat = null;
@@ -1286,6 +1305,7 @@ async function readMediaExifMetadata(fullPath) {
 
 module.exports = {
   EXIF_SCHEMA_VERSION,
+  parseExifDateString,
   parseTiffExifFromBuffer,
   parseJpegExifFromBuffer,
   parseMediaExifFromBuffer,

@@ -232,6 +232,7 @@ function createProxyController({ config }) {
           proxyStorageType: updated.proxyStorageType || 'disk',
           videoProxyStorageType: updated.videoProxyStorageType || null,
           savedPath: updated.relativePath,
+          storage: hashIndex.getStorageUsage(),
         });
       } catch (err) {
         return res.status(err.statusCode || 500).json({

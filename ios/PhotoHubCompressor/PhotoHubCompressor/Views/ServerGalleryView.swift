@@ -2248,25 +2248,14 @@ private enum ServerTimelineBuilder {
         }
         guard !filtered.isEmpty else { return .empty }
 
-        let paired = filtered.map { ($0, $0.parsedCreationDate) }.sorted { lhs, rhs in
-            switch (lhs.1, rhs.1) {
-            case let (ld?, rd?):
-                if ld != rd { return ld > rd }
-            case (.some, .none):
-                return true
-            case (.none, .some):
-                return false
-            case (.none, .none):
-                break
-            }
-            if lhs.0.originalName != rhs.0.originalName {
-                return lhs.0.originalName > rhs.0.originalName
-            }
-            return lhs.0.hash > rhs.0.hash
-        }
-
         let calendar = Calendar.current
-        let currentYear = calendar.component(.year, from: Date())
+        let now = Date()
+        let currentYear = calendar.component(.year, from: now)
+        let todayComps = calendar.dateComponents([.year, .month, .day], from: now)
+        let todayKey = String(format: "%04d-%02d-%02d", todayComps.year ?? currentYear, todayComps.month ?? 1, todayComps.day ?? 1)
+        let yesterdayDate = calendar.date(byAdding: .day, value: -1, to: now) ?? now.addingTimeInterval(-86400)
+        let yestComps = calendar.dateComponents([.year, .month, .day], from: yesterdayDate)
+        let yesterdayKey = String(format: "%04d-%02d-%02d", yestComps.year ?? currentYear, yestComps.month ?? 1, yestComps.day ?? 1)
 
         struct TempBucket {
             let key: String
@@ -2277,40 +2266,42 @@ private enum ServerTimelineBuilder {
             var photos: [ServerPhoto]
         }
 
-        var buckets: [TempBucket] = []
+        var bucketByKey: [String: TempBucket] = [:]
 
-        for (photo, date) in paired {
+        for photo in filtered {
+            let dayKey = photo.canonicalDayKey
+            let localDate = photo.canonicalLocalDayDate
+
             let key: String
             let year: Int?
             let yearLabel: String
             let title: String
             let scrubLabel: String
 
-            if let date {
-                let comps = calendar.dateComponents([.year, .month, .day], from: date)
-                let y = comps.year ?? currentYear
-                let m = comps.month ?? 1
-                let d = comps.day ?? 1
+            if let dayKey, let localDate {
+                let parts = dayKey.split(separator: "-")
+                let y = parts.count >= 1 ? (Int(parts[0]) ?? currentYear) : currentYear
+                let m = parts.count >= 2 ? (Int(parts[1]) ?? 1) : 1
                 year = y
                 yearLabel = String(y)
 
                 switch grouping {
                 case .day:
-                    key = String(format: "%04d-%02d-%02d", y, m, d)
-                    if calendar.isDateInToday(date) {
+                    key = dayKey
+                    if dayKey == todayKey {
                         title = "Today"
-                    } else if calendar.isDateInYesterday(date) {
+                    } else if dayKey == yesterdayKey {
                         title = "Yesterday"
                     } else if y == currentYear {
-                        title = sameYearDayFormatter.string(from: date)
+                        title = sameYearDayFormatter.string(from: localDate)
                     } else {
-                        title = otherYearDayFormatter.string(from: date)
+                        title = otherYearDayFormatter.string(from: localDate)
                     }
-                    scrubLabel = otherYearDayFormatter.string(from: date)
+                    scrubLabel = otherYearDayFormatter.string(from: localDate)
                 case .month:
                     key = String(format: "%04d-%02d", y, m)
-                    title = monthYearFormatter.string(from: date)
-                    scrubLabel = scrubMonthYearFormatter.string(from: date)
+                    title = monthYearFormatter.string(from: localDate)
+                    scrubLabel = scrubMonthYearFormatter.string(from: localDate)
                 case .year:
                     key = String(y)
                     title = String(y)
@@ -2324,21 +2315,48 @@ private enum ServerTimelineBuilder {
                 scrubLabel = "Undated"
             }
 
-            if let lastIdx = buckets.indices.last, buckets[lastIdx].key == key {
-                buckets[lastIdx].photos.append(photo)
+            if var existing = bucketByKey[key] {
+                existing.photos.append(photo)
+                bucketByKey[key] = existing
             } else {
-                buckets.append(
-                    TempBucket(
-                        key: key,
-                        year: year,
-                        yearLabel: yearLabel,
-                        title: title,
-                        scrubLabel: scrubLabel,
-                        photos: [photo]
-                    )
+                bucketByKey[key] = TempBucket(
+                    key: key,
+                    year: year,
+                    yearLabel: yearLabel,
+                    title: title,
+                    scrubLabel: scrubLabel,
+                    photos: [photo]
                 )
             }
         }
+
+        let buckets: [TempBucket] = bucketByKey.values
+            .sorted { lhs, rhs in
+                if lhs.key == "undated" && rhs.key == "undated" { return false }
+                if lhs.key == "undated" { return false }
+                if rhs.key == "undated" { return true }
+                return lhs.key > rhs.key
+            }
+            .map { bucket in
+                var sortedBucket = bucket
+                sortedBucket.photos.sort { lhs, rhs in
+                    switch (lhs.intraDaySortDate, rhs.intraDaySortDate) {
+                    case let (ld?, rd?):
+                        if ld != rd { return ld > rd }
+                    case (.some, .none):
+                        return true
+                    case (.none, .some):
+                        return false
+                    case (.none, .none):
+                        break
+                    }
+                    if lhs.originalName != rhs.originalName {
+                        return lhs.originalName > rhs.originalName
+                    }
+                    return lhs.hash > rhs.hash
+                }
+                return sortedBucket
+            }
 
         var sections: [ServerTimelineSection] = []
         sections.reserveCapacity(buckets.count)
@@ -3729,8 +3747,10 @@ private struct PhotoInfoDetailSheet: View {
     }()
 
     private var takenText: String {
-        photo.parsedCreationDate.map { Self.infoDateFormatter.string(from: $0) }
-            ?? (photo.photoDate.isEmpty ? "Undated" : photo.photoDate)
+        if let safeDate = photo.safeDetailDisplayDate {
+            return Self.infoDateFormatter.string(from: safeDate)
+        }
+        return photo.photoDate.isEmpty ? "Undated" : photo.photoDate
     }
 
     var body: some View {

@@ -116,10 +116,58 @@ struct ServerPhoto: Codable, Identifiable, Hashable, Sendable {
         (hasProxy != true) || (hasPreview == false)
     }
 
+    /// Canonical `YYYY-MM-DD` calendar day key: strictly prefers `photoDate`, then `savedPath` date folder,
+    /// and falls back to local calendar day from `takenAt` / `uploadedAt` only if `photoDate` is absent.
+    var canonicalDayKey: String? {
+        let trimmedPhotoDate = photoDate.trimmingCharacters(in: .whitespacesAndNewlines)
+        if Self.isValidYmdString(trimmedPhotoDate) {
+            return trimmedPhotoDate
+        }
+        if let pathDay = Self.parseDayKeyFromSavedPath(savedPath) {
+            return pathDay
+        }
+        if let fallbackDate = Self.parseDate(takenAt) ?? Self.parseDate(uploadedAt) {
+            let comps = Calendar.current.dateComponents([.year, .month, .day], from: fallbackDate)
+            if let y = comps.year, let m = comps.month, let d = comps.day {
+                return String(format: "%04d-%02d-%02d", y, m, d)
+            }
+        }
+        return nil
+    }
+
+    /// Local-calendar noon `Date` representing `canonicalDayKey` (never shifted by UTC).
+    var canonicalLocalDayDate: Date? {
+        guard let key = canonicalDayKey else { return nil }
+        return Self.parseLocalNoonDate(fromYmd: key)
+    }
+
+    /// Timestamp used for intra-day chronological sorting (`takenAt` -> `uploadedAt` -> `canonicalLocalDayDate`).
+    var intraDaySortDate: Date? {
+        Self.parseDate(takenAt) ?? Self.parseDate(uploadedAt) ?? canonicalLocalDayDate
+    }
+
+    /// Safe detail display date: returns exact `takenAt` when its local day agrees with `photoDate`
+    /// (or when `photoDate` is absent); returns `nil` when a legacy pre-fix `takenAt` disagrees by a TZ shift
+    /// so the UI displays `photoDate` cleanly instead of tomorrow's date.
+    var safeDetailDisplayDate: Date? {
+        guard let exact = Self.parseDate(takenAt) else {
+            return Self.parseDate(uploadedAt) ?? canonicalLocalDayDate
+        }
+        if let dayKey = canonicalDayKey {
+            let comps = Calendar.current.dateComponents([.year, .month, .day], from: exact)
+            if let y = comps.year, let m = comps.month, let d = comps.day {
+                let exactDayKey = String(format: "%04d-%02d-%02d", y, m, d)
+                if exactDayKey != dayKey {
+                    return nil
+                }
+            }
+        }
+        return exact
+    }
+
     var parsedCreationDate: Date? {
-        Self.parseDate(takenAt)
-            ?? Self.parseDate(photoDate)
-            ?? Self.parseDayFromSavedPath(savedPath)
+        canonicalLocalDayDate
+            ?? Self.parseDate(takenAt)
             ?? Self.parseDate(uploadedAt)
     }
 
@@ -140,11 +188,45 @@ struct ServerPhoto: Codable, Identifiable, Hashable, Sendable {
     private static let dayOnlyFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone.current
         f.dateFormat = "yyyy-MM-dd"
         return f
     }()
 
-    private static func parseDayFromSavedPath(_ savedPath: String) -> Date? {
+    private static func isValidYmdString(_ str: String) -> Bool {
+        guard str.count == 10 else { return false }
+        let parts = str.split(separator: "-")
+        guard parts.count == 3,
+              let y = Int(parts[0]),
+              let m = Int(parts[1]),
+              let d = Int(parts[2]),
+              (1970...2100).contains(y),
+              (1...12).contains(m),
+              (1...31).contains(d) else {
+            return false
+        }
+        return true
+    }
+
+    private static func parseLocalNoonDate(fromYmd ymd: String) -> Date? {
+        let parts = ymd.split(separator: "-")
+        guard parts.count == 3,
+              let y = Int(parts[0]),
+              let m = Int(parts[1]),
+              let d = Int(parts[2]) else {
+            return nil
+        }
+        var comps = DateComponents()
+        comps.year = y
+        comps.month = m
+        comps.day = d
+        comps.hour = 12
+        comps.minute = 0
+        comps.second = 0
+        return Calendar.current.date(from: comps)
+    }
+
+    private static func parseDayKeyFromSavedPath(_ savedPath: String) -> String? {
         guard let regex = pathDayRegex else { return nil }
         let norm = savedPath.replacingOccurrences(of: "\\", with: "/")
         let nsRange = NSRange(norm.startIndex..<norm.endIndex, in: norm)
@@ -155,7 +237,8 @@ struct ServerPhoto: Codable, Identifiable, Hashable, Sendable {
               let rD = Range(match.range(at: 3), in: norm) else {
             return nil
         }
-        return parseDate("\(norm[rY])-\(norm[rM])-\(norm[rD])")
+        let candidate = "\(norm[rY])-\(norm[rM])-\(norm[rD])"
+        return isValidYmdString(candidate) ? candidate : nil
     }
 
     private static func parseDate(_ raw: String?) -> Date? {
@@ -541,7 +624,8 @@ final class PhotoHubAPIClient {
     private let settings: AppSettings
     private let isoFormatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime]
+        f.formatOptions = [.withInternetDateTime, .withTimeZone]
+        f.timeZone = TimeZone.current
         return f
     }()
 
@@ -3060,6 +3144,12 @@ final class PhotoHubAPIClient {
         return confirmed
     }
 
+    private struct RegisterProxyResponse: Decodable {
+        let success: Bool?
+        let storage: ServerStorageInfo?
+    }
+
+    @discardableResult
     func registerProxy(
         masterHash: String,
         proxyHash: String,
@@ -3068,7 +3158,7 @@ final class PhotoHubAPIClient {
         proxyFormat: String = "heic",
         videoProxyURL: URL? = nil,
         deviceProxySize: Int64? = nil
-    ) async throws {
+    ) async throws -> ServerStorageInfo? {
         let url = try makeURL("/api/proxy/register")
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -3107,6 +3197,8 @@ final class PhotoHubAPIClient {
         let (data, response) = try await pooledSession.data(for: request)
         try validateHTTP(response: response, data: data)
 
+        var updatedStorage = (try? JSONDecoder().decode(RegisterProxyResponse.self, from: data))?.storage
+
         // Stream raw binary MP4 proxy from disk directly (avoids ~33% base64 JSON bloat & 25MB limit).
         if let videoProxyURL {
             do {
@@ -3127,9 +3219,19 @@ final class PhotoHubAPIClient {
                     request.httpBody = try JSONSerialization.data(withJSONObject: payload)
                     let (fallbackData, fallbackResp) = try await pooledSession.data(for: request)
                     try validateHTTP(response: fallbackResp, data: fallbackData)
+                    if let fallbackStorage = (try? JSONDecoder().decode(RegisterProxyResponse.self, from: fallbackData))?.storage {
+                        updatedStorage = fallbackStorage
+                    }
                 }
             }
         }
+
+        if let updatedStorage {
+            await MainActor.run {
+                settings.applyServerStorage(updatedStorage)
+            }
+        }
+        return updatedStorage
     }
 
     private func uploadVideoProxyBinary(

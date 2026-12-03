@@ -6843,5 +6843,161 @@ test('64) Space Saved accounting: deviceProxySize persistence, protected/trashed
   assert.equal(whoamiRes.status, 200);
   const whoami = await whoamiRes.json();
   assert.equal(whoami.storage.estimatedSpaceSavedBytes, 8800);
+  assert.equal(whoami.storage.spaceSavedBytes, 8800);
   assert.equal(whoami.storage.proxiedItemCount, 2);
+});
+
+test('65) EXIF OffsetTimeOriginal (+08:00), TZ-safe parseDateFolder, and live storage.spaceSavedBytes across register/trash/restore/delete/protect', async (t) => {
+  const { parseTiffExifFromBuffer, parseExifDateString } = require('../src/services/exifGeoService');
+  const { parseDateFolder } = require('../src/services/storageService');
+
+  // 1. Build a minimal little-endian TIFF buffer with IFD0 -> ExifIFD containing
+  //    DateTimeOriginal (0x9003 = "2026:12:03 17:30:00") and OffsetTimeOriginal (0x9011 = "+08:00")
+  const buildTiffWithExifOffset = (dateStr, offsetStr) => {
+    const dtBytes = Buffer.from(`${dateStr}\0`, 'ascii');
+    const offBytes = Buffer.from(`${offsetStr}\0`, 'ascii');
+    const buf = Buffer.alloc(256, 0);
+    // TIFF header: II, 42, IFD0 at offset 8
+    buf.write('II', 0, 'ascii');
+    buf.writeUInt16LE(42, 2);
+    buf.writeUInt32LE(8, 4);
+    // IFD0 at 8: 1 entry (0x8769 ExifIFD pointer -> 32)
+    buf.writeUInt16LE(1, 8);
+    buf.writeUInt16LE(0x8769, 10);
+    buf.writeUInt16LE(4, 12); // LONG
+    buf.writeUInt32LE(1, 14);
+    buf.writeUInt32LE(32, 18);
+    buf.writeUInt32LE(0, 22);
+    // ExifIFD at 32: 2 entries (0x9003 DateTimeOriginal -> 96, 0x9011 OffsetTimeOriginal -> 128)
+    buf.writeUInt16LE(2, 32);
+    buf.writeUInt16LE(0x9003, 34);
+    buf.writeUInt16LE(2, 36); // ASCII
+    buf.writeUInt32LE(dtBytes.length, 38);
+    buf.writeUInt32LE(96, 42);
+    buf.writeUInt16LE(0x9011, 46);
+    buf.writeUInt16LE(2, 48); // ASCII
+    buf.writeUInt32LE(offBytes.length, 50);
+    buf.writeUInt32LE(128, 54);
+    buf.writeUInt32LE(0, 58);
+    dtBytes.copy(buf, 96);
+    offBytes.copy(buf, 128);
+    return buf;
+  };
+
+  const tiffBuf = buildTiffWithExifOffset('2026:12:03 17:30:00', '+08:00');
+  const exif = parseTiffExifFromBuffer(tiffBuf, 0, tiffBuf.length);
+  assert.ok(exif);
+  assert.equal(exif.day, '2026-12-03');
+  assert.equal(exif.takenAt, '2026-12-03T09:30:00.000Z');
+
+  // Timezone-less EXIF keeps wall-clock day and noon-UTC anchor so it never shifts to tomorrow in UTC+8
+  const noTz = parseExifDateString('2026:12:03 17:30:00');
+  assert.equal(noTz.day, '2026-12-03');
+  assert.equal(noTz.takenAt, '2026-12-03T12:00:00.000Z');
+
+  // 2. parseDateFolder preserves local calendar date for +08:00 afternoon & post-midnight timestamps
+  const pAfternoon = parseDateFolder('2026-12-03T17:30:00+08:00');
+  assert.equal(pAfternoon.dateFolder, '2026-12-03');
+  assert.equal(pAfternoon.year, '2026');
+  assert.equal(pAfternoon.takenAt, '2026-12-03T09:30:00.000Z');
+
+  const pMidnight = parseDateFolder('2026-12-03T00:30:00+08:00');
+  assert.equal(pMidnight.dateFolder, '2026-12-03');
+  assert.equal(pMidnight.year, '2026');
+
+  // 3. Server-authoritative storage.spaceSavedBytes across register -> protect -> unprotect -> trash -> restore -> delete
+  const ctx = await startTestServer({ apiKey: 'test-key-65', rateLimitEnabled: false });
+  t.after(() => ctx.cleanup());
+  const headers = { 'X-API-Key': 'test-key-65' };
+
+  const upload = async (name, size, fill) => {
+    const buf = Buffer.alloc(size, fill);
+    const res = await ctx.request('/api/upload', {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'image/jpeg', 'X-File-Name': name },
+      body: buf,
+    });
+    assert.equal(res.status, 200);
+    return (await res.json()).serverSha256;
+  };
+
+  const h1 = await upload('A_10K.JPG', 10000, 0x51);
+  const h2 = await upload('B_2K_CLAMP.JPG', 2000, 0x52);
+
+  // Register proxy for h1 (10000 - 1500 = 8500) -> response includes updated storage.spaceSavedBytes
+  const reg1 = await ctx.request('/api/proxy/register', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      masterHash: h1,
+      proxyHash: '1'.repeat(64),
+      assetId: 'asset-1',
+      deviceProxySize: 1500,
+    }),
+  });
+  assert.equal(reg1.status, 200);
+  const reg1Body = await reg1.json();
+  assert.equal(reg1Body.storage.spaceSavedBytes, 8500);
+  assert.equal(reg1Body.storage.proxiedItemCount, 1);
+
+  // Register proxy for h2 where proxy > master (clamped to 0, never negative)
+  const reg2 = await ctx.request('/api/proxy/register', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      masterHash: h2,
+      proxyHash: '2'.repeat(64),
+      assetId: 'asset-2',
+      deviceProxySize: 5000,
+    }),
+  });
+  assert.equal(reg2.status, 200);
+  const reg2Body = await reg2.json();
+  assert.equal(reg2Body.storage.spaceSavedBytes, 8500);
+  assert.equal(reg2Body.storage.proxiedItemCount, 2);
+
+  // Protect h1 (keepOriginalOnDevice: true) -> decreases spaceSavedBytes to 0 immediately in response
+  const protOn = await ctx.request(`/api/photo/${h1}/protect-original`, {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ keepOriginalOnDevice: true }),
+  });
+  assert.equal(protOn.status, 200);
+  const protOnBody = await protOn.json();
+  assert.equal(protOnBody.storage.spaceSavedBytes, 0);
+
+  // Unprotect h1 -> increases spaceSavedBytes back to 8500
+  const protOff = await ctx.request(`/api/photo/${h1}/protect-original`, {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ keepOriginalOnDevice: false }),
+  });
+  assert.equal(protOff.status, 200);
+  assert.equal((await protOff.json()).storage.spaceSavedBytes, 8500);
+
+  // Move h1 to Trash -> decreases spaceSavedBytes to 0
+  const trashRes = await ctx.request('/api/photos/delete', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ hashes: [h1], mode: 'trash' }),
+  });
+  assert.equal(trashRes.status, 200);
+  assert.equal((await trashRes.json()).storage.spaceSavedBytes, 0);
+
+  // Restore h1 from Trash -> increases spaceSavedBytes back to 8500
+  const restoreRes = await ctx.request('/api/photos/trash/restore', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ hashes: [h1] }),
+  });
+  assert.equal(restoreRes.status, 200);
+  assert.equal((await restoreRes.json()).storage.spaceSavedBytes, 8500);
+
+  // Permanently delete h1 -> decreases spaceSavedBytes to 0
+  const delRes = await ctx.request(`/api/photo/${h1}`, {
+    method: 'DELETE',
+    headers,
+  });
+  assert.equal(delRes.status, 200);
+  assert.equal((await delRes.json()).storage.spaceSavedBytes, 0);
 });

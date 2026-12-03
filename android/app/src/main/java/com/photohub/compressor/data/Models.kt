@@ -56,8 +56,12 @@ data class ServerStorageInfo(
     val proxiedItemCount: Int? = null,
     val proxiedOriginalsBytes: Long? = null,
     val proxiedBytes: Long? = null,
+    val spaceSavedBytes: Long? = null,
     val estimatedSpaceSavedBytes: Long? = null
 ) {
+    val authoritativeSpaceSavedBytes: Long?
+        get() = spaceSavedBytes ?: estimatedSpaceSavedBytes
+
     val effectiveLimitBytes: Long?
         get() = when {
             quotaBytes != null && quotaBytes > 0 -> quotaBytes
@@ -87,6 +91,7 @@ data class ServerStorageInfo(
         if (proxiedItemCount != null) put("proxiedItemCount", proxiedItemCount)
         if (proxiedOriginalsBytes != null) put("proxiedOriginalsBytes", proxiedOriginalsBytes)
         if (proxiedBytes != null) put("proxiedBytes", proxiedBytes)
+        if (spaceSavedBytes != null) put("spaceSavedBytes", spaceSavedBytes)
         if (estimatedSpaceSavedBytes != null) put("estimatedSpaceSavedBytes", estimatedSpaceSavedBytes)
     }
 
@@ -105,6 +110,7 @@ data class ServerStorageInfo(
                 proxiedItemCount = if (obj.has("proxiedItemCount") && !obj.isNull("proxiedItemCount")) obj.optInt("proxiedItemCount") else null,
                 proxiedOriginalsBytes = if (obj.has("proxiedOriginalsBytes") && !obj.isNull("proxiedOriginalsBytes")) obj.optLong("proxiedOriginalsBytes") else null,
                 proxiedBytes = if (obj.has("proxiedBytes") && !obj.isNull("proxiedBytes")) obj.optLong("proxiedBytes") else null,
+                spaceSavedBytes = if (obj.has("spaceSavedBytes") && !obj.isNull("spaceSavedBytes")) obj.optLong("spaceSavedBytes") else null,
                 estimatedSpaceSavedBytes = if (obj.has("estimatedSpaceSavedBytes") && !obj.isNull("estimatedSpaceSavedBytes")) obj.optLong("estimatedSpaceSavedBytes") else null
             )
         }
@@ -288,13 +294,43 @@ data class ServerPhoto(
             return arr
         }
 
-        private fun parseDayFromSavedPath(savedPath: String): Long? {
+        fun parseDayKeyFromSavedPath(savedPath: String): String? {
             val norm = savedPath.replace('\\', '/')
             val match = pathDayRegex.find(norm) ?: return null
-            val y = match.groupValues[1]
-            val m = match.groupValues[2]
-            val d = match.groupValues[3]
-            return parseDateMs("$y-$m-$d")
+            val candidate = "${match.groupValues[1]}-${match.groupValues[2]}-${match.groupValues[3]}"
+            return if (isValidYmd(candidate)) candidate else null
+        }
+
+        fun isValidYmd(raw: String?): Boolean {
+            val s = raw?.trim().orEmpty()
+            if (s.length != 10) return false
+            return try {
+                LocalDate.parse(s, DateTimeFormatter.ISO_LOCAL_DATE)
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        fun parseLocalNoonMs(ymd: String): Long? {
+            return try {
+                val date = LocalDate.parse(ymd, DateTimeFormatter.ISO_LOCAL_DATE)
+                date.atTime(12, 0).atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        fun formatEpochLocalYmd(epochMs: Long): String {
+            return Instant.ofEpochMilli(epochMs)
+                .atZone(java.time.ZoneId.systemDefault())
+                .toLocalDate()
+                .format(DateTimeFormatter.ISO_LOCAL_DATE)
+        }
+
+        private fun parseDayFromSavedPath(savedPath: String): Long? {
+            val dayKey = parseDayKeyFromSavedPath(savedPath) ?: return null
+            return parseLocalNoonMs(dayKey)
         }
 
         fun parseDateMs(raw: String?): Long? {
@@ -304,14 +340,28 @@ data class ServerPhoto(
                 Instant.parse(trimmed).toEpochMilli()
             } catch (_: Exception) {
                 try {
-                    val date = LocalDate.parse(trimmed.take(10), DateTimeFormatter.ISO_LOCAL_DATE)
-                    date.atTime(12, 0).toInstant(ZoneOffset.UTC).toEpochMilli()
+                    java.time.OffsetDateTime.parse(trimmed).toInstant().toEpochMilli()
                 } catch (_: Exception) {
-                    null
+                    parseLocalNoonMs(trimmed.take(10))
                 }
             }
         }
     }
+
+    val canonicalDayKey: String?
+        get() {
+            val trimmed = photoDate.trim()
+            if (isValidYmd(trimmed)) return trimmed
+            parseDayKeyFromSavedPath(savedPath)?.let { return it }
+            val fallbackMs = parseDateMs(takenAt) ?: parseDateMs(uploadedAt) ?: return null
+            return formatEpochLocalYmd(fallbackMs)
+        }
+
+    val canonicalLocalDayMs: Long?
+        get() = canonicalDayKey?.let { parseLocalNoonMs(it) }
+
+    val intraDaySortMs: Long?
+        get() = parseDateMs(takenAt) ?: parseDateMs(uploadedAt) ?: canonicalLocalDayMs
 }
 
 sealed class PhotoCompressionState {

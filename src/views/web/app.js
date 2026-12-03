@@ -1714,39 +1714,93 @@
     });
   }
 
+  function formatLocalYmd(date) {
+    const y = String(date.getFullYear()).padStart(4, '0');
+    const m = String(date.getMonth() + 1).padStart(2, '0');
+    const d = String(date.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+
+  function resolvePhotoLocalYmd(photo) {
+    if (photo && typeof photo.photoDate === 'string') {
+      const trimmed = photo.photoDate.trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+    }
+    const fallback = (photo && (photo.takenAt || photo.uploadedAt)) || null;
+    if (fallback) {
+      const ms = Date.parse(String(fallback));
+      if (!Number.isNaN(ms)) return formatLocalYmd(new Date(ms));
+    }
+    return null;
+  }
+
+  function parseLocalYmdToDate(ymd) {
+    const y = Number(ymd.slice(0, 4));
+    const m = Number(ymd.slice(5, 7));
+    const d = Number(ymd.slice(8, 10));
+    return new Date(y, m - 1, d);
+  }
+
+  function photoIntraDaySortMs(photo) {
+    if (photo && photo.takenAt) {
+      const ms = Date.parse(String(photo.takenAt));
+      if (!Number.isNaN(ms)) return ms;
+    }
+    if (photo && photo.uploadedAt) {
+      const ms = Date.parse(String(photo.uploadedAt));
+      if (!Number.isNaN(ms)) return ms;
+    }
+    return 0;
+  }
+
   function groupPhotosIntoSections(items) {
     const now = new Date();
-    const todayKey = now.toISOString().slice(0, 10);
-    const yest = new Date(now.getTime() - 86400000).toISOString().slice(0, 10);
+    const todayKey = formatLocalYmd(now);
+    const yestDate = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+    const yestKey = formatLocalYmd(yestDate);
     const map = new Map();
 
     const dayFmt = new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
     const monthFmt = new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric' });
 
     for (const p of items) {
-      const ms = parsePhotoDateMs(p);
+      const ymd = resolvePhotoLocalYmd(p);
       let key = 'undated';
       let label = 'Undated';
-      if (ms !== null) {
-        const dt = new Date(ms);
-        const ymd = dt.toISOString().slice(0, 10);
+      if (ymd) {
+        const localDate = parseLocalYmdToDate(ymd);
         if (state.grouping === 'year') {
-          key = String(dt.getFullYear());
+          key = ymd.slice(0, 4);
           label = key;
         } else if (state.grouping === 'month') {
           key = ymd.slice(0, 7);
-          label = monthFmt.format(dt);
+          label = monthFmt.format(localDate);
         } else {
           key = ymd;
           if (ymd === todayKey) label = 'Today';
-          else if (ymd === yest) label = 'Yesterday';
-          else label = dayFmt.format(dt);
+          else if (ymd === yestKey) label = 'Yesterday';
+          else label = dayFmt.format(localDate);
         }
       }
       if (!map.has(key)) map.set(key, { key, label, photos: [] });
       map.get(key).photos.push(p);
     }
-    return Array.from(map.values());
+
+    const sections = Array.from(map.values());
+    sections.sort((a, b) => {
+      if (a.key === 'undated' && b.key === 'undated') return 0;
+      if (a.key === 'undated') return 1;
+      if (b.key === 'undated') return -1;
+      return b.key.localeCompare(a.key);
+    });
+    for (const sec of sections) {
+      sec.photos.sort((a, b) => {
+        const d = photoIntraDaySortMs(b) - photoIntraDaySortMs(a);
+        if (d !== 0) return d;
+        return String(b.originalName || '').localeCompare(String(a.originalName || ''));
+      });
+    }
+    return sections;
   }
 
   // ==================== TWO-TIER THUMBNAIL CACHE & VIEWPORT-FIRST QUEUE ====================

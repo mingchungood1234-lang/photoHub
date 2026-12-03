@@ -100,8 +100,13 @@ data class AppSettingsState(
     val notifyWhenBackgroundUploadFinishes: Boolean = true,
     val silentAutoDeleteOriginals: Boolean = false,
     val morningReminderHour: Int = 8,
-    val candidateSortMode: CandidateSortMode = CandidateSortMode.LARGEST_VIDEOS_FIRST
+    val candidateSortMode: CandidateSortMode = CandidateSortMode.LARGEST_VIDEOS_FIRST,
+    val cachedServerSpaceSavedBytes: Long = 0L,
+    val cachedServerProxiedCount: Int = 0
 ) {
+    val effectiveSpaceSavedBytes: Long
+        get() = (serverStorage?.authoritativeSpaceSavedBytes ?: cachedServerSpaceSavedBytes).coerceAtLeast(0L)
+
     val isSignedIn: Boolean
         get() = authToken.trim().isNotEmpty()
 
@@ -186,6 +191,8 @@ class AppSettings private constructor(context: Context) {
         const val SILENT_AUTO_DELETE = "silentAutoDeleteOriginals"
         const val MORNING_HOUR = "morningReminderHour"
         const val SORT_MODE = "candidateSortMode"
+        const val CACHED_SERVER_SPACE_SAVED = "cachedServerSpaceSavedBytes"
+        const val CACHED_SERVER_PROXIED_COUNT = "cachedServerProxiedCount"
     }
 
     private val _state = MutableStateFlow(loadInitialState())
@@ -228,6 +235,8 @@ class AppSettings private constructor(context: Context) {
         notifyWhenBackgroundUploadFinishes = prefs.getBoolean(PrefKeys.NOTIFY_ON_FINISH, true),
         silentAutoDeleteOriginals = prefs.getBoolean(PrefKeys.SILENT_AUTO_DELETE, false),
         morningReminderHour = prefs.getInt(PrefKeys.MORNING_HOUR, 8),
+        cachedServerSpaceSavedBytes = prefs.getLong(PrefKeys.CACHED_SERVER_SPACE_SAVED, 0L).coerceAtLeast(0L),
+        cachedServerProxiedCount = prefs.getInt(PrefKeys.CACHED_SERVER_PROXIED_COUNT, 0).coerceAtLeast(0),
         candidateSortMode = CandidateSortMode.fromRaw(
             prefs.getString(PrefKeys.SORT_MODE, CandidateSortMode.LARGEST_VIDEOS_FIRST.rawValue)
         )
@@ -285,6 +294,7 @@ class AppSettings private constructor(context: Context) {
             var nextEmail = prev.userEmail
             var nextName = prev.userName
 
+            var scopeChanged = false
             if (cleanToken.isNotEmpty() && cleanToken != prev.authToken) {
                 SecureTokenStore.set(appContext, SessionKeys.AUTH_TOKEN, cleanToken)
                 nextToken = cleanToken
@@ -292,6 +302,7 @@ class AppSettings private constructor(context: Context) {
             if (cleanServer.isNotEmpty() && cleanServer != prev.assignedServerUrl) {
                 SecureTokenStore.set(appContext, SessionKeys.ASSIGNED_SERVER_URL, cleanServer)
                 nextServer = cleanServer
+                scopeChanged = true
             }
             if (!nodeId.isNullOrBlank() && nodeId != prev.assignedNodeId) {
                 SecureTokenStore.set(appContext, SessionKeys.ASSIGNED_NODE_ID, nodeId)
@@ -300,14 +311,22 @@ class AppSettings private constructor(context: Context) {
             if (folderName != null && folderName != prev.userFolder) {
                 SecureTokenStore.set(appContext, SessionKeys.USER_FOLDER, folderName)
                 nextFolder = folderName
+                scopeChanged = true
             }
             if (!email.isNullOrBlank() && email != prev.userEmail) {
                 SecureTokenStore.set(appContext, SessionKeys.USER_EMAIL, email)
                 nextEmail = email
+                scopeChanged = true
             }
             if (!name.isNullOrBlank() && name != prev.userName) {
                 SecureTokenStore.set(appContext, SessionKeys.USER_NAME, name)
                 nextName = name
+            }
+            if (scopeChanged) {
+                prefs.edit()
+                    .remove(PrefKeys.CACHED_SERVER_SPACE_SAVED)
+                    .remove(PrefKeys.CACHED_SERVER_PROXIED_COUNT)
+                    .apply()
             }
             prev.copy(
                 authToken = nextToken,
@@ -315,16 +334,55 @@ class AppSettings private constructor(context: Context) {
                 assignedNodeId = nextNode,
                 userFolder = nextFolder,
                 userEmail = nextEmail,
-                userName = nextName
+                userName = nextName,
+                cachedServerSpaceSavedBytes = if (scopeChanged) 0L else prev.cachedServerSpaceSavedBytes,
+                cachedServerProxiedCount = if (scopeChanged) 0 else prev.cachedServerProxiedCount
             )
         }
     }
 
     fun updateServerStorage(storage: ServerStorageInfo?) {
-        _state.update { it.copy(serverStorage = storage) }
+        if (storage != null) {
+            val saved = storage.authoritativeSpaceSavedBytes?.coerceAtLeast(0L)
+            val count = storage.proxiedItemCount?.coerceAtLeast(0)
+            if (saved != null || count != null) {
+                prefs.edit().apply {
+                    if (saved != null) putLong(PrefKeys.CACHED_SERVER_SPACE_SAVED, saved)
+                    if (count != null) putInt(PrefKeys.CACHED_SERVER_PROXIED_COUNT, count)
+                }.apply()
+            }
+            _state.update {
+                it.copy(
+                    serverStorage = storage,
+                    cachedServerSpaceSavedBytes = saved ?: it.cachedServerSpaceSavedBytes,
+                    cachedServerProxiedCount = count ?: it.cachedServerProxiedCount
+                )
+            }
+        } else {
+            _state.update { it.copy(serverStorage = null) }
+        }
+    }
+
+    fun addIncrementalSpaceSavedBytes(deltaBytes: Long) {
+        if (deltaBytes <= 0L) return
+        val nextSaved = (_state.value.cachedServerSpaceSavedBytes + deltaBytes).coerceAtLeast(0L)
+        val nextCount = (_state.value.cachedServerProxiedCount + 1).coerceAtLeast(0)
+        prefs.edit()
+            .putLong(PrefKeys.CACHED_SERVER_SPACE_SAVED, nextSaved)
+            .putInt(PrefKeys.CACHED_SERVER_PROXIED_COUNT, nextCount)
+            .apply()
+        _state.update {
+            it.copy(
+                cachedServerSpaceSavedBytes = nextSaved,
+                cachedServerProxiedCount = nextCount
+            )
+        }
     }
 
     fun updateServerCapabilities(storage: ServerStorageInfo?, s3Enabled: Boolean?) {
+        if (storage != null) {
+            updateServerStorage(storage)
+        }
         if (s3Enabled != null) {
             val mode = if (s3Enabled) UploadMode.S3_PRESIGNED else UploadMode.DIRECT_VPS
             prefs.edit()
@@ -333,18 +391,19 @@ class AppSettings private constructor(context: Context) {
                 .apply()
             _state.update {
                 it.copy(
-                    serverStorage = storage ?: it.serverStorage,
                     serverS3Enabled = s3Enabled,
                     uploadMode = mode
                 )
             }
-        } else if (storage != null) {
-            _state.update { it.copy(serverStorage = storage) }
         }
     }
 
     fun signOut() {
         SecureTokenStore.clearKeys(appContext, SessionKeys.all)
+        prefs.edit()
+            .remove(PrefKeys.CACHED_SERVER_SPACE_SAVED)
+            .remove(PrefKeys.CACHED_SERVER_PROXIED_COUNT)
+            .apply()
         _state.update {
             it.copy(
                 authToken = "",
@@ -353,7 +412,9 @@ class AppSettings private constructor(context: Context) {
                 userEmail = "",
                 userName = "",
                 userFolder = "",
-                serverStorage = null
+                serverStorage = null,
+                cachedServerSpaceSavedBytes = 0L,
+                cachedServerProxiedCount = 0
             )
         }
     }

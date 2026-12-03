@@ -556,7 +556,9 @@ class PhotoHubApiClient(
             .header("X-Verify-Checksum", "strict")
 
         if (createdAtMs != null && createdAtMs > 0L) {
-            val iso = DateTimeFormatter.ISO_INSTANT.format(Instant.ofEpochMilli(createdAtMs))
+            val iso = DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(
+                Instant.ofEpochMilli(createdAtMs).atZone(java.time.ZoneId.systemDefault())
+            )
             builder.header("X-Photo-Date", iso)
         }
 
@@ -597,7 +599,11 @@ class PhotoHubApiClient(
             put("expectedHash", expectedSha256)
             put("strictChecksum", true)
             if (createdAtMs != null && createdAtMs > 0L) {
-                put("createdAt", DateTimeFormatter.ISO_INSTANT.format(Instant.ofEpochMilli(createdAtMs)))
+                val isoLocal = DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(
+                    Instant.ofEpochMilli(createdAtMs).atZone(java.time.ZoneId.systemDefault())
+                )
+                put("photoDate", isoLocal)
+                put("createdAt", isoLocal)
             }
             if (!savedUploadId.isNullOrBlank()) {
                 put("resumeUploadId", savedUploadId)
@@ -754,7 +760,9 @@ class PhotoHubApiClient(
         onProgress: ((Double) -> Unit)? = null
     ): UploadConfirmResponse = withContext(Dispatchers.IO) {
         val dateStr = if (createdAtMs != null && createdAtMs > 0L) {
-            DateTimeFormatter.ISO_INSTANT.format(Instant.ofEpochMilli(createdAtMs))
+            DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(
+                Instant.ofEpochMilli(createdAtMs).atZone(java.time.ZoneId.systemDefault())
+            )
         } else {
             ""
         }
@@ -860,9 +868,13 @@ class PhotoHubApiClient(
             .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
             .build()
 
+        var updatedStorage: ServerStorageInfo? = null
         client.newCall(req).execute().use { resp ->
             val text = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
+            updatedStorage = runCatching {
+                ServerStorageInfo.fromJson(JSONObject(text).optJSONObject("storage"))
+            }.getOrNull()
         }
 
         if (videoProxyFile != null && videoProxyFile.exists()) {
@@ -882,12 +894,18 @@ class PhotoHubApiClient(
                     client.newCall(fallbackReq).execute().use { resp ->
                         val text = resp.body?.string().orEmpty()
                         if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
+                        val fallbackStorage = runCatching {
+                            ServerStorageInfo.fromJson(JSONObject(text).optJSONObject("storage"))
+                        }.getOrNull()
+                        if (fallbackStorage != null) updatedStorage = fallbackStorage
                     }
                 } else {
                     throw err
                 }
             }
         }
+        updatedStorage?.let { settings.updateServerStorage(it) }
+        updatedStorage
     }
 
     private fun uploadVideoProxyBinary(

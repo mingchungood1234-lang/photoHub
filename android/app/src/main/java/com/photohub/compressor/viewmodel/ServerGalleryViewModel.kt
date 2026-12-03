@@ -232,27 +232,26 @@ object ServerTimelineBuilder {
         }
         if (filtered.isEmpty()) return ServerTimelineData()
 
-        val paired = filtered.map { it to it.parsedCreationDateMs }.sortedWith { lhs, rhs ->
-            val ld = lhs.second
-            val rd = rhs.second
-            when {
-                ld != null && rd != null && ld != rd -> rd.compareTo(ld)
-                ld != null && rd == null -> -1
-                ld == null && rd != null -> 1
-                lhs.first.originalName != rhs.first.originalName -> rhs.first.originalName.compareTo(lhs.first.originalName)
-                else -> rhs.first.hash.compareTo(lhs.first.hash)
-            }
-        }
-
         val cal = Calendar.getInstance().apply { timeInMillis = nowMs }
         val currentYear = cal.get(Calendar.YEAR)
-        val todayDay = cal.get(Calendar.DAY_OF_YEAR)
+        val todayKey = String.format(
+            Locale.US,
+            "%04d-%02d-%02d",
+            currentYear,
+            cal.get(Calendar.MONTH) + 1,
+            cal.get(Calendar.DAY_OF_MONTH)
+        )
         val yesterdayCal = Calendar.getInstance().apply {
             timeInMillis = nowMs
             add(Calendar.DAY_OF_YEAR, -1)
         }
-        val yesterdayYear = yesterdayCal.get(Calendar.YEAR)
-        val yesterdayDay = yesterdayCal.get(Calendar.DAY_OF_YEAR)
+        val yesterdayKey = String.format(
+            Locale.US,
+            "%04d-%02d-%02d",
+            yesterdayCal.get(Calendar.YEAR),
+            yesterdayCal.get(Calendar.MONTH) + 1,
+            yesterdayCal.get(Calendar.DAY_OF_MONTH)
+        )
 
         val sameYearFmt = SimpleDateFormat("EEE, MMM d", Locale.getDefault())
         val otherYearFmt = SimpleDateFormat("MMM d, yyyy", Locale.getDefault())
@@ -268,32 +267,31 @@ object ServerTimelineBuilder {
             val photos: MutableList<ServerPhoto> = mutableListOf()
         )
 
-        val buckets = mutableListOf<Bucket>()
-        val itemCal = Calendar.getInstance()
+        val bucketByKey = HashMap<String, Bucket>()
 
-        for ((photo, dateMs) in paired) {
+        for (photo in filtered) {
+            val dayKey = photo.canonicalDayKey
+            val localDayMs = photo.canonicalLocalDayMs
             val key: String
             val year: Int?
             val yearLabel: String
             val title: String
             val scrubLabel: String
 
-            if (dateMs != null) {
-                itemCal.timeInMillis = dateMs
-                val y = itemCal.get(Calendar.YEAR)
-                val m = itemCal.get(Calendar.MONTH) + 1
-                val d = itemCal.get(Calendar.DAY_OF_MONTH)
-                val doy = itemCal.get(Calendar.DAY_OF_YEAR)
+            if (dayKey != null && localDayMs != null) {
+                val parts = dayKey.split('-')
+                val y = parts.getOrNull(0)?.toIntOrNull() ?: currentYear
+                val m = parts.getOrNull(1)?.toIntOrNull() ?: 1
                 year = y
                 yearLabel = y.toString()
-                val dateObj = Date(dateMs)
+                val dateObj = Date(localDayMs)
 
                 when (grouping) {
                     ServerTimelineGrouping.DAY -> {
-                        key = String.format(Locale.US, "%04d-%02d-%02d", y, m, d)
+                        key = dayKey
                         title = when {
-                            y == currentYear && doy == todayDay -> "Today"
-                            y == yesterdayYear && doy == yesterdayDay -> "Yesterday"
+                            dayKey == todayKey -> "Today"
+                            dayKey == yesterdayKey -> "Yesterday"
                             y == currentYear -> sameYearFmt.format(dateObj)
                             else -> otherYearFmt.format(dateObj)
                         }
@@ -318,11 +316,33 @@ object ServerTimelineBuilder {
                 scrubLabel = "Undated"
             }
 
-            val last = buckets.lastOrNull()
-            if (last != null && last.key == key) {
-                last.photos.add(photo)
+            val existing = bucketByKey[key]
+            if (existing != null) {
+                existing.photos.add(photo)
             } else {
-                buckets.add(Bucket(key, year, yearLabel, title, scrubLabel, mutableListOf(photo)))
+                bucketByKey[key] = Bucket(key, year, yearLabel, title, scrubLabel, mutableListOf(photo))
+            }
+        }
+
+        val buckets = bucketByKey.values.sortedWith { lhs, rhs ->
+            when {
+                lhs.key == "undated" && rhs.key == "undated" -> 0
+                lhs.key == "undated" -> 1
+                rhs.key == "undated" -> -1
+                else -> rhs.key.compareTo(lhs.key)
+            }
+        }
+        for (b in buckets) {
+            b.photos.sortWith { lhs, rhs ->
+                val ld = lhs.intraDaySortMs
+                val rd = rhs.intraDaySortMs
+                when {
+                    ld != null && rd != null && ld != rd -> rd.compareTo(ld)
+                    ld != null && rd == null -> -1
+                    ld == null && rd != null -> 1
+                    lhs.originalName != rhs.originalName -> rhs.originalName.compareTo(lhs.originalName)
+                    else -> rhs.hash.compareTo(lhs.hash)
+                }
             }
         }
 

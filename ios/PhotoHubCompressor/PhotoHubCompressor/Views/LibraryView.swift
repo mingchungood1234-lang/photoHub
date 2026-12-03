@@ -270,6 +270,7 @@ struct LibraryView: View {
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
                 viewModel.onAppBecameActive()
                 viewModel.syncBackgroundStateToCandidates()
+                refreshAuthoritativeServerStorage()
             }
             .onReceive(NotificationCenter.default.publisher(for: .photoHubUploadCoordinatorDidChange)) { _ in
                 viewModel.syncBackgroundStateToCandidates()
@@ -279,6 +280,7 @@ struct LibraryView: View {
             }
             .onAppear {
                 bgManager.pruneMissingAssetsFromStaged()
+                refreshAuthoritativeServerStorage()
                 if viewModel.candidates.isEmpty {
                     viewModel.scanAndAutoCompressIfEnabled()
                 }
@@ -286,13 +288,33 @@ struct LibraryView: View {
         }
     }
 
+    private func refreshAuthoritativeServerStorage() {
+        guard settings.isSignedIn, settings.normalizedBaseURL != nil else { return }
+        Task {
+            if let info = try? await PhotoHubAPIClient(settings: settings).whoami() {
+                await MainActor.run {
+                    settings.applyServerCapabilities(storage: info.storage, s3Enabled: info.s3Enabled)
+                }
+            }
+        }
+    }
+
     private var statusSummaryCard: some View {
         let backedUpCountText = settings.serverStorage?.itemCount.map { "\($0)" } ?? "—"
-        let totalSaved = SpaceSavedCalculator.resolveDisplaySavedBytes(
-            reconciledLocalBytes: reconciledLocalSavedBytes,
-            serverEstimatedSavedBytes: settings.serverStorage?.estimatedSpaceSavedBytes,
-            stagedSavedBytes: bgManager.stagedSavedBytes
-        )
+        let rememberedServerSaved = settings.effectiveSpaceSavedBytes
+        let totalSaved: Int64 = {
+            if let authoritative = settings.serverStorage?.authoritativeSpaceSavedBytes {
+                return max(0, authoritative)
+            }
+            if rememberedServerSaved > 0 {
+                return rememberedServerSaved
+            }
+            return SpaceSavedCalculator.resolveDisplaySavedBytes(
+                reconciledLocalBytes: reconciledLocalSavedBytes,
+                serverEstimatedSavedBytes: nil,
+                stagedSavedBytes: bgManager.stagedSavedBytes
+            )
+        }()
         let savedText = totalSaved > 0
             ? ByteCountFormatter.string(fromByteCount: totalSaved, countStyle: .file)
             : "0 B"
