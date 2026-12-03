@@ -284,22 +284,16 @@ enum PhotoBackupPipeline {
             ProxyGenerator.cleanupTempFile(proxy.posterFileURL)
         }
 
-        // Step 4: Register proxy on server & cache locally
+        // Step 4: Register proxy on server (include deviceProxySize for authoritative space-saved accounting)
         try? await apiClient.registerProxy(
             masterHash: master.sha256,
             proxyHash: proxy.sha256,
             assetId: candidate.id,
             proxyFileURL: previewFileForServer,
             proxyFormat: previewFormatForServer,
-            videoProxyURL: videoProxyFileForServer
+            videoProxyURL: videoProxyFileForServer,
+            deviceProxySize: keepLocalProxy ? proxy.sizeBytes : nil
         )
-
-        if let previewURL = previewFileForServer {
-            LocalProxyStore.shared.copyPreviewFile(from: previewURL, forHash: master.sha256)
-        }
-        if candidate.mediaType == .video {
-            LocalProxyStore.shared.copyVideoProxy(from: proxy.fileURL, forHash: master.sha256)
-        }
 
         let iso = ISO8601DateFormatter()
         let nowISO = iso.string(from: Date())
@@ -333,11 +327,13 @@ enum PhotoBackupPipeline {
             apiKey: cacheScopeKey
         )
 
-        // Step 5: Save compressed proxy to iPhone Photos (serialized for photolibraryd stability)
+        // Step 5: Save compressed proxy to iPhone Photos FIRST (serialized for photolibraryd stability)
+        // so we never duplicate the same proxy into the app's LocalProxyStore sandbox.
         let savedBytes = keepLocalProxy
             ? max(0, master.sizeBytes - proxy.sizeBytes)
             : master.sizeBytes
 
+        var savedInApplePhotos = false
         if keepLocalProxy {
             onStageChange(.replacingInPhotos)
             let canCommit: Bool
@@ -356,6 +352,7 @@ enum PhotoBackupPipeline {
                 || PhotoLibraryService.scanExistingProxyPrefixesInPhotos()[existingProxyPrefix] != nil
             if alreadyHasProxyInPhotos {
                 tracker.markMasterHandledForPhotos(master.sha256)
+                savedInApplePhotos = true
                 await photosSaveSemaphore.release()
                 await releaseCommitTurnIfNeeded()
             } else {
@@ -380,13 +377,24 @@ enum PhotoBackupPipeline {
                         assetId: newAssetId,
                         proxySha256: proxy.sha256,
                         masterHash: master.sha256,
-                        originalName: master.filename
+                        originalName: master.filename,
+                        masterSizeBytes: master.sizeBytes,
+                        localProxySizeBytes: proxy.sizeBytes
                     )
+                    savedInApplePhotos = true
                 }
             }
         } else {
             await releaseCommitTurnIfNeeded()
             tracker.markMasterHandledForPhotos(master.sha256)
+        }
+
+        // Only write a lightweight preview to LocalProxyStore if keepLocalProxy is OFF (or Photos save failed)
+        // AND no live original/proxy PHAsset exists in Apple Photos (e.g. Backup-Only keeps original in Photos).
+        if !savedInApplePhotos && !tracker.hasAnyLiveGalleryAsset(forMasterHash: master.sha256) {
+            if let previewURL = previewFileForServer {
+                LocalProxyStore.shared.copyPreviewFile(from: previewURL, forHash: master.sha256)
+            }
         }
 
         return .backedUp(

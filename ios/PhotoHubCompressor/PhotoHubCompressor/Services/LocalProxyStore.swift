@@ -68,17 +68,27 @@ final class ThumbnailMemoryCache {
     }
 }
 
-/// Persistent local store for server gallery index, compressed image/poster previews, and compressed MP4 video proxies.
-/// Stored under Application Support (excluded from iCloud backup) so compressed proxies load immediately without network fetches.
+/// Persistent local store for lightweight server gallery JSON index (Application Support, excluded from iCloud backup)
+/// plus a strictly size-capped LRU media cache in `Library/Caches` for cloud-only previews & remote videos.
+/// Items already present in Apple Photos (proxies or originals) are loaded directly via `PHImageManager` with zero sandbox copy.
 final class LocalProxyStore {
     static let shared = LocalProxyStore()
 
-    private static let maxDiskCacheBytes: Int64 = 600 * 1024 * 1024 // 600 MB LRU cap
-    private static let trimTargetDiskBytes: Int64 = 480 * 1024 * 1024
+    /// Hard LRU byte caps for regenerable cloud-only media blobs (80% hysteresis trim target).
+    static let maxImageCacheBytes: Int64 = 150 * 1024 * 1024  // 150 MB
+    static let maxVideoCacheBytes: Int64 = 100 * 1024 * 1024  // 100 MB
+    private static let imageTrimTargetBytes: Int64 = 120 * 1024 * 1024 // 80% of 150 MB
+    private static let videoTrimTargetBytes: Int64 = 80 * 1024 * 1024  // 80% of 100 MB
 
     private let lock = NSLock()
     private let fm = FileManager.default
+    /// Lightweight JSON gallery index directory (excluded from iCloud backup).
     private let rootDir: URL
+    /// Legacy Application Support media directories (cleaned up on launch to reclaim old bloat).
+    private let legacyPreviewsDir: URL
+    private let legacyVideosDir: URL
+    /// Regenerable media cache root inside `Library/Caches` (never backed up to iCloud, purgeable by iOS).
+    private let mediaCacheRootDir: URL
     private let previewsDir: URL
     private let videosDir: URL
     private let ioQueue = DispatchQueue(label: "photohub.localProxyStore.io", qos: .utility)
@@ -87,19 +97,27 @@ final class LocalProxyStore {
     private var pendingIndexFlushItems: [String: DispatchWorkItem] = [:]
     private var cacheWriteCounter: Int = 0
     private var isTrimmingDiskCache: Bool = false
+    private var isPruningDuplicates: Bool = false
 
     private init() {
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fm.temporaryDirectory
+        let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? fm.temporaryDirectory
         let root = appSupport.appendingPathComponent("PhotoHubLocalProxies", isDirectory: true)
+        let mediaRoot = caches.appendingPathComponent("PhotoHubMediaCache", isDirectory: true)
         self.rootDir = root
-        self.previewsDir = root.appendingPathComponent("previews", isDirectory: true)
-        self.videosDir = root.appendingPathComponent("videos", isDirectory: true)
+        self.legacyPreviewsDir = root.appendingPathComponent("previews", isDirectory: true)
+        self.legacyVideosDir = root.appendingPathComponent("videos", isDirectory: true)
+        self.mediaCacheRootDir = mediaRoot
+        self.previewsDir = mediaRoot.appendingPathComponent("previews", isDirectory: true)
+        self.videosDir = mediaRoot.appendingPathComponent("videos", isDirectory: true)
         ensureDirectoriesExistLocked()
     }
 
     private func ensureDirectoriesExistLocked() {
         try? fm.createDirectory(at: rootDir, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: mediaCacheRootDir, withIntermediateDirectories: true)
         try? fm.createDirectory(at: previewsDir, withIntermediateDirectories: true)
         try? fm.createDirectory(at: videosDir, withIntermediateDirectories: true)
 
@@ -107,6 +125,14 @@ final class LocalProxyStore {
         resourceValues.isExcludedFromBackup = true
         var mutableRoot = rootDir
         try? mutableRoot.setResourceValues(resourceValues)
+        var mutableMediaRoot = mediaCacheRootDir
+        try? mutableMediaRoot.setResourceValues(resourceValues)
+    }
+
+    private func touchFileAsync(_ url: URL) {
+        ioQueue.async { [weak self] in
+            try? self?.fm.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+        }
     }
 
     private func safeHash(_ hash: String) -> String {
@@ -278,7 +304,10 @@ final class LocalProxyStore {
     func previewData(forHash hash: String) -> Data? {
         // Preview files are immutable content-addressed blobs written atomically;
         // read without acquiring `lock` so parallel grid tile decodes never serialize.
-        try? Data(contentsOf: previewFileURL(forHash: hash))
+        let url = previewFileURL(forHash: hash)
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
+        touchFileAsync(url)
+        return data
     }
 
     func previewImage(forHash hash: String) -> UIImage? {
@@ -293,7 +322,7 @@ final class LocalProxyStore {
         let dest = previewFileURL(forHash: hash)
         try? data.write(to: dest, options: .atomic)
         cacheWriteCounter += 1
-        let shouldTrim = (cacheWriteCounter % 32 == 0) && !isTrimmingDiskCache
+        let shouldTrim = (cacheWriteCounter % 16 == 0) && !isTrimmingDiskCache
         if shouldTrim { isTrimmingDiskCache = true }
         lock.unlock()
         if shouldTrim {
@@ -365,14 +394,14 @@ final class LocalProxyStore {
 
     func videoProxyURLIfExists(forHash hash: String) -> URL? {
         lock.lock()
-        defer { lock.unlock() }
         let url = videoFileURL(forHash: hash)
-        guard fm.fileExists(atPath: url.path),
-              let attrs = try? fm.attributesOfItem(atPath: url.path),
-              let fileSize = attrs[.size] as? NSNumber,
-              fileSize.int64Value > 0 else {
-            return nil
-        }
+        let exists = fm.fileExists(atPath: url.path)
+        let fileSize = exists
+            ? ((try? fm.attributesOfItem(atPath: url.path)[.size]) as? NSNumber)?.int64Value ?? 0
+            : 0
+        lock.unlock()
+        guard exists, fileSize > 0 else { return nil }
+        touchFileAsync(url)
         return url
     }
 
@@ -399,6 +428,50 @@ final class LocalProxyStore {
         }
     }
 
+    /// Public LRU cache enforcement sweep (called after writes and on app foreground `.active`).
+    /// Enforces separate 150 MB image and 100 MB video caps (80% hysteresis target) and purges any
+    /// legacy Application Support `previews/` & `videos/` folders left by older builds.
+    func enforceCacheLimit() {
+        lock.lock()
+        guard !isTrimmingDiskCache else {
+            lock.unlock()
+            return
+        }
+        isTrimmingDiskCache = true
+        lock.unlock()
+        scheduleDiskCacheTrim()
+    }
+
+    private func trimDirectoryLRU(_ dir: URL, maxBytes: Int64, targetBytes: Int64) -> Bool {
+        guard let urls = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return false }
+
+        var entries: [(url: URL, size: Int64, mtime: Date)] = []
+        var totalBytes: Int64 = 0
+        for url in urls {
+            guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
+                  vals.isRegularFile == true,
+                  let size = vals.fileSize else { continue }
+            let sz = Int64(size)
+            totalBytes += sz
+            entries.append((url, sz, vals.contentModificationDate ?? .distantPast))
+        }
+
+        guard totalBytes > maxBytes else { return false }
+        entries.sort { $0.mtime < $1.mtime }
+        var removedAny = false
+        for entry in entries where totalBytes > targetBytes {
+            if (try? fm.removeItem(at: entry.url)) != nil {
+                totalBytes -= entry.size
+                removedAny = true
+            }
+        }
+        return removedAny
+    }
+
     private func scheduleDiskCacheTrim() {
         ioQueue.async { [weak self] in
             guard let self else { return }
@@ -407,28 +480,82 @@ final class LocalProxyStore {
                 self.isTrimmingDiskCache = false
                 self.lock.unlock()
             }
-            var entries: [(url: URL, size: Int64, mtime: Date)] = []
-            var totalBytes: Int64 = 0
-            for dir in [self.previewsDir, self.videosDir] {
+
+            // Reclaim any legacy media blobs left in Application Support by pre-Caches builds
+            var changed = false
+            for legacyDir in [self.legacyPreviewsDir, self.legacyVideosDir] {
+                if self.fm.fileExists(atPath: legacyDir.path) {
+                    if (try? self.fm.removeItem(at: legacyDir)) != nil {
+                        changed = true
+                    }
+                }
+            }
+
+            if self.trimDirectoryLRU(
+                self.previewsDir,
+                maxBytes: Self.maxImageCacheBytes,
+                targetBytes: Self.imageTrimTargetBytes
+            ) {
+                changed = true
+            }
+            if self.trimDirectoryLRU(
+                self.videosDir,
+                maxBytes: Self.maxVideoCacheBytes,
+                targetBytes: Self.videoTrimTargetBytes
+            ) {
+                changed = true
+            }
+
+            if changed {
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(name: .localProxyStoreDidChange, object: nil)
+                }
+            }
+        }
+    }
+
+    /// Background sweep that deletes any cached preview or video proxy in `LocalProxyStore` whose
+    /// `masterHash` already has a live local `PHAsset` (proxy or original) in Apple Photos.
+    /// Frees gigabytes of duplicated sandbox storage on existing installs without touching the JSON gallery index.
+    func pruneProxiesAlreadyInPhotos() {
+        lock.lock()
+        guard !isPruningDuplicates else {
+            lock.unlock()
+            return
+        }
+        isPruningDuplicates = true
+        lock.unlock()
+
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.lock.lock()
+                self.isPruningDuplicates = false
+                self.lock.unlock()
+            }
+
+            let tracker = LocalProxyTracker.shared
+            var removedAny = false
+            for dir in [self.previewsDir, self.videosDir, self.legacyPreviewsDir, self.legacyVideosDir] {
                 guard let urls = try? self.fm.contentsOfDirectory(
                     at: dir,
-                    includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
+                    includingPropertiesForKeys: [.isRegularFileKey],
                     options: [.skipsHiddenFiles]
                 ) else { continue }
                 for url in urls {
-                    guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
-                          vals.isRegularFile == true,
-                          let size = vals.fileSize else { continue }
-                    let sz = Int64(size)
-                    totalBytes += sz
-                    entries.append((url, sz, vals.contentModificationDate ?? .distantPast))
+                    let hash = url.deletingPathExtension().lastPathComponent
+                    guard hash.count >= 16 else { continue }
+                    if tracker.resolveLocalAsset(forMasterHash: hash) != nil {
+                        if (try? self.fm.removeItem(at: url)) != nil {
+                            removedAny = true
+                        }
+                    }
                 }
             }
-            guard totalBytes > Self.maxDiskCacheBytes else { return }
-            entries.sort { $0.mtime < $1.mtime }
-            for entry in entries where totalBytes > Self.trimTargetDiskBytes {
-                if (try? self.fm.removeItem(at: entry.url)) != nil {
-                    totalBytes -= entry.size
+
+            if removedAny {
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(name: .localProxyStoreDidChange, object: nil)
                 }
             }
         }
@@ -440,9 +567,16 @@ final class LocalProxyStore {
         lock.lock()
         ensureDirectoriesExistLocked()
         let dest = videoFileURL(forHash: hash)
+        var shouldTrim = false
         do {
             try data.write(to: dest, options: .atomic)
+            cacheWriteCounter += 1
+            if !isTrimmingDiskCache {
+                isTrimmingDiskCache = true
+                shouldTrim = true
+            }
             lock.unlock()
+            if shouldTrim { scheduleDiskCacheTrim() }
             return dest
         } catch {
             lock.unlock()
@@ -452,17 +586,15 @@ final class LocalProxyStore {
 
     // MARK: - Storage Management
 
-    func totalStorageBytes() -> Int64 {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let enumerator = fm.enumerator(
-            at: rootDir,
-            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
-            options: [.skipsHiddenFiles]
-        ) else {
+    private func directorySizeBytes(_ dir: URL) -> Int64 {
+        guard fm.fileExists(atPath: dir.path),
+              let enumerator = fm.enumerator(
+                  at: dir,
+                  includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+                  options: [.skipsHiddenFiles]
+              ) else {
             return 0
         }
-
         var total: Int64 = 0
         for case let fileURL as URL in enumerator {
             if let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
@@ -474,6 +606,50 @@ final class LocalProxyStore {
         return total
     }
 
+    /// Returns total disk bytes used by PhotoHub's regenerable media caches (`LocalProxyStore` media cache,
+    /// legacy Application Support media dirs, and stale temp/upload staging caches).
+    func totalStorageBytes() -> Int64 {
+        lock.lock()
+        let dirs: [URL] = [
+            mediaCacheRootDir,
+            legacyPreviewsDir,
+            legacyVideosDir,
+            (fm.urls(for: .cachesDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory)
+                .appendingPathComponent("PhotoHubPendingBgUploads", isDirectory: true),
+        ]
+        lock.unlock()
+        return dirs.reduce(into: Int64(0)) { sum, dir in
+            sum += directorySizeBytes(dir)
+        }
+    }
+
+    /// Wipes all regenerable cached media blobs and stale temp files immediately without clearing
+    /// `LocalProxyTracker` mappings, auth tokens, Apple Photos, or the lightweight gallery JSON index.
+    func clearMediaCache() {
+        ThumbnailMemoryCache.shared.removeAll()
+        lock.lock()
+        try? fm.removeItem(at: mediaCacheRootDir)
+        try? fm.removeItem(at: legacyPreviewsDir)
+        try? fm.removeItem(at: legacyVideosDir)
+        ensureDirectoriesExistLocked()
+        lock.unlock()
+
+        // Also sweep temporary share/export directories in `tmp`
+        let tmpDir = fm.temporaryDirectory
+        if let items = try? fm.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil, options: []) {
+            for item in items {
+                let name = item.lastPathComponent
+                if name.hasPrefix("photohub_") || name.hasPrefix("PhotoHub") || name.hasSuffix(".tmp") {
+                    try? fm.removeItem(at: item)
+                }
+            }
+        }
+
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .localProxyStoreDidChange, object: nil)
+        }
+    }
+
     func clearAll() {
         ThumbnailMemoryCache.shared.removeAll()
         lock.lock()
@@ -481,6 +657,7 @@ final class LocalProxyStore {
         pendingIndexFlushItems.removeAll()
         indexMemoryCache.removeAll()
         try? fm.removeItem(at: rootDir)
+        try? fm.removeItem(at: mediaCacheRootDir)
         ensureDirectoriesExistLocked()
         lock.unlock()
 

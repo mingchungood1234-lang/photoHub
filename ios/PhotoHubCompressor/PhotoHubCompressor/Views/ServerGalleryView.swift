@@ -3503,14 +3503,8 @@ private struct ServerPhotoDetailView: View {
                     busyLabel = "Downloading compressed MP4 proxy..."
                     let client = PhotoHubAPIClient(settings: settings)
                     let downloaded = try await client.downloadVideoProxyToTempFile(hash: photo.hash)
-                    if let cached = LocalProxyStore.shared.copyVideoProxy(from: downloaded, forHash: photo.hash) {
-                        videoURL = cached
-                        localVideoProxyURL = cached
-                        try? FileManager.default.removeItem(at: downloaded)
-                    } else {
-                        tempDownloadURL = downloaded
-                        videoURL = downloaded
-                    }
+                    tempDownloadURL = downloaded
+                    videoURL = downloaded
                 }
 
                 if let videoURL {

@@ -213,13 +213,48 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
                     self.saveJobsLocked()
                 }
                 let remainingCount = self.jobsByTaskId.count
+                let liveStagedPaths = Set(
+                    self.jobsByTaskId.values.map { URL(fileURLWithPath: $0.stagedFilePath).standardizedFileURL.path }
+                )
                 self.lock.unlock()
 
                 for job in orphanedJobs {
                     try? FileManager.default.removeItem(at: URL(fileURLWithPath: job.stagedFilePath))
                     AssetUploadCoordinator.shared.releaseAsset(job.assetId, owner: .background)
                 }
+                self.sweepOrphanedStagingFiles(keepingPaths: liveStagedPaths, minAgeSeconds: 600)
                 self.emitProgressSnapshot(force: true, overrideCount: remainingCount)
+            }
+        }
+    }
+
+    /// Deletes any stranded files in `Caches/PhotoHubPendingBgUploads` not referenced by a live job
+    /// and older than `minAgeSeconds` so interrupted uploads never strand large originals in Caches.
+    private func sweepOrphanedStagingFiles(keepingPaths: Set<String>, minAgeSeconds: TimeInterval) {
+        let fm = FileManager.default
+        let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
+        let dir = caches.appendingPathComponent("PhotoHubPendingBgUploads", isDirectory: true)
+        guard let urls = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+
+        let cutoff = Date().addingTimeInterval(-minAgeSeconds)
+        var removedAny = false
+        for url in urls {
+            let stdPath = url.standardizedFileURL.path
+            if keepingPaths.contains(stdPath) { continue }
+            let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if mtime < cutoff {
+                if (try? fm.removeItem(at: url)) != nil {
+                    removedAny = true
+                }
+            }
+        }
+        if removedAny {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: .localProxyStoreDidChange, object: nil)
             }
         }
     }
@@ -745,20 +780,14 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
                 }
             }
 
-            if let previewURL {
-                LocalProxyStore.shared.copyPreviewFile(from: previewURL, forHash: job.masterSha256)
-            }
-            if job.isVideo {
-                LocalProxyStore.shared.copyVideoProxy(from: proxy.fileURL, forHash: job.masterSha256)
-            }
-
             let existingProxyPrefix = ProxyGenerator.proxyPrefixTag(forMasterHash: job.masterSha256)
-            let alreadyHasProxyInPhotos = tracker.liveProxyAssetId(forMasterHash: job.masterSha256) != nil
+            var savedInApplePhotos = tracker.liveProxyAssetId(forMasterHash: job.masterSha256) != nil
                 || PhotoLibraryService.scanExistingProxyPrefixesInPhotos()[existingProxyPrefix] != nil
 
+            // Step 1: Save compressed proxy to Apple Photos FIRST whenever Optimize Storage + Keep Proxy is enabled.
             if !isBackupOnlyMode,
                job.keepLocalProxyInPhotos,
-               !alreadyHasProxyInPhotos,
+               !savedInApplePhotos,
                !bgTaskGuard.isExpired,
                let liveAsset = PhotoLibraryService.fetchLiveAssets(forLocalIdentifiers: [job.assetId]).first {
                 if let newAssetId = try? await photoService.saveCompressedProxyToPhotosAsync(
@@ -775,9 +804,19 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
                         masterSizeBytes: job.masterBytes,
                         localProxySizeBytes: proxy.sizeBytes
                     )
+                    savedInApplePhotos = true
                 }
             } else {
                 tracker.markMasterHandledForPhotos(job.masterSha256)
+            }
+
+            // Step 2: Zero sandbox duplication — NEVER copy into LocalProxyStore when the proxy or original
+            // already lives in Apple Photos (or in Backup-Only mode where the original stays in Photos).
+            // Only cache a lightweight preview when user disabled keepLocalProxyInPhotos or Photos save failed.
+            if !isBackupOnlyMode && !savedInApplePhotos && !tracker.hasAnyLiveGalleryAsset(forMasterHash: job.masterSha256) {
+                if let previewURL {
+                    LocalProxyStore.shared.copyPreviewFile(from: previewURL, forHash: job.masterSha256)
+                }
             }
         }
 

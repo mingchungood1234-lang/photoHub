@@ -984,11 +984,13 @@ final class PhotoHubAPIClient {
             videoProxyURL: videoProxyURL
         )
 
-        if let previewURL {
-            LocalProxyStore.shared.copyPreviewFile(from: previewURL, forHash: photo.hash)
-        }
-        if photo.isVideo {
-            LocalProxyStore.shared.copyVideoProxy(from: proxy.fileURL, forHash: photo.hash)
+        if !LocalProxyTracker.shared.hasAnyLiveGalleryAsset(forMasterHash: photo.hash) {
+            if let previewURL {
+                LocalProxyStore.shared.copyPreviewFile(from: previewURL, forHash: photo.hash)
+            }
+            if photo.isVideo && settings.autoDownloadLocalVideos {
+                LocalProxyStore.shared.copyVideoProxy(from: proxy.fileURL, forHash: photo.hash)
+            }
         }
 
         let posterSize: Int64? = {

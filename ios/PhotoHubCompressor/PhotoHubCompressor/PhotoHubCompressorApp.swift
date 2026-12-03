@@ -223,6 +223,8 @@ struct PhotoHubCompressorApp: App {
             } else if phase == .active {
                 pruneStaleTempShareDirs()
                 BackgroundUploadTransport.shared.reconcileOrphanedTasks()
+                LocalProxyStore.shared.pruneProxiesAlreadyInPhotos()
+                LocalProxyStore.shared.enforceCacheLimit()
                 BackgroundBackupManager.shared.pruneMissingAssetsFromStaged()
                 if settings.nightlyAutoBackupEnabled && settings.notifyWhenBackgroundUploadFinishes && settings.isSignedIn {
                     BackgroundBackupManager.shared.requestNotificationPermissionIfNeeded()

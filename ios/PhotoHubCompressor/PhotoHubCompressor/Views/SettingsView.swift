@@ -652,13 +652,13 @@ struct SettingsView: View {
 
                     Button {
                         LocalProxySyncManager.shared.cancel()
-                        LocalProxyStore.shared.clearAll()
+                        LocalProxyStore.shared.clearMediaCache()
                         localProxyCacheBytes = LocalProxyStore.shared.totalStorageBytes()
                     } label: {
-                        Text("Clear")
+                        Text("Clear App Cache")
                             .font(.subheadline.weight(.semibold))
                             .foregroundColor(localProxyCacheBytes > 0 ? PhotoHubPalette.rose : PhotoHubPalette.muted)
-                            .padding(.horizontal, 16)
+                            .padding(.horizontal, 14)
                             .padding(.vertical, 12)
                             .background(PhotoHubPalette.rose.opacity(localProxyCacheBytes > 0 ? 0.11 : 0.05), in: Capsule())
                     }

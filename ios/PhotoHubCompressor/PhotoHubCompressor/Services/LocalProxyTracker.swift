@@ -717,6 +717,14 @@ final class LocalProxyTracker {
         if dirtyUploadedOriginals { defaults.set(uploadedOriginalMasterToAsset, forKey: uploadedOriginalMasterToAssetKey) }
     }
 
+    /// Unified local `PHAsset` resolver for `masterHash`, checking:
+    /// 1) restored/live original in Apple Photos, 2) still-live uploaded original, 3) compressed proxy in Apple Photos.
+    /// Verifies existence via `PHAsset.fetchAssets(withLocalIdentifiers:options:)` and lazily prunes stale IDs
+    /// when a user deletes an item from Apple Photos.
+    func resolveLocalAsset(forMasterHash masterHash: String) -> PHAsset? {
+        liveGalleryAsset(forMasterHash: masterHash)
+    }
+
     /// Returns the best live `PHAsset` currently in Apple Photos for `masterHash`,
     /// preferring restored original -> still-present uploaded original -> local compressed proxy.
     func liveGalleryAsset(forMasterHash masterHash: String) -> PHAsset? {
@@ -725,18 +733,61 @@ final class LocalProxyTracker {
         let orderedIds = candidateGalleryAssetIds(forMasterHash: masterHash)
         guard !orderedIds.isEmpty else { return nil }
         let fetched = PHAsset.fetchAssets(withLocalIdentifiers: orderedIds, options: nil)
-        guard fetched.count > 0 else { return nil }
         var byId: [String: PHAsset] = [:]
         for i in 0..<fetched.count {
             let a = fetched.object(at: i)
             byId[a.localIdentifier] = a
         }
+        // Lazily prune any candidate IDs that no longer exist in Apple Photos
+        let missingIds = orderedIds.filter { byId[$0] == nil }
+        if !missingIds.isEmpty {
+            pruneStaleAssetIds(missingIds, forMasterHash: masterHash)
+        }
+        guard !byId.isEmpty else { return nil }
         for candidateId in orderedIds {
             if let asset = byId[candidateId] {
                 return asset
             }
         }
         return fetched.firstObject
+    }
+
+    private func pruneStaleAssetIds(_ staleIds: [String], forMasterHash masterHash: String) {
+        let normMaster = masterHash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let staleSet = Set(staleIds)
+        guard !staleSet.isEmpty else { return }
+
+        lock.lock()
+        var dirtyAssets = false
+        var dirtyAssetToMaster = false
+        var dirtyMasterToAsset = false
+        var dirtyUploaded = false
+
+        for id in staleSet {
+            if assetIds.remove(id) != nil { dirtyAssets = true }
+            if assetToMaster.removeValue(forKey: id) != nil { dirtyAssetToMaster = true }
+            proxySizeBytesByAsset.removeValue(forKey: id)
+            uploadedOriginalAssetIds.remove(id)
+        }
+        if !normMaster.isEmpty {
+            if let mappedProxy = masterToAssetId[normMaster], staleSet.contains(mappedProxy) {
+                masterToAssetId.removeValue(forKey: normMaster)
+                dirtyMasterToAsset = true
+            }
+            if let mappedOrig = uploadedOriginalMasterToAsset[normMaster], staleSet.contains(mappedOrig) {
+                uploadedOriginalMasterToAsset.removeValue(forKey: normMaster)
+                dirtyUploaded = true
+            }
+        }
+
+        if dirtyAssets { defaults.set(Array(assetIds), forKey: assetIdsKey) }
+        if dirtyAssetToMaster { defaults.set(assetToMaster, forKey: assetToMasterKey) }
+        if dirtyMasterToAsset { defaults.set(masterToAssetId, forKey: masterToAssetKey) }
+        if dirtyUploaded { defaults.set(uploadedOriginalMasterToAsset, forKey: uploadedOriginalMasterToAssetKey) }
+        if dirtyAssets || dirtyAssetToMaster || dirtyMasterToAsset {
+            recomputeCachedSpaceSavedLocked()
+        }
+        lock.unlock()
     }
 
     func hasAnyLiveGalleryAsset(forMasterHash masterHash: String) -> Bool {
