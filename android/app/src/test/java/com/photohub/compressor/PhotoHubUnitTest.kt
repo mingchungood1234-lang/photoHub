@@ -15,6 +15,8 @@ import kotlinx.coroutines.runBlocking
 import com.photohub.compressor.network.ContentRangeInfo
 import com.photohub.compressor.network.DownloadRangePlanner
 import com.photohub.compressor.provider.PhotoHubDocumentIdParser
+import com.photohub.compressor.sync.SpaceSavedCalculator
+import com.photohub.compressor.sync.TrackedProxySizeEntry
 import com.photohub.compressor.viewmodel.BatchRestoreExecutor
 import com.photohub.compressor.viewmodel.BatchRestorePlanner
 import com.photohub.compressor.viewmodel.OrderedRestorePipelineBuffer
@@ -470,5 +472,38 @@ class PhotoHubUnitTest {
         cancelBuf.stop()
         assertEquals(listOf(99), discarded)
         assertNull(cancelBuf.takeNextInOrder())
+    }
+
+    @Test
+    fun `space saved calculator clamps negative items excludes restored or missing entries and resolves fallback`() {
+        val entries = listOf(
+            // Normal proxied photo: 10 MB original - 1 MB proxy = 9 MB saved
+            TrackedProxySizeEntry("hash_a", 10_000_000L, 1_000_000L, isProtected = false, existsOnDevice = true),
+            // Duplicate master hash should not double-count
+            TrackedProxySizeEntry("HASH_A", 10_000_000L, 1_000_000L, isProtected = false, existsOnDevice = true),
+            // Tiny file where proxy > original must clamp to 0 (never subtract from total)
+            TrackedProxySizeEntry("hash_tiny", 200_000L, 450_000L, isProtected = false, existsOnDevice = true),
+            // Restored / protected original must be excluded
+            TrackedProxySizeEntry("hash_restored", 25_000_000L, 2_000_000L, isProtected = true, existsOnDevice = true),
+            // Proxy deleted from phone must be excluded
+            TrackedProxySizeEntry("hash_deleted", 15_000_000L, 1_500_000L, isProtected = false, existsOnDevice = false),
+            // 4K video proxy: 120 MB original - 8 MB proxy = 112 MB saved
+            TrackedProxySizeEntry("hash_video", 120_000_000L, 8_000_000L, isProtected = false, existsOnDevice = true)
+        )
+        assertEquals(121_000_000L, SpaceSavedCalculator.computeSpaceSavedBytes(entries))
+
+        // Prefer reconciled local bytes when > 0, else fall back to server node estimate, else staged bytes
+        assertEquals(
+            121_000_000L,
+            SpaceSavedCalculator.resolveDisplaySavedBytes(121_000_000L, 90_000_000L, 5_000_000L)
+        )
+        assertEquals(
+            90_000_000L,
+            SpaceSavedCalculator.resolveDisplaySavedBytes(0L, 90_000_000L, 5_000_000L)
+        )
+        assertEquals(
+            5_000_000L,
+            SpaceSavedCalculator.resolveDisplaySavedBytes(0L, null, 5_000_000L)
+        )
     }
 }

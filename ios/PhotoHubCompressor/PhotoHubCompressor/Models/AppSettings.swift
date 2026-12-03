@@ -136,6 +136,38 @@ struct ServerStorageInfo: Codable, Equatable, Sendable {
     let remainingBytes: Int64?
     let diskTotalBytes: Int64?
     let diskFreeBytes: Int64?
+    let proxiedItemCount: Int?
+    let proxiedOriginalsBytes: Int64?
+    let proxiedBytes: Int64?
+    let estimatedSpaceSavedBytes: Int64?
+
+    init(
+        usedBytes: Int64,
+        mastersBytes: Int64?,
+        proxiesBytes: Int64?,
+        itemCount: Int?,
+        quotaBytes: Int64?,
+        remainingBytes: Int64?,
+        diskTotalBytes: Int64?,
+        diskFreeBytes: Int64?,
+        proxiedItemCount: Int? = nil,
+        proxiedOriginalsBytes: Int64? = nil,
+        proxiedBytes: Int64? = nil,
+        estimatedSpaceSavedBytes: Int64? = nil
+    ) {
+        self.usedBytes = usedBytes
+        self.mastersBytes = mastersBytes
+        self.proxiesBytes = proxiesBytes
+        self.itemCount = itemCount
+        self.quotaBytes = quotaBytes
+        self.remainingBytes = remainingBytes
+        self.diskTotalBytes = diskTotalBytes
+        self.diskFreeBytes = diskFreeBytes
+        self.proxiedItemCount = proxiedItemCount
+        self.proxiedOriginalsBytes = proxiedOriginalsBytes
+        self.proxiedBytes = proxiedBytes
+        self.estimatedSpaceSavedBytes = estimatedSpaceSavedBytes
+    }
 
     var effectiveLimitBytes: Int64? {
         if let quotaBytes, quotaBytes > 0 { return quotaBytes }

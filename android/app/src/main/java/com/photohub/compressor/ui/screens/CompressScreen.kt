@@ -58,6 +58,8 @@ fun CompressScreen(
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
+    val tracker = remember(context) { com.photohub.compressor.sync.LocalProxyTracker.getInstance(context) }
+    val reconciledLocalSavedBytes by tracker.reconciledSpaceSavedFlow.collectAsStateWithLifecycle()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val duplicateState by viewModel.duplicateCleanerState.collectAsStateWithLifecycle()
     val settingsState by settings.state.collectAsStateWithLifecycle()
@@ -604,7 +606,11 @@ fun CompressScreen(
                                 value = backedUpCount?.toString() ?: "—",
                                 modifier = Modifier.weight(1f)
                             )
-                            val savedTotal = uiState.totalSavedBytes + bgState.stagedSavedBytes
+                            val savedTotal = com.photohub.compressor.sync.SpaceSavedCalculator.resolveDisplaySavedBytes(
+                                reconciledLocalBytes = reconciledLocalSavedBytes,
+                                serverEstimatedSavedBytes = settingsState.serverStorage?.estimatedSpaceSavedBytes,
+                                stagedSavedBytes = bgState.stagedSavedBytes
+                            )
                             BackupMetricItem(
                                 label = "Space Saved",
                                 value = if (savedTotal > 0L) Formatter.formatFileSize(context, savedTotal) else "0 B",

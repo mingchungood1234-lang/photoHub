@@ -3,6 +3,10 @@ package com.photohub.compressor.sync
 import android.content.Context
 import android.net.Uri
 import android.provider.MediaStore
+import com.photohub.compressor.data.ServerPhoto
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Collections
@@ -19,6 +23,42 @@ data class ReconciledProxyLink(
     val masterHash: String,
     val originalName: String
 )
+
+data class TrackedProxySizeEntry(
+    val masterHash: String,
+    val masterSizeBytes: Long,
+    val localProxySizeBytes: Long,
+    val isProtected: Boolean = false,
+    val existsOnDevice: Boolean = true
+)
+
+object SpaceSavedCalculator {
+    fun computeSpaceSavedBytes(entries: Collection<TrackedProxySizeEntry>): Long {
+        var total = 0L
+        val seenMasters = HashSet<String>()
+        for (entry in entries) {
+            val norm = entry.masterHash.trim().lowercase()
+            if (norm.isEmpty() || !seenMasters.add(norm)) continue
+            if (!entry.existsOnDevice || entry.isProtected) continue
+            if (entry.masterSizeBytes <= 0L) continue
+            val saved = (entry.masterSizeBytes - entry.localProxySizeBytes.coerceAtLeast(0L)).coerceAtLeast(0L)
+            total += saved
+        }
+        return total
+    }
+
+    fun resolveDisplaySavedBytes(
+        reconciledLocalBytes: Long?,
+        serverEstimatedSavedBytes: Long?,
+        stagedSavedBytes: Long = 0L
+    ): Long {
+        val local = reconciledLocalBytes?.takeIf { it > 0L }
+        if (local != null) return local
+        val server = serverEstimatedSavedBytes?.takeIf { it > 0L }
+        if (server != null) return server
+        return stagedSavedBytes.coerceAtLeast(0L)
+    }
+}
 
 /**
  * Persists locally compressed proxy URIs, SHA-256 hashes, master-hash mappings,
@@ -52,6 +92,10 @@ class LocalProxyTracker private constructor(context: Context) {
         .filter { it.isNotBlank() }
         .toMutableSet()
     private val pendingProtectionSyncMasters = loadSet(KEY_PENDING_PROTECTION_SYNC)
+    private val masterSizeBytesByHash = loadLongMap(KEY_MASTER_SIZE_BYTES)
+    private val proxySizeBytesByAsset = loadLongMap(KEY_PROXY_SIZE_BYTES)
+    private val _reconciledSpaceSavedBytes = MutableStateFlow(prefs.getLong(KEY_RECONCILED_SAVED_BYTES, 0L))
+    val reconciledSpaceSavedFlow: StateFlow<Long> = _reconciledSpaceSavedBytes.asStateFlow()
 
     // Lock-free hot-path caches for smooth Cloud grid scrolling (zero Binder IPC per tile).
     private val resolvedLiveUriCache = ConcurrentHashMap<String, Uri>()
@@ -120,7 +164,9 @@ class LocalProxyTracker private constructor(context: Context) {
         proxySha256: String,
         masterHash: String? = null,
         originalName: String? = null,
-        additionalProxyHashes: List<String> = emptyList()
+        additionalProxyHashes: List<String> = emptyList(),
+        masterSizeBytes: Long? = null,
+        localProxySizeBytes: Long? = null
     ) {
         synchronized(lock) {
             val allProxyHashes = (listOf(proxySha256) + additionalProxyHashes)
@@ -154,12 +200,23 @@ class LocalProxyTracker private constructor(context: Context) {
                     }
                     saveMap(KEY_PROXY_HASH_TO_MASTER, proxyHashToMaster)
                 }
+                if (masterSizeBytes != null && masterSizeBytes > 0L) {
+                    masterSizeBytesByHash[normMaster] = masterSizeBytes
+                    saveLongMap(KEY_MASTER_SIZE_BYTES, masterSizeBytesByHash)
+                }
+            }
+
+            if (localProxySizeBytes != null && localProxySizeBytes >= 0L) {
+                proxySizeBytesByAsset[assetId] = localProxySizeBytes
+                saveLongMap(KEY_PROXY_SIZE_BYTES, proxySizeBytesByAsset)
             }
 
             if (!originalName.isNullOrBlank()) {
                 assetToFilename[assetId] = originalName
                 saveMap(KEY_ASSET_TO_FILENAME, assetToFilename)
             }
+
+            recomputeCachedSpaceSavedLocked()
         }
     }
 
@@ -259,6 +316,7 @@ class LocalProxyTracker private constructor(context: Context) {
                 restoredMasterHashes.add(normMaster)
                 saveSet(KEY_RESTORED_MASTERS, restoredMasterHashes)
             }
+            recomputeCachedSpaceSavedLocked()
         }
     }
 
@@ -703,6 +761,142 @@ class LocalProxyTracker private constructor(context: Context) {
         }
     }
 
+    private fun queryLiveMediaStoreSize(rawUri: String): Long? {
+        if (rawUri.isBlank()) return null
+        val uri = runCatching { Uri.parse(rawUri) }.getOrNull() ?: return null
+        return runCatching {
+            val cols = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                arrayOf(MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.IS_TRASHED)
+            } else {
+                arrayOf(MediaStore.MediaColumns.SIZE)
+            }
+            appContext.contentResolver.query(uri, cols, null, null, null)?.use { cursor ->
+                if (!cursor.moveToFirst()) return@use null
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                    val trashedIdx = cursor.getColumnIndex(MediaStore.MediaColumns.IS_TRASHED)
+                    if (trashedIdx >= 0 && cursor.getInt(trashedIdx) != 0) return@use null
+                }
+                val sizeIdx = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                if (sizeIdx >= 0) cursor.getLong(sizeIdx).coerceAtLeast(0L) else 0L
+            }
+        }.getOrNull()
+    }
+
+    private fun recomputeCachedSpaceSavedLocked(): Long {
+        val entries = mutableListOf<TrackedProxySizeEntry>()
+        for ((assetId, rawMaster) in assetToMaster) {
+            val normMaster = rawMaster.trim().lowercase()
+            if (normMaster.isEmpty()) continue
+            val isProtected = restoredMasterHashes.contains(normMaster) || restoredAssetIds.contains(assetId)
+            val masterBytes = masterSizeBytesByHash[normMaster] ?: 0L
+            val proxyBytes = proxySizeBytesByAsset[assetId] ?: 0L
+            entries.add(
+                TrackedProxySizeEntry(
+                    masterHash = normMaster,
+                    masterSizeBytes = masterBytes,
+                    localProxySizeBytes = proxyBytes,
+                    isProtected = isProtected,
+                    existsOnDevice = true
+                )
+            )
+        }
+        val total = SpaceSavedCalculator.computeSpaceSavedBytes(entries)
+        if (_reconciledSpaceSavedBytes.value != total) {
+            _reconciledSpaceSavedBytes.value = total
+        }
+        prefs.edit().putLong(KEY_RECONCILED_SAVED_BYTES, total).apply()
+        return total
+    }
+
+    /**
+     * Reconciles on-device space saved using authoritative storage-node original sizes minus
+     * live MediaStore local proxy sizes, excluding restored/protected originals and backfilling
+     * missing master sizes (e.g., after app reinstall or migration).
+     */
+    fun reconcileSpaceSavedWithServerPhotos(serverPhotos: List<ServerPhoto>): Long {
+        val serverByHash = HashMap<String, ServerPhoto>(serverPhotos.size)
+        for (p in serverPhotos) {
+            val norm = p.hash.trim().lowercase()
+            if (norm.isNotEmpty()) serverByHash[norm] = p
+        }
+
+        val trackedSnapshot: List<Pair<String, String>> = synchronized(lock) {
+            assetToMaster.entries.map { it.key to it.value }
+        }
+
+        val liveSizeByAsset = HashMap<String, Long?>()
+        for ((assetId, _) in trackedSnapshot) {
+            liveSizeByAsset[assetId] = queryLiveMediaStoreSize(assetId)
+        }
+
+        return synchronized(lock) {
+            var masterSizesDirty = false
+            var proxySizesDirty = false
+            val entries = mutableListOf<TrackedProxySizeEntry>()
+
+            for ((assetId, rawMaster) in trackedSnapshot) {
+                val normMaster = rawMaster.trim().lowercase()
+                if (normMaster.isEmpty()) continue
+                val serverPhoto = serverByHash[normMaster]
+                if (serverPhoto != null && serverPhoto.size > 0L && masterSizeBytesByHash[normMaster] != serverPhoto.size) {
+                    masterSizeBytesByHash[normMaster] = serverPhoto.size
+                    masterSizesDirty = true
+                }
+                val liveSize = liveSizeByAsset[assetId]
+                val existsOnDevice = liveSize != null
+                if (liveSize != null && proxySizeBytesByAsset[assetId] != liveSize) {
+                    proxySizeBytesByAsset[assetId] = liveSize
+                    proxySizesDirty = true
+                }
+                val isProtected = restoredMasterHashes.contains(normMaster) ||
+                    restoredAssetIds.contains(assetId) ||
+                    (serverPhoto?.keepOriginalOnDevice == true)
+                val masterBytes = masterSizeBytesByHash[normMaster] ?: serverPhoto?.size ?: 0L
+                val proxyBytes = liveSize ?: proxySizeBytesByAsset[assetId] ?: 0L
+                entries.add(
+                    TrackedProxySizeEntry(
+                        masterHash = normMaster,
+                        masterSizeBytes = masterBytes,
+                        localProxySizeBytes = proxyBytes,
+                        isProtected = isProtected,
+                        existsOnDevice = existsOnDevice
+                    )
+                )
+            }
+
+            if (masterSizesDirty) saveLongMap(KEY_MASTER_SIZE_BYTES, masterSizeBytesByHash)
+            if (proxySizesDirty) saveLongMap(KEY_PROXY_SIZE_BYTES, proxySizeBytesByAsset)
+
+            val total = SpaceSavedCalculator.computeSpaceSavedBytes(entries)
+            _reconciledSpaceSavedBytes.value = total
+            prefs.edit().putLong(KEY_RECONCILED_SAVED_BYTES, total).apply()
+            total
+        }
+    }
+
+    private fun loadLongMap(key: String): MutableMap<String, Long> {
+        val raw = prefs.getString(key, null) ?: return mutableMapOf()
+        return try {
+            val obj = JSONObject(raw)
+            val map = mutableMapOf<String, Long>()
+            val iter = obj.keys()
+            while (iter.hasNext()) {
+                val k = iter.next()
+                val v = obj.optLong(k, -1L)
+                if (v >= 0L) map[k] = v
+            }
+            map
+        } catch (_: Exception) {
+            mutableMapOf()
+        }
+    }
+
+    private fun saveLongMap(key: String, map: Map<String, Long>) {
+        val obj = JSONObject()
+        for ((k, v) in map) obj.put(k, v)
+        prefs.edit().putString(key, obj.toString()).apply()
+    }
+
     private fun saveMap(key: String, map: Map<String, String>) {
         val obj = JSONObject()
         for ((k, v) in map) obj.put(k, v)
@@ -722,6 +916,9 @@ class LocalProxyTracker private constructor(context: Context) {
         private const val KEY_RESTORED_ASSET_TO_MASTER = "photohub_restored_asset_to_master"
         private const val KEY_UPLOADED_ORIGINAL_MASTER_TO_ASSET = "photohub_uploaded_original_master_to_asset"
         private const val KEY_PENDING_PROTECTION_SYNC = "photohub_pending_protection_sync_masters"
+        private const val KEY_MASTER_SIZE_BYTES = "photohub_proxy_master_size_bytes"
+        private const val KEY_PROXY_SIZE_BYTES = "photohub_proxy_local_size_bytes"
+        private const val KEY_RECONCILED_SAVED_BYTES = "photohub_reconciled_space_saved_bytes"
 
         @Volatile
         private var instance: LocalProxyTracker? = null

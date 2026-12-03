@@ -61,6 +61,7 @@ function createProxyController({ config }) {
           proxyBase64,
           proxyFormat,
           videoProxyBase64,
+          deviceProxySize,
         } = req.body || {};
         if (!masterHash || !proxyHash) {
           return res.status(400).json({
@@ -99,6 +100,12 @@ function createProxyController({ config }) {
         }
 
         const proxyMeta = {};
+        if (deviceProxySize !== undefined && deviceProxySize !== null && deviceProxySize !== '') {
+          const parsedDeviceSize = Number(deviceProxySize);
+          if (Number.isFinite(parsedDeviceSize) && parsedDeviceSize >= 0) {
+            proxyMeta.deviceProxySize = Math.round(parsedDeviceSize);
+          }
+        }
         const storeInS3 = shouldStoreProxyInS3(lookupResult.record);
         const proxiesDir = path.join(storageDir, '.proxies');
 
@@ -221,6 +228,7 @@ function createProxyController({ config }) {
           proxyHash: updated.proxyHash,
           proxySize: updated.proxySize || null,
           videoProxySize: updated.videoProxySize || null,
+          deviceProxySize: typeof updated.deviceProxySize === 'number' ? updated.deviceProxySize : null,
           proxyStorageType: updated.proxyStorageType || 'disk',
           videoProxyStorageType: updated.videoProxyStorageType || null,
           savedPath: updated.relativePath,

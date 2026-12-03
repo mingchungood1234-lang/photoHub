@@ -288,6 +288,7 @@ final class LocalProxySyncManager: ObservableObject {
                 forMasterHashes: reconciledProxies.map(\.masterHash) + reconciledOriginals.map(\.masterHash)
             )
         }
+        tracker.reconcileSpaceSaved(withServerPhotos: photos)
 
         guard !workItems.isEmpty else {
             await MainActor.run {

@@ -13,6 +13,7 @@ struct LibraryView: View {
     @State private var showingProxyDetectorPicker: Bool = false
     @State private var showingCleanupPreviewSheet: Bool = false
     @State private var showingDuplicateCleanerSheet: Bool = false
+    @State private var reconciledLocalSavedBytes: Int64 = LocalProxyTracker.shared.reconciledSpaceSavedBytes
 
     private var isBackupOnlyMode: Bool {
         (BackupStorageMode(rawValue: backupStorageModeRaw) ?? .optimizeStorage) == .backupOnly
@@ -273,6 +274,9 @@ struct LibraryView: View {
             .onReceive(NotificationCenter.default.publisher(for: .photoHubUploadCoordinatorDidChange)) { _ in
                 viewModel.syncBackgroundStateToCandidates()
             }
+            .onReceive(NotificationCenter.default.publisher(for: .photoHubSpaceSavedDidChange)) { _ in
+                reconciledLocalSavedBytes = LocalProxyTracker.shared.reconciledSpaceSavedBytes
+            }
             .onAppear {
                 bgManager.pruneMissingAssetsFromStaged()
                 if viewModel.candidates.isEmpty {
@@ -284,7 +288,11 @@ struct LibraryView: View {
 
     private var statusSummaryCard: some View {
         let backedUpCountText = settings.serverStorage?.itemCount.map { "\($0)" } ?? "—"
-        let totalSaved = viewModel.totalSavedBytes + bgManager.stagedSavedBytes
+        let totalSaved = SpaceSavedCalculator.resolveDisplaySavedBytes(
+            reconciledLocalBytes: reconciledLocalSavedBytes,
+            serverEstimatedSavedBytes: settings.serverStorage?.estimatedSpaceSavedBytes,
+            stagedSavedBytes: bgManager.stagedSavedBytes
+        )
         let savedText = totalSaved > 0
             ? ByteCountFormatter.string(fromByteCount: totalSaved, countStyle: .file)
             : "0 B"

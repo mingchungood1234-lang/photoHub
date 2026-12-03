@@ -835,13 +835,20 @@ class PhotoHubApiClient(
         assetId: String,
         proxyFile: File? = null,
         proxyFormat: String = "jpeg",
-        videoProxyFile: File? = null
+        videoProxyFile: File? = null,
+        deviceProxySize: Long? = null
     ) = withContext(Dispatchers.IO) {
+        val effectiveDeviceProxySize = deviceProxySize
+            ?: videoProxyFile?.takeIf { it.exists() }?.length()
+            ?: proxyFile?.takeIf { it.exists() }?.length()
         val payload = JSONObject().apply {
             put("masterHash", masterHash)
             put("proxyHash", proxyHash)
             put("assetId", assetId)
             put("proxyFormat", proxyFormat)
+            if (effectiveDeviceProxySize != null && effectiveDeviceProxySize >= 0L) {
+                put("deviceProxySize", effectiveDeviceProxySize)
+            }
             if (proxyFile != null && proxyFile.exists()) {
                 put("proxyBase64", Base64.encodeToString(proxyFile.readBytes(), Base64.NO_WRAP))
             }

@@ -1,6 +1,43 @@
 import Foundation
 import Photos
 
+extension Notification.Name {
+    static let photoHubSpaceSavedDidChange = Notification.Name("photoHubSpaceSavedDidChange")
+}
+
+struct TrackedProxySizeEntry: Sendable {
+    let masterHash: String
+    let masterSizeBytes: Int64
+    let localProxySizeBytes: Int64
+    let isProtected: Bool
+    let existsOnDevice: Bool
+}
+
+enum SpaceSavedCalculator {
+    static func computeSpaceSavedBytes(_ entries: [TrackedProxySizeEntry]) -> Int64 {
+        var total: Int64 = 0
+        var seenMasters = Set<String>()
+        for entry in entries {
+            let norm = entry.masterHash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !norm.isEmpty, seenMasters.insert(norm).inserted else { continue }
+            guard entry.existsOnDevice, !entry.isProtected, entry.masterSizeBytes > 0 else { continue }
+            let saved = max(Int64(0), entry.masterSizeBytes - max(Int64(0), entry.localProxySizeBytes))
+            total += saved
+        }
+        return total
+    }
+
+    static func resolveDisplaySavedBytes(
+        reconciledLocalBytes: Int64?,
+        serverEstimatedSavedBytes: Int64?,
+        stagedSavedBytes: Int64 = 0
+    ) -> Int64 {
+        if let local = reconciledLocalBytes, local > 0 { return local }
+        if let server = serverEstimatedSavedBytes, server > 0 { return server }
+        return max(Int64(0), stagedSavedBytes)
+    }
+}
+
 /// Persists locally compressed proxy identifiers, SHA-256 hashes, and master-hash mappings
 /// so proxies are never re-uploaded and can be resolved back to their original master on the server.
 final class LocalProxyTracker {
@@ -20,6 +57,9 @@ final class LocalProxyTracker {
     private let restoredAssetToMasterKey = "photohub_restored_asset_to_master"
     private let uploadedOriginalMasterToAssetKey = "photohub_uploaded_original_master_to_asset"
     private let pendingProtectionSyncKey = "photohub_pending_protection_sync_masters"
+    private let masterSizeBytesKey = "photohub_proxy_master_size_bytes"
+    private let proxySizeBytesKey = "photohub_proxy_local_size_bytes"
+    private let reconciledSavedBytesKey = "photohub_reconciled_space_saved_bytes"
 
     private var assetIds: Set<String>
     private var proxyHashes: Set<String>
@@ -35,6 +75,15 @@ final class LocalProxyTracker {
     private var uploadedOriginalMasterToAsset: [String: String]
     private var uploadedOriginalAssetIds: Set<String>
     private var pendingProtectionSyncMasters: Set<String>
+    private var masterSizeBytesByHash: [String: Int64]
+    private var proxySizeBytesByAsset: [String: Int64]
+    private var cachedReconciledSpaceSavedBytes: Int64
+
+    var reconciledSpaceSavedBytes: Int64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return cachedReconciledSpaceSavedBytes
+    }
 
     private init() {
         self.assetIds = Set(defaults.stringArray(forKey: assetIdsKey) ?? [])
@@ -58,6 +107,22 @@ final class LocalProxyTracker {
         self.uploadedOriginalMasterToAsset = uploadedMap
         self.uploadedOriginalAssetIds = Set(uploadedMap.values.filter { !$0.isEmpty })
         self.pendingProtectionSyncMasters = Set(defaults.stringArray(forKey: pendingProtectionSyncKey) ?? [])
+        self.masterSizeBytesByHash = Self.loadInt64Map(defaults: defaults, key: masterSizeBytesKey)
+        self.proxySizeBytesByAsset = Self.loadInt64Map(defaults: defaults, key: proxySizeBytesKey)
+        self.cachedReconciledSpaceSavedBytes = Int64(defaults.object(forKey: reconciledSavedBytesKey) as? NSNumber ?? 0)
+    }
+
+    private static func loadInt64Map(defaults: UserDefaults, key: String) -> [String: Int64] {
+        guard let raw = defaults.dictionary(forKey: key) else { return [:] }
+        var out: [String: Int64] = [:]
+        out.reserveCapacity(raw.count)
+        for (k, v) in raw {
+            if let num = v as? NSNumber {
+                let iv = num.int64Value
+                if iv >= 0 { out[k] = iv }
+            }
+        }
+        return out
     }
 
     func isKnownProxy(assetId: String) -> Bool {
@@ -142,10 +207,11 @@ final class LocalProxyTracker {
         assetId: String,
         proxySha256: String,
         masterHash: String? = nil,
-        originalName: String? = nil
+        originalName: String? = nil,
+        masterSizeBytes: Int64? = nil,
+        localProxySizeBytes: Int64? = nil
     ) {
         lock.lock()
-        defer { lock.unlock() }
 
         let normProxy = proxySha256.lowercased()
         assetIds.insert(assetId)
@@ -168,12 +234,25 @@ final class LocalProxyTracker {
                 proxyHashToMaster[normProxy] = normMaster
                 defaults.set(proxyHashToMaster, forKey: proxyHashToMasterKey)
             }
+            if let masterSizeBytes, masterSizeBytes > 0 {
+                masterSizeBytesByHash[normMaster] = masterSizeBytes
+                defaults.set(masterSizeBytesByHash.mapValues { NSNumber(value: $0) }, forKey: masterSizeBytesKey)
+            }
+        }
+
+        if let localProxySizeBytes, localProxySizeBytes >= 0 {
+            proxySizeBytesByAsset[assetId] = localProxySizeBytes
+            defaults.set(proxySizeBytesByAsset.mapValues { NSNumber(value: $0) }, forKey: proxySizeBytesKey)
         }
 
         if let originalName, !originalName.isEmpty {
             assetToFilename[assetId] = originalName
             defaults.set(assetToFilename, forKey: assetToFilenameKey)
         }
+
+        recomputeCachedSpaceSavedLocked()
+        lock.unlock()
+        postSpaceSavedNotification()
     }
 
     /// Returns all tracked local compressed proxy `PHAsset.localIdentifier`s for the given master hashes,
@@ -269,7 +348,9 @@ final class LocalProxyTracker {
             restoredMasterHashes.insert(normMaster)
             defaults.set(Array(restoredMasterHashes), forKey: restoredMastersKey)
         }
+        recomputeCachedSpaceSavedLocked()
         lock.unlock()
+        postSpaceSavedNotification()
     }
 
     func clearRestoredProtection(masterHash: String) {
@@ -662,6 +743,121 @@ final class LocalProxyTracker {
         liveGalleryAsset(forMasterHash: masterHash) != nil
     }
 
+    private func postSpaceSavedNotification() {
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .photoHubSpaceSavedDidChange, object: nil)
+        }
+    }
+
+    private func recomputeCachedSpaceSavedLocked() {
+        var entries: [TrackedProxySizeEntry] = []
+        entries.reserveCapacity(assetToMaster.count)
+        for (assetId, rawMaster) in assetToMaster {
+            let normMaster = rawMaster.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !normMaster.isEmpty else { continue }
+            let isProtected = restoredMasterHashes.contains(normMaster) || restoredAssetIds.contains(assetId)
+            entries.append(
+                TrackedProxySizeEntry(
+                    masterHash: normMaster,
+                    masterSizeBytes: masterSizeBytesByHash[normMaster] ?? 0,
+                    localProxySizeBytes: proxySizeBytesByAsset[assetId] ?? 0,
+                    isProtected: isProtected,
+                    existsOnDevice: true
+                )
+            )
+        }
+        let total = SpaceSavedCalculator.computeSpaceSavedBytes(entries)
+        cachedReconciledSpaceSavedBytes = total
+        defaults.set(NSNumber(value: total), forKey: reconciledSavedBytesKey)
+    }
+
+    /// Reconciles on-device space saved using storage-node original sizes minus live `PHAsset`
+    /// local proxy byte sizes, excluding restored/protected items and self-healing missing master sizes.
+    @discardableResult
+    func reconcileSpaceSaved(withServerPhotos serverPhotos: [ServerPhoto]) -> Int64 {
+        var serverByHash: [String: ServerPhoto] = [:]
+        serverByHash.reserveCapacity(serverPhotos.count)
+        for photo in serverPhotos {
+            let norm = photo.hash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !norm.isEmpty { serverByHash[norm] = photo }
+        }
+
+        lock.lock()
+        let trackedSnapshot = Array(assetToMaster)
+        lock.unlock()
+
+        let trackedIds = trackedSnapshot.map(\.key)
+        var liveSizeByAsset: [String: Int64] = [:]
+        if !trackedIds.isEmpty {
+            let auth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+            if auth == .authorized || auth == .limited {
+                let fetched = PHAsset.fetchAssets(withLocalIdentifiers: trackedIds, options: nil)
+                for i in 0..<fetched.count {
+                    let asset = fetched.object(at: i)
+                    let resources = PHAssetResource.assetResources(for: asset)
+                    var sizeBytes: Int64 = 0
+                    for res in resources {
+                        if let sz = (res.value(forKey: "fileSize") as? NSNumber)?.int64Value, sz > 0 {
+                            sizeBytes += sz
+                        }
+                    }
+                    liveSizeByAsset[asset.localIdentifier] = sizeBytes
+                }
+            }
+        }
+
+        lock.lock()
+        var masterDirty = false
+        var proxyDirty = false
+        var entries: [TrackedProxySizeEntry] = []
+        entries.reserveCapacity(trackedSnapshot.count)
+
+        for (assetId, rawMaster) in trackedSnapshot {
+            let normMaster = rawMaster.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !normMaster.isEmpty else { continue }
+            let serverPhoto = serverByHash[normMaster]
+            if let serverPhoto, serverPhoto.size > 0, masterSizeBytesByHash[normMaster] != serverPhoto.size {
+                masterSizeBytesByHash[normMaster] = serverPhoto.size
+                masterDirty = true
+            }
+            let liveSize = liveSizeByAsset[assetId]
+            let existsOnDevice = liveSize != nil
+            if let liveSize, liveSize >= 0, proxySizeBytesByAsset[assetId] != liveSize {
+                proxySizeBytesByAsset[assetId] = liveSize
+                proxyDirty = true
+            }
+            let isProtected = restoredMasterHashes.contains(normMaster)
+                || restoredAssetIds.contains(assetId)
+                || (serverPhoto?.keepOriginalOnDevice == true)
+            let masterBytes = masterSizeBytesByHash[normMaster] ?? serverPhoto?.size ?? 0
+            let proxyBytes = liveSize ?? proxySizeBytesByAsset[assetId] ?? 0
+            entries.append(
+                TrackedProxySizeEntry(
+                    masterHash: normMaster,
+                    masterSizeBytes: masterBytes,
+                    localProxySizeBytes: proxyBytes,
+                    isProtected: isProtected,
+                    existsOnDevice: existsOnDevice
+                )
+            )
+        }
+
+        if masterDirty {
+            defaults.set(masterSizeBytesByHash.mapValues { NSNumber(value: $0) }, forKey: masterSizeBytesKey)
+        }
+        if proxyDirty {
+            defaults.set(proxySizeBytesByAsset.mapValues { NSNumber(value: $0) }, forKey: proxySizeBytesKey)
+        }
+
+        let total = SpaceSavedCalculator.computeSpaceSavedBytes(entries)
+        cachedReconciledSpaceSavedBytes = total
+        defaults.set(NSNumber(value: total), forKey: reconciledSavedBytesKey)
+        lock.unlock()
+
+        postSpaceSavedNotification()
+        return total
+    }
+
     func clearAll() {
         lock.lock()
         defer { lock.unlock() }
@@ -679,6 +875,9 @@ final class LocalProxyTracker {
         uploadedOriginalMasterToAsset.removeAll()
         uploadedOriginalAssetIds.removeAll()
         pendingProtectionSyncMasters.removeAll()
+        masterSizeBytesByHash.removeAll()
+        proxySizeBytesByAsset.removeAll()
+        cachedReconciledSpaceSavedBytes = 0
         defaults.removeObject(forKey: assetIdsKey)
         defaults.removeObject(forKey: proxyHashesKey)
         defaults.removeObject(forKey: assetToMasterKey)
@@ -691,5 +890,8 @@ final class LocalProxyTracker {
         defaults.removeObject(forKey: restoredAssetToMasterKey)
         defaults.removeObject(forKey: uploadedOriginalMasterToAssetKey)
         defaults.removeObject(forKey: pendingProtectionSyncKey)
+        defaults.removeObject(forKey: masterSizeBytesKey)
+        defaults.removeObject(forKey: proxySizeBytesKey)
+        defaults.removeObject(forKey: reconciledSavedBytesKey)
     }
 }

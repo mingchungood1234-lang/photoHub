@@ -810,6 +810,14 @@ class HashIndex {
     if (proxyMeta.videoProxySize) {
       record.videoProxySize = Number(proxyMeta.videoProxySize);
     }
+    if (
+      proxyMeta.deviceProxySize !== undefined &&
+      proxyMeta.deviceProxySize !== null &&
+      Number.isFinite(Number(proxyMeta.deviceProxySize)) &&
+      Number(proxyMeta.deviceProxySize) >= 0
+    ) {
+      record.deviceProxySize = Math.round(Number(proxyMeta.deviceProxySize));
+    }
     record.proxyRegisteredAt = new Date().toISOString();
 
     this.records.set(normMaster, record);
@@ -1349,6 +1357,10 @@ class HashIndex {
     let trashBytes = 0;
     let activeItemCount = 0;
     let trashItemCount = 0;
+    let proxiedItemCount = 0;
+    let proxiedOriginalsBytes = 0;
+    let proxiedBytes = 0;
+    let estimatedSpaceSavedBytes = 0;
     const unique = this._getUniqueMasterRecords({ includeTrashed: true });
     for (const { entry } of unique) {
       const m = Number(entry.size) || 0;
@@ -1360,6 +1372,29 @@ class HashIndex {
         trashBytes += m + p;
       } else {
         activeItemCount += 1;
+        const hasProxy = Boolean(
+          entry.proxyHash || entry.proxyRelativePath || entry.videoProxyRelativePath
+        );
+        if (hasProxy && !entry.keepOriginalOnDevice) {
+          const isVideo = /\.(?:mov|mp4|m4v|3gp|avi)$/i.test(
+            String(entry.originalName || entry.relativePath || '')
+          );
+          const hasDeviceSize =
+            typeof entry.deviceProxySize === 'number' &&
+            Number.isFinite(entry.deviceProxySize) &&
+            entry.deviceProxySize >= 0;
+          const effectiveProxySize = hasDeviceSize
+            ? entry.deviceProxySize
+            : isVideo && Number(entry.videoProxySize) > 0
+              ? Number(entry.videoProxySize)
+              : Number(entry.proxySize) > 0
+                ? Number(entry.proxySize)
+                : 0;
+          proxiedItemCount += 1;
+          proxiedOriginalsBytes += m;
+          proxiedBytes += effectiveProxySize;
+          estimatedSpaceSavedBytes += Math.max(0, m - effectiveProxySize);
+        }
       }
     }
     this._cachedStorageUsage = {
@@ -1369,6 +1404,10 @@ class HashIndex {
       proxiesBytes,
       trashBytes,
       usedBytes: mastersBytes + proxiesBytes,
+      proxiedItemCount,
+      proxiedOriginalsBytes,
+      proxiedBytes,
+      estimatedSpaceSavedBytes,
     };
     return { ...this._cachedStorageUsage };
   }

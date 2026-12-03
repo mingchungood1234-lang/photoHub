@@ -6738,3 +6738,110 @@ test('63) DNG RAW embedded JPEG preview extraction (II/MM, SubIFD selection, CFA
     'Preview-less DNG must not write any broken green image to thumb-cache'
   );
 });
+
+test('64) Space Saved accounting: deviceProxySize persistence, protected/trashed/un-proxied exclusion, and per-item zero clamping', async (t) => {
+  const ctx = await startTestServer({
+    apiKey: 'savings-key',
+    requireAuth: true,
+    rateLimitEnabled: false,
+  });
+  t.after(() => ctx.cleanup());
+  const headers = { 'X-API-Key': 'savings-key', 'X-Skip-Auto-Proxy': '1' };
+
+  const uploadBuf = async (name, contentType, sizeBytes, fillByte) => {
+    const buf = Buffer.alloc(sizeBytes, fillByte);
+    const res = await ctx.request('/api/upload', {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': contentType, 'X-File-Name': name },
+      body: buf,
+    });
+    assert.equal(res.status, 200);
+    return (await res.json()).hash;
+  };
+
+  // 1. Normal proxied photo: 10,000 B original, 1,200 B deviceProxySize -> saves 8,800 B
+  const hNormal = await uploadBuf('NORMAL_10K.JPG', 'image/jpeg', 10000, 0x41);
+  const regNormal = await ctx.request('/api/proxy/register', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      masterHash: hNormal,
+      proxyHash: 'a'.repeat(64),
+      assetId: 'asset-normal',
+      deviceProxySize: 1200,
+    }),
+  });
+  assert.equal(regNormal.status, 200);
+  const regNormalBody = await regNormal.json();
+  assert.equal(regNormalBody.deviceProxySize, 1200);
+
+  // 2. Tiny proxied photo where deviceProxySize (5,000 B) > masterSize (2,000 B) -> clamps to 0 B saved
+  const hTiny = await uploadBuf('TINY_2K.JPG', 'image/jpeg', 2000, 0x42);
+  const regTiny = await ctx.request('/api/proxy/register', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      masterHash: hTiny,
+      proxyHash: 'b'.repeat(64),
+      assetId: 'asset-tiny',
+      deviceProxySize: 5000,
+    }),
+  });
+  assert.equal(regTiny.status, 200);
+
+  // 3. Protected restored original (8,000 B original, 1,000 B proxy, keepOriginalOnDevice=true) -> excluded!
+  const hProtected = await uploadBuf('PROTECTED_8K.JPG', 'image/jpeg', 8000, 0x43);
+  await ctx.request('/api/proxy/register', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      masterHash: hProtected,
+      proxyHash: 'c'.repeat(64),
+      assetId: 'asset-protected',
+      deviceProxySize: 1000,
+    }),
+  });
+  const protRes = await ctx.request(`/api/photo/${hProtected}/protect-original`, {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ keepOriginalOnDevice: true }),
+  });
+  assert.equal(protRes.status, 200);
+
+  // 4. Trashed proxied photo (9,000 B original, 900 B proxy, soft-deleted) -> excluded!
+  const hTrashed = await uploadBuf('TRASHED_9K.JPG', 'image/jpeg', 9000, 0x44);
+  await ctx.request('/api/proxy/register', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      masterHash: hTrashed,
+      proxyHash: 'd'.repeat(64),
+      assetId: 'asset-trashed',
+      deviceProxySize: 900,
+    }),
+  });
+  const trashRes = await ctx.request(`/api/photo/${hTrashed}`, {
+    method: 'DELETE',
+    headers,
+  });
+  assert.equal(trashRes.status, 200);
+
+  // 5. Un-proxied photo (7,000 B original, no proxy) -> excluded!
+  await uploadBuf('UNPROXIED_7K.JPG', 'image/jpeg', 7000, 0x45);
+
+  // 6. Verify GET /api/storage & GET /api/whoami return exact reconciled node-level savings:
+  //    Only hNormal (10,000 - 1,200 = 8,800) + hTiny (max(0, 2,000 - 5,000) = 0) count!
+  const storageRes = await ctx.request('/api/storage', { headers });
+  assert.equal(storageRes.status, 200);
+  const storage = await storageRes.json();
+  assert.equal(storage.proxiedItemCount, 2);
+  assert.equal(storage.proxiedOriginalsBytes, 12000);
+  assert.equal(storage.proxiedBytes, 6200);
+  assert.equal(storage.estimatedSpaceSavedBytes, 8800);
+
+  const whoamiRes = await ctx.request('/api/whoami', { headers });
+  assert.equal(whoamiRes.status, 200);
+  const whoami = await whoamiRes.json();
+  assert.equal(whoami.storage.estimatedSpaceSavedBytes, 8800);
+  assert.equal(whoami.storage.proxiedItemCount, 2);
+});

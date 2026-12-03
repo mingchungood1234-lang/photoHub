@@ -3044,7 +3044,8 @@ final class PhotoHubAPIClient {
         assetId: String,
         proxyFileURL: URL? = nil,
         proxyFormat: String = "heic",
-        videoProxyURL: URL? = nil
+        videoProxyURL: URL? = nil,
+        deviceProxySize: Int64? = nil
     ) async throws {
         let url = try makeURL("/api/proxy/register")
         var request = URLRequest(url: url)
@@ -3052,12 +3053,30 @@ final class PhotoHubAPIClient {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         applyAuth(to: &request)
 
+        let effectiveDeviceProxySize: Int64? = {
+            if let deviceProxySize, deviceProxySize >= 0 { return deviceProxySize }
+            if let videoProxyURL,
+               let attrs = try? FileManager.default.attributesOfItem(atPath: videoProxyURL.path),
+               let sz = (attrs[.size] as? NSNumber)?.int64Value, sz >= 0 {
+                return sz
+            }
+            if let proxyFileURL,
+               let attrs = try? FileManager.default.attributesOfItem(atPath: proxyFileURL.path),
+               let sz = (attrs[.size] as? NSNumber)?.int64Value, sz >= 0 {
+                return sz
+            }
+            return nil
+        }()
+
         var payload: [String: Any] = [
             "masterHash": masterHash,
             "proxyHash": proxyHash,
             "assetId": assetId,
             "proxyFormat": proxyFormat,
         ]
+        if let effectiveDeviceProxySize {
+            payload["deviceProxySize"] = effectiveDeviceProxySize
+        }
         if let proxyFileURL, let data = try? Data(contentsOf: proxyFileURL) {
             payload["proxyBase64"] = data.base64EncodedString()
         }

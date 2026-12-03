@@ -259,6 +259,7 @@ class LocalProxySyncManager private constructor(context: Context) {
         if (reconciledProxies.isNotEmpty() || reconciledOriginals.isNotEmpty()) {
             tracker.batchRecordReconciledLinks(reconciledProxies, reconciledOriginals)
         }
+        tracker.reconcileSpaceSavedWithServerPhotos(photos)
 
         if (workItems.isEmpty()) {
             _state.value = LocalSyncUiState(

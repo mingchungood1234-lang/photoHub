@@ -52,7 +52,11 @@ data class ServerStorageInfo(
     val quotaBytes: Long?,
     val remainingBytes: Long?,
     val diskTotalBytes: Long?,
-    val diskFreeBytes: Long?
+    val diskFreeBytes: Long?,
+    val proxiedItemCount: Int? = null,
+    val proxiedOriginalsBytes: Long? = null,
+    val proxiedBytes: Long? = null,
+    val estimatedSpaceSavedBytes: Long? = null
 ) {
     val effectiveLimitBytes: Long?
         get() = when {
@@ -80,6 +84,10 @@ data class ServerStorageInfo(
         if (remainingBytes != null) put("remainingBytes", remainingBytes)
         if (diskTotalBytes != null) put("diskTotalBytes", diskTotalBytes)
         if (diskFreeBytes != null) put("diskFreeBytes", diskFreeBytes)
+        if (proxiedItemCount != null) put("proxiedItemCount", proxiedItemCount)
+        if (proxiedOriginalsBytes != null) put("proxiedOriginalsBytes", proxiedOriginalsBytes)
+        if (proxiedBytes != null) put("proxiedBytes", proxiedBytes)
+        if (estimatedSpaceSavedBytes != null) put("estimatedSpaceSavedBytes", estimatedSpaceSavedBytes)
     }
 
     companion object {
@@ -93,7 +101,11 @@ data class ServerStorageInfo(
                 quotaBytes = if (obj.has("quotaBytes") && !obj.isNull("quotaBytes")) obj.optLong("quotaBytes") else null,
                 remainingBytes = if (obj.has("remainingBytes") && !obj.isNull("remainingBytes")) obj.optLong("remainingBytes") else null,
                 diskTotalBytes = if (obj.has("diskTotalBytes") && !obj.isNull("diskTotalBytes")) obj.optLong("diskTotalBytes") else null,
-                diskFreeBytes = if (obj.has("diskFreeBytes") && !obj.isNull("diskFreeBytes")) obj.optLong("diskFreeBytes") else null
+                diskFreeBytes = if (obj.has("diskFreeBytes") && !obj.isNull("diskFreeBytes")) obj.optLong("diskFreeBytes") else null,
+                proxiedItemCount = if (obj.has("proxiedItemCount") && !obj.isNull("proxiedItemCount")) obj.optInt("proxiedItemCount") else null,
+                proxiedOriginalsBytes = if (obj.has("proxiedOriginalsBytes") && !obj.isNull("proxiedOriginalsBytes")) obj.optLong("proxiedOriginalsBytes") else null,
+                proxiedBytes = if (obj.has("proxiedBytes") && !obj.isNull("proxiedBytes")) obj.optLong("proxiedBytes") else null,
+                estimatedSpaceSavedBytes = if (obj.has("estimatedSpaceSavedBytes") && !obj.isNull("estimatedSpaceSavedBytes")) obj.optLong("estimatedSpaceSavedBytes") else null
             )
         }
     }
