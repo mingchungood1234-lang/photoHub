@@ -91,7 +91,29 @@ fun ServerGalleryScreen(
     val scope = rememberCoroutineScope()
     val gridState = rememberLazyGridState()
     var showMenu by remember { mutableStateOf(false) }
+    var showSearchBar by remember { mutableStateOf(false) }
+    var showAlbumsDialog by remember { mutableStateOf(false) }
+    var showCleanupDialog by remember { mutableStateOf(false) }
     var pendingRestoreIncludeProtected by remember { mutableStateOf<Boolean?>(null) }
+
+    if (showAlbumsDialog) {
+        ServerAlbumsDialog(
+            onDismiss = { showAlbumsDialog = false },
+            onSelectAlbumSearch = { albumName ->
+                showAlbumsDialog = false
+                viewModel.setSearchQuery(albumName)
+            }
+        )
+    }
+    if (showCleanupDialog) {
+        SmartCleanupDialog(
+            onDismiss = { showCleanupDialog = false },
+            onTrashCompleted = {
+                showCleanupDialog = false
+                viewModel.loadPhotos()
+            }
+        )
+    }
 
     val mediaPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -244,7 +266,7 @@ fun ServerGalleryScreen(
     ) {
         val map = mutableMapOf<String, Int>()
         val sectionIndices = mutableListOf<Int>()
-        var idx = 2 // CloudHeroStorageCard + CloudControlBar
+        var idx = 1 // CompactFilterChipRow
         if (uiState.errorMessage != null) idx++
         if (hasUnproxiedBanner) idx++
         if (hasRestoreBanner) idx++
@@ -327,129 +349,170 @@ fun ServerGalleryScreen(
                     }
                 )
             } else {
-                TopAppBar(
-                    title = { Text("Cloud", fontWeight = FontWeight.ExtraBold) },
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.background
-                    ),
-                    navigationIcon = {
-                        IconButton(
-                            onClick = {
-                                mediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
-                            },
-                            enabled = !uiState.isResolvingPick
-                        ) {
-                            Icon(Icons.Rounded.IosShare, contentDescription = "Share Original from Gallery")
-                        }
-                    },
-                    actions = {
-                        TextButton(
-                            onClick = { viewModel.enterSelectionMode() },
-                            enabled = uiState.photos.isNotEmpty() && !uiState.isBatchRestoring && !uiState.isBatchProxying && !uiState.isBatchDeleting && !uiState.isBatchUpdatingProtection
-                        ) {
-                            Text("Select", fontWeight = FontWeight.Bold)
-                        }
-
-                        Box {
-                            IconButton(onClick = { showMenu = true }) {
+                Column {
+                    TopAppBar(
+                        title = { Text("Cloud", fontWeight = FontWeight.ExtraBold) },
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = MaterialTheme.colorScheme.background
+                        ),
+                        actions = {
+                            // 1. Search Toggle
+                            IconButton(onClick = {
+                                showSearchBar = !showSearchBar
+                                if (!showSearchBar && uiState.searchQuery.isNotEmpty()) {
+                                    viewModel.setSearchQuery("")
+                                }
+                            }) {
                                 Icon(
-                                    imageVector = if (uiState.hasActiveFilter) Icons.Rounded.FilterAlt else Icons.Rounded.MoreVert,
-                                    contentDescription = "Filters and Actions",
-                                    tint = if (uiState.hasActiveFilter) PhotoHubOrange else LocalContentColor.current
+                                    imageVector = if (showSearchBar || uiState.searchQuery.isNotBlank()) Icons.Rounded.Close else Icons.Rounded.Search,
+                                    contentDescription = "Search"
                                 )
                             }
-                            DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
-                                if (uiState.photos.isNotEmpty()) {
-                                    DropdownMenuItem(
-                                        text = { Text("Select Photos to Restore or Delete") },
-                                        leadingIcon = { Icon(Icons.Rounded.CheckBox, null) },
-                                        enabled = !uiState.isBatchRestoring && !uiState.isBatchProxying && !uiState.isBatchDeleting && !uiState.isBatchUpdatingProtection,
-                                        onClick = {
-                                            showMenu = false
-                                            viewModel.enterSelectionMode()
-                                        }
-                                    )
-                                    HorizontalDivider()
-                                }
-                                Text(
-                                    "Timeline View",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
-                                )
-                                ServerTimelineGrouping.entries.forEach { mode ->
-                                    DropdownMenuItem(
-                                        text = { Text(mode.title) },
-                                        leadingIcon = {
-                                            if (uiState.timelineGrouping == mode) Icon(Icons.Rounded.Check, null)
-                                        },
-                                        onClick = {
-                                            viewModel.setTimelineGrouping(mode)
-                                            showMenu = false
-                                        }
-                                    )
-                                }
-                                HorizontalDivider()
-                                Text(
-                                    "Media Filter",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
-                                )
-                                ServerMediaTypeFilter.entries.forEach { media ->
-                                    DropdownMenuItem(
-                                        text = { Text(media.title) },
-                                        leadingIcon = {
-                                            if (uiState.mediaTypeFilter == media) Icon(Icons.Rounded.Check, null)
-                                        },
-                                        onClick = {
-                                            viewModel.setMediaTypeFilter(media)
-                                            showMenu = false
-                                        }
-                                    )
-                                }
-                                if (uiState.unproxiedCount > 0 || uiState.filterMode == ServerGalleryFilter.NEEDS_PROXY) {
-                                    HorizontalDivider()
-                                    DropdownMenuItem(
-                                        text = { Text("All (${uiState.photos.size})") },
-                                        leadingIcon = {
-                                            if (uiState.filterMode == ServerGalleryFilter.ALL) Icon(Icons.Rounded.Check, null)
-                                        },
-                                        onClick = {
-                                            viewModel.setFilterMode(ServerGalleryFilter.ALL)
-                                            showMenu = false
-                                        }
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Needs Proxy (${uiState.unproxiedCount})") },
-                                        leadingIcon = {
-                                            if (uiState.filterMode == ServerGalleryFilter.NEEDS_PROXY) Icon(Icons.Rounded.Check, null)
-                                        },
-                                        onClick = {
-                                            viewModel.setFilterMode(ServerGalleryFilter.NEEDS_PROXY)
-                                            showMenu = false
-                                        }
-                                    )
-                                }
-                            }
-                        }
 
-                        IconButton(
-                            onClick = { viewModel.loadPhotos() },
-                            enabled = !uiState.isLoading
-                        ) {
-                            if (uiState.isLoading) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(19.dp),
-                                    strokeWidth = 2.dp,
-                                    color = PhotoHubOrange
-                                )
-                            } else {
-                                Icon(Icons.Rounded.Refresh, contentDescription = "Refresh")
+                            // 2. Overflow Menu (`⋮`)
+                            Box {
+                                IconButton(onClick = { showMenu = true }) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.MoreVert,
+                                        contentDescription = "More actions",
+                                        tint = if (uiState.hasActiveFilter) PhotoHubOrange else LocalContentColor.current
+                                    )
+                                }
+                                DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                                    val usedStr = Formatter.formatFileSize(context, uiState.totalServerBytes)
+                                    Text(
+                                        "Cloud: $usedStr · ${uiState.photos.size} items",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                    )
+                                    HorizontalDivider()
+
+                                    if (uiState.photos.isNotEmpty()) {
+                                        DropdownMenuItem(
+                                            text = { Text("Select Items") },
+                                            leadingIcon = { Icon(Icons.Rounded.CheckBox, null) },
+                                            enabled = !uiState.isBatchRestoring && !uiState.isBatchProxying && !uiState.isBatchDeleting && !uiState.isBatchUpdatingProtection,
+                                            onClick = {
+                                                showMenu = false
+                                                viewModel.enterSelectionMode()
+                                            }
+                                        )
+                                    }
+
+                                    DropdownMenuItem(
+                                        text = { Text(if (uiState.isLoading) "Syncing…" else "Sync Now") },
+                                        leadingIcon = { Icon(Icons.Rounded.Refresh, null) },
+                                        enabled = !uiState.isLoading,
+                                        onClick = {
+                                            showMenu = false
+                                            viewModel.loadPhotos()
+                                        }
+                                    )
+
+                                    HorizontalDivider()
+                                    Text(
+                                        "More Filters",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Videos") },
+                                        leadingIcon = {
+                                            if (uiState.mediaTypeFilter == ServerMediaTypeFilter.VIDEOS) Icon(Icons.Rounded.Check, null)
+                                        },
+                                        onClick = {
+                                            viewModel.setMediaTypeFilter(ServerMediaTypeFilter.VIDEOS)
+                                            showMenu = false
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Protected Originals") },
+                                        leadingIcon = {
+                                            if (uiState.mediaTypeFilter == ServerMediaTypeFilter.PROTECTED) Icon(Icons.Rounded.Check, null)
+                                        },
+                                        onClick = {
+                                            viewModel.setMediaTypeFilter(ServerMediaTypeFilter.PROTECTED)
+                                            showMenu = false
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text(if (uiState.trashCount > 0) "Trash (${uiState.trashCount})" else "Trash") },
+                                        leadingIcon = {
+                                            if (uiState.mediaTypeFilter == ServerMediaTypeFilter.TRASH) Icon(Icons.Rounded.Check, null)
+                                        },
+                                        onClick = {
+                                            viewModel.setMediaTypeFilter(ServerMediaTypeFilter.TRASH)
+                                            showMenu = false
+                                        }
+                                    )
+
+                                    HorizontalDivider()
+                                    Text(
+                                        "Group By",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                                    )
+                                    ServerTimelineGrouping.entries.forEach { mode ->
+                                        DropdownMenuItem(
+                                            text = { Text(mode.title) },
+                                            leadingIcon = {
+                                                if (uiState.timelineGrouping == mode) Icon(Icons.Rounded.Check, null)
+                                            },
+                                            onClick = {
+                                                viewModel.setTimelineGrouping(mode)
+                                                showMenu = false
+                                            }
+                                        )
+                                    }
+
+                                    HorizontalDivider()
+                                    DropdownMenuItem(
+                                        text = { Text("Smart Cleanup") },
+                                        leadingIcon = { Icon(Icons.Rounded.AutoFixHigh, null) },
+                                        onClick = {
+                                            showMenu = false
+                                            showCleanupDialog = true
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Share Original from Gallery") },
+                                        leadingIcon = { Icon(Icons.Rounded.IosShare, null) },
+                                        enabled = !uiState.isResolvingPick,
+                                        onClick = {
+                                            showMenu = false
+                                            mediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+                                        }
+                                    )
+                                }
                             }
                         }
+                    )
+
+                    if (showSearchBar) {
+                        OutlinedTextField(
+                            value = uiState.searchQuery,
+                            onValueChange = { viewModel.setSearchQuery(it) },
+                            placeholder = { Text("Search photos, places, dates…") },
+                            singleLine = true,
+                            leadingIcon = { Icon(Icons.Rounded.Search, null) },
+                            trailingIcon = {
+                                if (uiState.searchQuery.isNotEmpty()) {
+                                    IconButton(onClick = { viewModel.setSearchQuery("") }) {
+                                        Icon(Icons.Rounded.Close, contentDescription = "Clear search")
+                                    }
+                                }
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 4.dp)
+                        )
                     }
-                )
+                }
             }
         }
     ) { padding ->
@@ -551,24 +614,55 @@ fun ServerGalleryScreen(
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                             modifier = Modifier.fillMaxSize()
                         ) {
-                            // Web-matched Warm Sunset Hero & Storage Summary Card
-                            item(key = "cloud-hero", span = { GridItemSpan(maxLineSpan) }) {
-                                CloudHeroStorageCard(uiState = uiState, isSyncing = syncState.isSyncing)
-                            }
+                            // Single compact row of 4 primary FilterChips (`All`, `Albums`, `Map`, `Favorites`)
+                            // plus a dismissible secondary indicator chip when Videos / Protected / Trash is active
+                            item(key = "cloud-filter-row", span = { GridItemSpan(maxLineSpan) }) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState())
+                                        .padding(bottom = 4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    FilterChip(
+                                        selected = uiState.mediaTypeFilter == ServerMediaTypeFilter.ALL && uiState.filterMode == ServerGalleryFilter.ALL,
+                                        onClick = {
+                                            viewModel.setMediaTypeFilter(ServerMediaTypeFilter.ALL)
+                                            viewModel.setFilterMode(ServerGalleryFilter.ALL)
+                                        },
+                                        label = { Text("All") }
+                                    )
+                                    FilterChip(
+                                        selected = false,
+                                        onClick = { showAlbumsDialog = true },
+                                        label = { Text("Albums") }
+                                    )
+                                    FilterChip(
+                                        selected = uiState.mediaTypeFilter == ServerMediaTypeFilter.MAP,
+                                        onClick = { viewModel.setMediaTypeFilter(ServerMediaTypeFilter.MAP) },
+                                        label = { Text("Map") }
+                                    )
+                                    FilterChip(
+                                        selected = uiState.mediaTypeFilter == ServerMediaTypeFilter.FAVORITES,
+                                        onClick = { viewModel.setMediaTypeFilter(ServerMediaTypeFilter.FAVORITES) },
+                                        label = { Text("Favorites") }
+                                    )
 
-                            // Web-matched Search, Filter Pills, Grouping & Year Quick-Jump Toolbar
-                            item(key = "cloud-controls", span = { GridItemSpan(maxLineSpan) }) {
-                                CloudControlBar(
-                                    uiState = uiState,
-                                    viewModel = viewModel,
-                                    onSelectYear = { anchorId ->
-                                        viewModel.selectYearAnchor(anchorId)
-                                        val targetIdx = anchorIndices.first[anchorId]
-                                        if (targetIdx != null) {
-                                            scope.launch { gridState.animateScrollToItem(targetIdx) }
-                                        }
+                                    val secondaryActive = uiState.mediaTypeFilter == ServerMediaTypeFilter.VIDEOS ||
+                                        uiState.mediaTypeFilter == ServerMediaTypeFilter.PROTECTED ||
+                                        uiState.mediaTypeFilter == ServerMediaTypeFilter.TRASH
+                                    if (secondaryActive) {
+                                        InputChip(
+                                            selected = true,
+                                            onClick = { viewModel.setMediaTypeFilter(ServerMediaTypeFilter.ALL) },
+                                            label = { Text(uiState.mediaTypeFilter.title) },
+                                            trailingIcon = {
+                                                Icon(Icons.Rounded.Close, contentDescription = "Clear filter", modifier = Modifier.size(16.dp))
+                                            }
+                                        )
                                     }
-                                )
+                                }
                             }
 
                             uiState.errorMessage?.let { err ->
@@ -880,8 +974,13 @@ fun ServerGalleryScreen(
                             )
                         }
 
-                        // Floating Pill Selection Action Bar (matches webpage `.selection-bar`)
-                        if (uiState.isSelectionMode) {
+                        // Contextual Floating Pill Selection Action Bar (only shown when 1+ items selected)
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = uiState.isSelectionMode && uiState.selectedHashes.isNotEmpty(),
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(horizontal = 14.dp, vertical = 10.dp)
+                        ) {
                             SelectionRestoreBottomBar(
                                 uiState = uiState,
                                 onRestoreSelected = {
@@ -889,10 +988,7 @@ fun ServerGalleryScreen(
                                     else viewModel.requestRestoreSelected()
                                 },
                                 onAllowReproxySelected = { viewModel.allowReproxySelected() },
-                                onDeleteSelected = { viewModel.requestDeleteSelected() },
-                                modifier = Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                                onDeleteSelected = { viewModel.requestDeleteSelected() }
                             )
                         }
                     }

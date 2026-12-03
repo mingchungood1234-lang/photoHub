@@ -392,20 +392,72 @@ fun ServerPhotoDetailDialog(
                             }
                         }
                     }
-                    Surface(
-                        onClick = { showInfoDialog = true },
-                        shape = CircleShape,
-                        color = Color.White.copy(alpha = 0.12f),
-                        border = BorderStroke(1.dp, LightboxBorder),
-                        modifier = Modifier.size(36.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                Icons.Rounded.Info,
-                                contentDescription = "Details",
-                                tint = LightboxInk,
-                                modifier = Modifier.size(18.dp)
+                    var showDetailMoreMenu by remember { mutableStateOf(false) }
+                    Box {
+                        Surface(
+                            onClick = { showDetailMoreMenu = true },
+                            shape = CircleShape,
+                            color = Color.White.copy(alpha = 0.12f),
+                            border = BorderStroke(1.dp, LightboxBorder),
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    Icons.Rounded.MoreVert,
+                                    contentDescription = "More options",
+                                    tint = LightboxInk,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                        DropdownMenu(
+                            expanded = showDetailMoreMenu,
+                            onDismissRequest = { showDetailMoreMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Info & Details") },
+                                leadingIcon = { Icon(Icons.Rounded.Info, null) },
+                                onClick = {
+                                    showDetailMoreMenu = false
+                                    showInfoDialog = true
+                                }
                             )
+                            if (photo.gpsLat != null && photo.gpsLng != null && onViewOnMap != null) {
+                                DropdownMenuItem(
+                                    text = { Text("View on Map") },
+                                    leadingIcon = { Icon(Icons.Rounded.Map, null) },
+                                    onClick = {
+                                        showDetailMoreMenu = false
+                                        onViewOnMap(photo)
+                                    }
+                                )
+                            }
+                            if (!isTrashed) {
+                                DropdownMenuItem(
+                                    text = { Text("Create Share Link") },
+                                    leadingIcon = { Icon(Icons.Rounded.Link, null) },
+                                    onClick = {
+                                        showDetailMoreMenu = false
+                                        showShareLinkDialog = true
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(if (isOriginalProtected) "Allow Re-Proxy" else "Protect Original") },
+                                    leadingIcon = { Icon(if (isOriginalProtected) Icons.Rounded.LockOpen else Icons.Rounded.Lock, null) },
+                                    onClick = {
+                                        showDetailMoreMenu = false
+                                        onToggleProtection(!isOriginalProtected)
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Save Small Copy") },
+                                    leadingIcon = { Icon(if (photo.isVideo) Icons.Rounded.Videocam else Icons.Rounded.Photo, null) },
+                                    onClick = {
+                                        showDetailMoreMenu = false
+                                        onSaveProxy()
+                                    }
+                                )
+                            }
                         }
                     }
                     Surface(

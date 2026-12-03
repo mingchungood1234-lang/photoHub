@@ -4121,3 +4121,294 @@ html[data-theme="dark"] {
   color: var(--ink);
   font-size: 0.8rem;
 }
+
+
+/* ==================== DECLUTTERED MY PHOTOS HEADER, POPOVERS & CONTEXTUAL BARS ==================== */
+
+body.is-gallery-view .nav-tabs,
+body.is-gallery-view #navServerPill,
+body.is-gallery-view .nav-landing-only,
+body.is-gallery-view .user-chip-name {
+  display: none !important;
+}
+
+body.is-gallery-view .user-chip {
+  padding: 3px;
+  gap: 0;
+  border-radius: 999px;
+}
+
+.nav-gallery-search {
+  flex: 1;
+  max-width: 420px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.nav-search-toggle {
+  display: none;
+}
+
+.nav-search-field {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  position: relative;
+}
+
+.nav-search-field input {
+  width: 100%;
+}
+
+.nav-search-clear {
+  background: transparent;
+  border: none;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 2px 6px;
+  font-size: 0.8rem;
+}
+
+.nav-upload-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-radius: 999px;
+  padding: 7px 14px;
+}
+
+.user-menu,
+.more-menu-wrap {
+  position: relative;
+}
+
+.dropdown-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 210;
+  min-width: 240px;
+  padding: 8px;
+  border-radius: 16px;
+  background: var(--card);
+  border: 1.5px solid var(--border);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.22);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  animation: popIn 0.16s ease;
+}
+
+.more-popover--up {
+  top: auto;
+  bottom: calc(100% + 10px);
+}
+
+.lb-more-popover {
+  background: rgba(24, 20, 18, 0.96);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #FFF;
+}
+
+.lb-more-popover .popover-item {
+  color: #F5EFEA;
+}
+
+.lb-more-popover .popover-item:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.account-popover {
+  width: min(300px, calc(100vw - 24px));
+  padding: 12px;
+}
+
+.account-popover-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 2px 4px 8px;
+}
+
+.account-popover-head strong {
+  font-size: 0.92rem;
+  font-weight: 800;
+}
+
+.account-popover-head span {
+  font-size: 0.76rem;
+}
+
+.storage-meter-wrap--popover {
+  width: 100%;
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--canvas);
+  border: 1px solid var(--border);
+  margin-bottom: 4px;
+}
+
+.popover-section-label {
+  padding: 4px 10px 2px;
+  font-size: 0.68rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.popover-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.84rem;
+  font-weight: 700;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background 0.14s ease;
+}
+
+.popover-item:hover:not(:disabled) {
+  background: var(--soft-peach);
+}
+
+.popover-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.popover-item--danger {
+  color: var(--rose);
+}
+
+.popover-item.is-active {
+  background: rgba(249, 115, 22, 0.14);
+  color: var(--orange);
+}
+
+.popover-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 4px 2px;
+}
+
+.popover-group-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+}
+
+.storage-alert-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 14px;
+  margin-bottom: 10px;
+  border-radius: 14px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  font-size: 0.82rem;
+  font-weight: 700;
+}
+
+.storage-alert-banner.is-danger {
+  background: rgba(239, 68, 68, 0.12);
+  border-color: rgba(239, 68, 68, 0.35);
+}
+
+.gallery-toolbar--slim {
+  padding: 8px 12px;
+  margin-bottom: 12px;
+}
+
+.active-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1.5px solid var(--orange);
+  background: rgba(249, 115, 22, 0.12);
+  color: var(--orange);
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.more-trigger-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-radius: 999px;
+}
+
+.lightbox-bottom--minimal {
+  justify-content: center;
+  padding: 8px 16px 12px;
+  border-top: none;
+}
+
+/* Clean resting photo tiles: reveal selection checkmark only on hover or active selection */
+.photo-tile .tile-check {
+  opacity: 0;
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+
+.photo-tile:hover .tile-check,
+.photo-tile.is-selected .tile-check,
+.gallery-timeline.is-selecting .photo-tile .tile-check {
+  opacity: 1;
+}
+
+@media (max-width: 760px) {
+  .nav-gallery-search {
+    flex: 0 0 auto;
+    max-width: none;
+    margin-left: auto;
+  }
+  .nav-search-toggle {
+    display: inline-grid;
+    place-items: center;
+  }
+  .nav-gallery-search:not(.is-expanded) .nav-search-field {
+    display: none;
+  }
+  .nav-gallery-search.is-expanded {
+    order: 4;
+    flex: 1 0 100%;
+    width: 100%;
+    margin-left: 0;
+  }
+  .nav-gallery-search.is-expanded .nav-search-toggle {
+    display: none;
+  }
+  .nav-gallery-search.is-expanded .nav-search-clear {
+    display: inline-block;
+  }
+  .nav-upload-pill span {
+    display: none;
+  }
+  .nav-upload-pill {
+    padding: 8px;
+    width: 34px;
+    height: 34px;
+    justify-content: center;
+  }
+}

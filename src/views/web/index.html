@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/web/styles.css?v=25" />
+  <link rel="stylesheet" href="/web/styles.css?v=26" />
 </head>
 <body>
   <!-- Animated Sunny Boot Splash Screen -->
@@ -62,8 +62,25 @@
         </button>
       </nav>
 
+      <div class="nav-gallery-search hidden" id="navSearchWrap">
+        <button type="button" class="icon-btn nav-search-toggle" id="navSearchToggleBtn" aria-label="Search photos" title="Search (/)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="17" height="17"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        </button>
+        <div class="search-wrap nav-search-field">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="15" height="15"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input type="search" id="gallerySearchInput" placeholder="Search photos, places, dates…" autocomplete="off" />
+          <button type="button" class="nav-search-clear hidden" id="navSearchClearBtn" aria-label="Close search">✕</button>
+        </div>
+      </div>
+
       <div class="nav-actions">
-        <button type="button" class="icon-btn" id="themeToggleBtn" aria-label="Toggle light and dark theme" title="Switch Theme">
+        <input type="file" id="webUploadInput" class="hidden" multiple accept="image/*,video/*" />
+        <button type="button" class="btn-primary btn-sm nav-upload-pill hidden" id="webUploadBtn" title="Upload Photos &amp; Videos">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" width="15" height="15"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          <span>Upload</span>
+        </button>
+
+        <button type="button" class="icon-btn nav-landing-only" id="themeToggleBtn" aria-label="Toggle light and dark theme" title="Switch Theme">
           <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="18" height="18"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
           <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="18" height="18"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
         </button>
@@ -73,13 +90,38 @@
         </button>
 
         <div class="user-menu hidden" id="navUserMenu">
-          <button type="button" class="user-chip" id="navUserChip" title="Signed in account">
+          <button type="button" class="user-chip" id="navUserChip" title="Account &amp; Storage" aria-haspopup="menu" aria-expanded="false">
             <span class="user-avatar" id="navUserInitial">P</span>
             <span class="user-chip-name" id="navUserName">Account</span>
           </button>
-          <button type="button" class="icon-btn icon-btn--danger" id="navSignOutBtn" title="Sign Out" aria-label="Sign Out">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="17" height="17"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
-          </button>
+
+          <!-- Clean Account & Storage Popover -->
+          <div class="dropdown-popover account-popover hidden" id="accountPopover" role="menu">
+            <div class="account-popover-head">
+              <strong id="popoverUserName">Your Cloud Photos</strong>
+              <span class="muted-text" id="galleryCountsText">Loading…</span>
+            </div>
+            <div class="storage-meter-wrap storage-meter-wrap--popover" id="storageMeterWrap">
+              <div class="storage-meter-header">
+                <span class="plan-pill" id="storagePlanBadge">Free · 20 GB</span>
+                <button type="button" class="btn-primary btn-xs" id="storageUpgradeBtn">Upgrade</button>
+              </div>
+              <div class="storage-meter-top">
+                <span id="storageUsedLabel">0 B used</span>
+                <span id="storageQuotaLabel" class="muted-text">20 GB</span>
+              </div>
+              <div class="storage-track">
+                <div class="storage-fill" id="storageFillBar" style="width: 0%"></div>
+              </div>
+              <div class="storage-meter-sub" id="storageSplitLabel">Full Quality · Previews</div>
+            </div>
+            <div class="popover-divider"></div>
+            <button type="button" class="popover-item" id="popoverThemeBtn" role="menuitem">🌗 Switch Light / Dark Theme</button>
+            <button type="button" class="popover-item" id="popoverAccountBtn" role="menuitem">⚙️ Account &amp; Devices</button>
+            <a class="popover-item" href="/admin" id="popoverAdminLink" role="menuitem">🛡️ Admin Dashboard</a>
+            <div class="popover-divider"></div>
+            <button type="button" class="popover-item popover-item--danger" id="navSignOutBtn" role="menuitem">Sign Out</button>
+          </div>
         </div>
       </div>
     </div>
@@ -337,70 +379,66 @@
 
     <!-- ==================== AUTHENTICATED CLOUD GALLERY VIEW ==================== -->
     <section id="galleryView" class="view-section hidden">
-      <!-- Account & Storage Summary Bar -->
-      <div class="storage-banner">
-        <div class="storage-banner-left">
-          <div class="sunny-stage sunny-stage--sm" id="galleryMascot" data-sunny-mood="happy"></div>
-          <div>
-            <h2 class="gallery-greeting" id="galleryGreeting">Your Cloud Photos</h2>
-            <div class="gallery-meta-row">
-              <span class="gallery-count-text" id="galleryCountsText">Loading…</span>
-            </div>
-          </div>
-        </div>
+      <span id="galleryGreeting" class="hidden">Your Cloud Photos</span>
 
-        <div class="storage-meter-wrap" id="storageMeterWrap">
-          <div class="storage-meter-header">
-            <span class="plan-pill" id="storagePlanBadge">Free · 20 GB</span>
-            <button type="button" class="btn-primary btn-xs" id="storageUpgradeBtn">Upgrade</button>
-          </div>
-          <div class="storage-meter-top">
-            <span id="storageUsedLabel">0 B used</span>
-            <span id="storageQuotaLabel" class="muted-text">20 GB</span>
-          </div>
-          <div class="storage-track">
-            <div class="storage-fill" id="storageFillBar" style="width: 0%"></div>
-          </div>
-          <div class="storage-meter-sub" id="storageSplitLabel">Full Quality · Previews</div>
-        </div>
+      <!-- Slim Storage Alert Banner (ONLY shown when >= 85% or 100% full) -->
+      <div id="storageAlertBanner" class="storage-alert-banner hidden" role="status">
+        <span id="storageAlertText">Storage is almost full.</span>
+        <button type="button" class="btn-primary btn-xs" id="storageAlertUpgradeBtn">Upgrade</button>
       </div>
 
-      <!-- Sticky Gallery Toolbar -->
-      <div class="gallery-toolbar" id="galleryToolbar">
+      <!-- Minimal Filter & View Strip -->
+      <div class="gallery-toolbar gallery-toolbar--slim" id="galleryToolbar">
         <div class="toolbar-row">
           <div class="filter-pills" id="mediaFilterPills" role="tablist" aria-label="Media filter">
-            <button type="button" class="f-pill is-active" data-filter="all">All</button>
-            <button type="button" class="f-pill" data-filter="photo">Photos</button>
-            <button type="button" class="f-pill" data-filter="video">Videos</button>
-            <button type="button" class="f-pill" data-filter="favorite" id="favoriteFilterBtn">♥ Favorites <span id="favoriteCountBadge" class="pill-count pill-count--rose hidden">0</span></button>
+            <button type="button" class="f-pill is-active" data-filter="all">Photos</button>
             <button type="button" class="f-pill" data-filter="albums">Albums</button>
-            <button type="button" class="f-pill" data-filter="map">📍 Places</button>
-            <button type="button" class="f-pill f-pill--protected" data-filter="protected" id="protectedFilterBtn">🛡 Protected <span id="protectedCountBadge" class="pill-count pill-count--mint hidden">0</span></button>
-            <button type="button" class="f-pill f-pill--trash" data-filter="trash" id="trashFilterBtn">Trash <span id="trashCountBadge" class="pill-count hidden">0</span></button>
+            <button type="button" class="f-pill" data-filter="map">Map</button>
+            <button type="button" class="f-pill" data-filter="favorite" id="favoriteFilterBtn">Favorites <span id="favoriteCountBadge" class="pill-count pill-count--rose hidden">0</span></button>
           </div>
 
           <div class="toolbar-right">
-            <div class="search-wrap">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="15" height="15"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-              <input type="search" id="gallerySearchInput" placeholder="Search places, dates, or videos…" autocomplete="off" />
-            </div>
-
-            <div class="segmented-control segmented-control--sm" id="groupingControl">
-              <button type="button" class="seg-btn is-active" data-group="day">Day</button>
-              <button type="button" class="seg-btn" data-group="month">Month</button>
-              <button type="button" class="seg-btn" data-group="year">Year</button>
-            </div>
-
-            <button type="button" class="btn-soft btn-sm" id="cleanupBtn" title="Find duplicate &amp; blurry photos">✨ Clean Up</button>
-            <button type="button" class="btn-soft btn-sm" id="manageSharesBtn" title="Manage shared links">🔗 Shared Links</button>
-            <button type="button" class="btn-soft btn-sm" id="selectModeBtn">Select</button>
-            <input type="file" id="webUploadInput" class="hidden" multiple accept="image/*,video/*" />
-            <button type="button" class="icon-btn" id="webUploadBtn" title="Upload Photos &amp; Videos" aria-label="Upload photos and videos">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" width="17" height="17"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+            <button type="button" class="active-filter-chip hidden" id="activeSecondaryChip" title="Clear filter">
+              <span id="activeSecondaryChipLabel">Trash</span>
+              <span aria-hidden="true">×</span>
             </button>
-            <button type="button" class="icon-btn" id="refreshGalleryBtn" title="Refresh Photos" aria-label="Refresh photos">
-              <svg class="refresh-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" width="17" height="17"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
-            </button>
+
+            <div class="more-menu-wrap">
+              <button type="button" class="btn-soft btn-sm more-trigger-btn" id="galleryMoreBtn" aria-haspopup="menu" aria-expanded="false">
+                <span>More</span>
+                <span aria-hidden="true">▾</span>
+              </button>
+              <div class="dropdown-popover more-popover hidden" id="galleryMoreMenu" role="menu">
+                <div class="popover-section-label">Filters</div>
+                <button type="button" class="popover-item" data-secondary-filter="video" role="menuitem">🎬 Videos</button>
+                <button type="button" class="popover-item" data-secondary-filter="protected" id="protectedFilterBtn" role="menuitem">
+                  <span>🛡 Protected Originals</span>
+                  <span id="protectedCountBadge" class="pill-count pill-count--mint hidden">0</span>
+                </button>
+                <button type="button" class="popover-item" data-secondary-filter="trash" id="trashFilterBtn" role="menuitem">
+                  <span>🗑 Trash</span>
+                  <span id="trashCountBadge" class="pill-count hidden">0</span>
+                </button>
+                <div class="popover-divider"></div>
+                <div class="popover-section-label">Actions &amp; View</div>
+                <button type="button" class="popover-item" id="selectModeBtn" role="menuitem">☑ Select Photos</button>
+                <button type="button" class="popover-item" id="refreshGalleryBtn" role="menuitem">
+                  <span class="refresh-svg">↻</span> Sync Now
+                </button>
+                <button type="button" class="popover-item" id="sortOrderBtn" role="menuitem">↕ Sort: Newest First</button>
+                <div class="popover-group-row">
+                  <span class="muted-text" style="font-size:0.74rem;font-weight:700;">Group</span>
+                  <div class="segmented-control segmented-control--sm" id="groupingControl">
+                    <button type="button" class="seg-btn is-active" data-group="day">Day</button>
+                    <button type="button" class="seg-btn" data-group="month">Month</button>
+                    <button type="button" class="seg-btn" data-group="year">Year</button>
+                  </div>
+                </div>
+                <div class="popover-divider"></div>
+                <button type="button" class="popover-item" id="cleanupBtn" role="menuitem">✨ Clean Up Photos</button>
+                <button type="button" class="popover-item" id="manageSharesBtn" role="menuitem">🔗 Shared Links</button>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -557,23 +595,29 @@
     </section>
   </main>
 
-  <!-- Multi-Select Floating Action Bar -->
+  <!-- Multi-Select Contextual Bottom Action Bar -->
   <div id="selectionBar" class="selection-bar hidden">
     <div class="selection-info">
       <strong id="selectionCountText">0 selected</strong>
-      <span id="selectionSizeText">0 B · Hold Shift to pick a range</span>
+      <span id="selectionSizeText">0 B</span>
     </div>
     <div class="selection-actions">
-      <button type="button" class="btn-soft btn-sm" id="selectAllVisibleBtn">All</button>
-      <button type="button" class="btn-mint btn-sm hidden" id="allowReproxySelectedBtn" disabled>Allow Shrinking</button>
-      <button type="button" class="btn-soft btn-sm hidden" id="protectSelectedBtn" disabled>Protect</button>
-      <button type="button" class="btn-primary btn-sm" id="downloadZipBtn" disabled>Download</button>
-      <button type="button" class="btn-soft btn-sm" id="addToAlbumSelectedBtn" disabled>+ Album</button>
-      <button type="button" class="btn-soft btn-sm hidden" id="removeFromAlbumSelectedBtn" disabled>Remove</button>
       <button type="button" class="btn-soft btn-sm" id="shareSelectedBtn" disabled>Share</button>
+      <button type="button" class="btn-primary btn-sm" id="downloadZipBtn" disabled>Download</button>
       <button type="button" class="btn-primary btn-sm hidden" id="restoreSelectedBtn" disabled>Restore</button>
-      <button type="button" class="btn-danger btn-sm" id="deleteSelectedBtn" disabled>Trash</button>
-      <button type="button" class="btn-soft btn-sm" id="cancelSelectBtn">Done</button>
+      <button type="button" class="btn-danger btn-sm" id="deleteSelectedBtn" disabled>Delete</button>
+      <div class="more-menu-wrap more-menu-wrap--up">
+        <button type="button" class="btn-soft btn-sm" id="selMoreBtn" aria-label="More selection actions">•••</button>
+        <div class="dropdown-popover more-popover more-popover--up hidden" id="selMoreMenu" role="menu">
+          <button type="button" class="popover-item" id="addToAlbumSelectedBtn" role="menuitem" disabled>+ Add to Album</button>
+          <button type="button" class="popover-item hidden" id="removeFromAlbumSelectedBtn" role="menuitem" disabled>Remove from Album</button>
+          <button type="button" class="popover-item hidden" id="protectSelectedBtn" role="menuitem" disabled>🛡 Protect Original</button>
+          <button type="button" class="popover-item hidden" id="allowReproxySelectedBtn" role="menuitem" disabled>Allow Shrinking</button>
+          <div class="popover-divider"></div>
+          <button type="button" class="popover-item" id="selectAllVisibleBtn" role="menuitem">Select All</button>
+          <button type="button" class="popover-item" id="cancelSelectBtn" role="menuitem">Clear Selection</button>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -604,10 +648,26 @@
         <span id="lbMeta">2026-11-27 · 4.2 MB</span>
       </div>
       <div class="lb-top-actions">
-        <button type="button" class="lb-pill-btn hidden" id="lbQualityBtn" aria-label="Switch video quality" title="Switch between Fast HD and Full Quality (Q)">Fast HD</button>
-        <button type="button" class="lb-icon-btn" id="lbSlideshowBtn" aria-label="Toggle slideshow" title="Slideshow (S)">▶</button>
+        <button type="button" class="lb-icon-btn" id="lbDownloadBtn" aria-label="Download" title="Download">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" width="16" height="16"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        </button>
+        <button type="button" class="lb-icon-btn" id="lbShareBtn" aria-label="Share link" title="Share Link">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" width="16" height="16"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
+        </button>
         <button type="button" class="lb-icon-btn" id="lbFavBtn" aria-label="Toggle favorite" title="Favorite (F)">♡</button>
-        <button type="button" class="lb-icon-btn" id="lbInfoBtn" aria-label="Photo details" title="Details (I)">i</button>
+        <div class="more-menu-wrap">
+          <button type="button" class="lb-icon-btn" id="lbMoreBtn" aria-label="More options" title="More">•••</button>
+          <div class="dropdown-popover more-popover lb-more-popover hidden" id="lbMoreMenu" role="menu">
+            <button type="button" class="popover-item" id="lbInfoBtn" role="menuitem">ⓘ Details &amp; Map</button>
+            <button type="button" class="popover-item" id="lbAlbumBtn" role="menuitem">+ Add to Album</button>
+            <button type="button" class="popover-item" id="lbProtectBtn" role="menuitem">🛡 Protect</button>
+            <button type="button" class="popover-item hidden" id="lbQualityBtn" role="menuitem">🎬 Fast HD</button>
+            <button type="button" class="popover-item" id="lbSlideshowBtn" role="menuitem">▶ Slideshow</button>
+            <button type="button" class="popover-item hidden" id="lbRestoreBtn" role="menuitem">↺ Restore</button>
+            <div class="popover-divider"></div>
+            <button type="button" class="popover-item popover-item--danger" id="lbDeleteBtn" role="menuitem">🗑 Delete</button>
+          </div>
+        </div>
         <button type="button" class="lb-icon-btn" id="lbCloseBtn" aria-label="Close viewer" title="Close (Esc)">✕</button>
       </div>
     </div>
@@ -663,19 +723,8 @@
       <span id="lbDownloadText">Downloading full quality…</span>
     </div>
 
-    <div class="lightbox-bottom">
+    <div class="lightbox-bottom lightbox-bottom--minimal">
       <div class="lb-badges" id="lbBadges"></div>
-      <div class="lb-actions">
-        <button type="button" class="btn-primary btn-sm" id="lbDownloadBtn">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" width="15" height="15"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-          <span>Download</span>
-        </button>
-        <button type="button" class="btn-soft btn-sm" id="lbShareBtn">Share Link</button>
-        <button type="button" class="btn-soft btn-sm" id="lbAlbumBtn">+ Album</button>
-        <button type="button" class="btn-soft btn-sm" id="lbProtectBtn">Protect</button>
-        <button type="button" class="btn-primary btn-sm hidden" id="lbRestoreBtn">Restore</button>
-        <button type="button" class="btn-danger btn-sm" id="lbDeleteBtn">Trash</button>
-      </div>
     </div>
   </div>
 
@@ -956,6 +1005,6 @@
     </div>
   </footer>
 
-  <script src="/web/app.js?v=25" defer></script>
+  <script src="/web/app.js?v=26" defer></script>
 </body>
 </html>

@@ -65,6 +65,7 @@
     photosEtag: null,
     filterMedia: 'all', // 'all' | 'photo' | 'video' | 'favorite' | 'albums' | 'map' | 'protected' | 'trash'
     grouping: 'day', // 'day' | 'month' | 'year'
+    sortOrder: 'newest', // 'newest' | 'oldest'
     searchQuery: '',
     serverSearchQuery: '',
     serverSearchResults: [],
@@ -608,8 +609,11 @@
     }
     state.activeView = view;
     const isGallery = view === 'gallery';
+    document.body.classList.toggle('is-gallery-view', isGallery);
     $('landingView').classList.toggle('hidden', isGallery);
     $('galleryView').classList.toggle('hidden', !isGallery);
+    if ($('navSearchWrap')) $('navSearchWrap').classList.toggle('hidden', !isGallery);
+    if ($('webUploadBtn')) $('webUploadBtn').classList.toggle('hidden', !isGallery);
     $('tabGuideBtn').classList.toggle('is-active', !isGallery);
     $('tabGalleryBtn').classList.toggle('is-active', isGallery);
 
@@ -645,8 +649,10 @@
         'PhotoHub User';
       $('navUserName').textContent = displayName;
       $('navUserInitial').textContent = String(displayName).trim().charAt(0).toUpperCase() || 'P';
-      $('galleryGreeting').textContent =
+      const greeting =
         state.whoami && state.whoami.name ? `Hi, ${state.whoami.name.split(' ')[0]}` : 'Your Cloud Photos';
+      if ($('galleryGreeting')) $('galleryGreeting').textContent = greeting;
+      if ($('popoverUserName')) $('popoverUserName').textContent = displayName;
       updateStorageBanner(state.whoami && state.whoami.storage);
     }
   }
@@ -723,6 +729,21 @@
     }
     $('storageSplitLabel').textContent = `Full Quality ${formatBytes(masters)} · Previews ${formatBytes(proxies)}`;
     $('storageSplitLabel').title = folderSuffix ? folderSuffix.slice(3) : '';
+
+    // Show slim inline storage alert banner ONLY when >= 85% full or 100% full
+    const alertBanner = $('storageAlertBanner');
+    const alertText = $('storageAlertText');
+    if (alertBanner && alertText) {
+      if (!isUnlimited && (isOver || pctRaw >= 85)) {
+        alertBanner.classList.remove('hidden');
+        alertBanner.classList.toggle('is-danger', isOver || pctRaw >= 100);
+        alertText.textContent = isOver || pctRaw >= 100
+          ? `Storage full (${formatBytes(used)} / ${formatBytes(quota)}) — upgrade or top up to keep backing up.`
+          : `Storage ${Math.round(pctRaw)}% full (${formatBytes(used)} / ${formatBytes(quota)}).`;
+      } else {
+        alertBanner.classList.add('hidden');
+      }
+    }
   }
 
   // ==================== PLANS, PRICING & SUBSCRIPTION BILLING ====================
@@ -2343,17 +2364,22 @@
     }
 
     const sections = Array.from(map.values());
+    const oldestFirst = state.sortOrder === 'oldest';
     sections.sort((a, b) => {
       if (a.key === 'undated' && b.key === 'undated') return 0;
       if (a.key === 'undated') return 1;
       if (b.key === 'undated') return -1;
-      return b.key.localeCompare(a.key);
+      return oldestFirst ? a.key.localeCompare(b.key) : b.key.localeCompare(a.key);
     });
     for (const sec of sections) {
       sec.photos.sort((a, b) => {
-        const d = photoIntraDaySortMs(b) - photoIntraDaySortMs(a);
+        const d = oldestFirst
+          ? photoIntraDaySortMs(a) - photoIntraDaySortMs(b)
+          : photoIntraDaySortMs(b) - photoIntraDaySortMs(a);
         if (d !== 0) return d;
-        return String(b.originalName || '').localeCompare(String(a.originalName || ''));
+        return oldestFirst
+          ? String(a.originalName || '').localeCompare(String(b.originalName || ''))
+          : String(b.originalName || '').localeCompare(String(a.originalName || ''));
       });
     }
     return sections;
@@ -3501,8 +3527,12 @@
 
   function updateSelectionBar() {
     const bar = $('selectionBar');
-    bar.classList.toggle('hidden', !state.isSelectionMode);
-    if (!state.isSelectionMode) return;
+    if ($('galleryTimeline')) {
+      $('galleryTimeline').classList.toggle('is-selecting', Boolean(state.isSelectionMode));
+    }
+    const showBar = state.isSelectionMode && state.selectedHashes.size > 0;
+    bar.classList.toggle('hidden', !showBar);
+    if (!showBar) return;
     const isTrash = state.filterMedia === 'trash';
     const isProtectedView = state.filterMedia === 'protected';
     const inCustomAlbum = state.filterMedia === 'albums' && Boolean(state.activeAlbum);
@@ -7531,8 +7561,91 @@
     });
     $('navSignOutBtn').addEventListener('click', () => signOut(true));
     if ($('navUserChip')) {
-      $('navUserChip').addEventListener('click', openAccountSecurityModal);
+      $('navUserChip').addEventListener('click', (e) => {
+        e.stopPropagation();
+        togglePopoverMenu('accountPopover', 'navUserChip');
+      });
     }
+    if ($('popoverThemeBtn')) {
+      $('popoverThemeBtn').addEventListener('click', () => {
+        toggleTheme();
+        closeAllPopovers();
+      });
+    }
+    if ($('popoverAccountBtn')) {
+      $('popoverAccountBtn').addEventListener('click', () => {
+        closeAllPopovers();
+        openAccountSecurityModal();
+      });
+    }
+    if ($('storageAlertUpgradeBtn')) {
+      $('storageAlertUpgradeBtn').addEventListener('click', () => openBillingModal());
+    }
+    if ($('navSearchToggleBtn') && $('navSearchWrap')) {
+      $('navSearchToggleBtn').addEventListener('click', () => {
+        $('navSearchWrap').classList.add('is-expanded');
+        $('gallerySearchInput')?.focus();
+      });
+    }
+    if ($('navSearchClearBtn') && $('navSearchWrap')) {
+      $('navSearchClearBtn').addEventListener('click', () => {
+        if ($('gallerySearchInput')) {
+          $('gallerySearchInput').value = '';
+          $('gallerySearchInput').dispatchEvent(new Event('input'));
+        }
+        $('navSearchWrap').classList.remove('is-expanded');
+      });
+    }
+    if ($('galleryMoreBtn')) {
+      $('galleryMoreBtn').addEventListener('click', (e) => {
+        e.stopPropagation();
+        togglePopoverMenu('galleryMoreMenu', 'galleryMoreBtn');
+      });
+    }
+    if ($('selMoreBtn')) {
+      $('selMoreBtn').addEventListener('click', (e) => {
+        e.stopPropagation();
+        togglePopoverMenu('selMoreMenu', 'selMoreBtn');
+      });
+    }
+    if ($('lbMoreBtn')) {
+      $('lbMoreBtn').addEventListener('click', (e) => {
+        e.stopPropagation();
+        togglePopoverMenu('lbMoreMenu', 'lbMoreBtn');
+      });
+    }
+    if ($('sortOrderBtn')) {
+      $('sortOrderBtn').addEventListener('click', () => {
+        state.sortOrder = state.sortOrder === 'newest' ? 'oldest' : 'newest';
+        $('sortOrderBtn').textContent =
+          state.sortOrder === 'newest' ? '↕ Sort: Newest First' : '↕ Sort: Oldest First';
+        closeAllPopovers();
+        renderGallery();
+      });
+    }
+    if ($('activeSecondaryChip')) {
+      $('activeSecondaryChip').addEventListener('click', () => applyGalleryFilter('all'));
+    }
+    document.addEventListener('click', (e) => {
+      if (!e.target.closest('.dropdown-popover') && !e.target.closest('.more-menu-wrap') && !e.target.closest('.user-menu')) {
+        closeAllPopovers();
+      }
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeAllPopovers();
+      if (
+        e.key === '/' &&
+        state.activeView === 'gallery' &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !/INPUT|TEXTAREA|SELECT/.test((document.activeElement && document.activeElement.tagName) || '')
+      ) {
+        e.preventDefault();
+        $('navSearchWrap')?.classList.add('is-expanded');
+        $('gallerySearchInput')?.focus();
+      }
+    });
     if ($('closeAccountSecurityBtn')) {
       $('closeAccountSecurityBtn').addEventListener('click', () => $('accountSecurityModal').classList.add('hidden'));
     }
@@ -7594,42 +7707,91 @@
     });
     $('googleSignInBtn').addEventListener('click', startGoogleLogin);
 
-    // Gallery toolbar
-    document.querySelectorAll('#mediaFilterPills .f-pill').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        document.querySelectorAll('#mediaFilterPills .f-pill').forEach((b) => b.classList.remove('is-active'));
-        btn.classList.add('is-active');
-        state.filterMedia = btn.dataset.filter;
-        state.selectedHashes.clear();
-        state.lastSelectedIndex = -1;
-        if (state.filterMedia !== 'albums') {
-          state.activeAlbum = null;
-          state.activeAlbumPhotos = [];
-        }
-        updateSelectionBar();
-        if (state.filterMedia === 'trash') {
-          loadTrash();
-        } else if (state.filterMedia === 'protected') {
-          renderGallery();
-          loadProtectedPhotos();
-        } else if (state.filterMedia === 'favorite') {
-          renderGallery();
-          loadFavoritePhotos();
-        } else if (state.filterMedia === 'albums') {
-          loadAlbums();
-          renderGallery();
-        } else if (state.filterMedia === 'map') {
-          renderGallery();
-          loadPhotoMap();
-        } else {
-          renderGallery();
-          if (isServerSearchMode()) {
-            runServerSearch({ append: false });
-          } else {
-            syncGalleryFromServerIfChanged();
-          }
-        }
+    function closeAllPopovers() {
+      for (const id of ['accountPopover', 'galleryMoreMenu', 'selMoreMenu', 'lbMoreMenu']) {
+        const el = $(id);
+        if (el) el.classList.add('hidden');
+      }
+      for (const btnId of ['navUserChip', 'galleryMoreBtn']) {
+        const btn = $(btnId);
+        if (btn) btn.setAttribute('aria-expanded', 'false');
+      }
+    }
+
+    function togglePopoverMenu(menuId, triggerId) {
+      const menu = $(menuId);
+      if (!menu) return;
+      const wasHidden = menu.classList.contains('hidden');
+      closeAllPopovers();
+      if (wasHidden) {
+        menu.classList.remove('hidden');
+        if (triggerId && $(triggerId)) $(triggerId).setAttribute('aria-expanded', 'true');
+      }
+    }
+
+    const SECONDARY_FILTER_LABELS = {
+      video: 'Videos',
+      protected: 'Protected',
+      trash: 'Trash',
+    };
+
+    function applyGalleryFilter(nextFilter) {
+      state.filterMedia = nextFilter || 'all';
+      document.querySelectorAll('#mediaFilterPills .f-pill').forEach((b) => {
+        b.classList.toggle('is-active', b.dataset.filter === state.filterMedia);
       });
+      document.querySelectorAll('#galleryMoreMenu [data-secondary-filter]').forEach((b) => {
+        b.classList.toggle('is-active', b.dataset.secondaryFilter === state.filterMedia);
+      });
+      const chip = $('activeSecondaryChip');
+      const chipLabel = $('activeSecondaryChipLabel');
+      if (chip && chipLabel) {
+        const secLabel = SECONDARY_FILTER_LABELS[state.filterMedia];
+        if (secLabel) {
+          chipLabel.textContent = secLabel;
+          chip.classList.remove('hidden');
+        } else {
+          chip.classList.add('hidden');
+        }
+      }
+      closeAllPopovers();
+      state.selectedHashes.clear();
+      state.lastSelectedIndex = -1;
+      if (state.filterMedia !== 'albums') {
+        state.activeAlbum = null;
+        state.activeAlbumPhotos = [];
+      }
+      updateSelectionBar();
+      if (state.filterMedia === 'trash') {
+        loadTrash();
+      } else if (state.filterMedia === 'protected') {
+        renderGallery();
+        loadProtectedPhotos();
+      } else if (state.filterMedia === 'favorite') {
+        renderGallery();
+        loadFavoritePhotos();
+      } else if (state.filterMedia === 'albums') {
+        loadAlbums();
+        renderGallery();
+      } else if (state.filterMedia === 'map') {
+        renderGallery();
+        loadPhotoMap();
+      } else {
+        renderGallery();
+        if (isServerSearchMode()) {
+          runServerSearch({ append: false });
+        } else {
+          syncGalleryFromServerIfChanged();
+        }
+      }
+    }
+
+    // Gallery toolbar primary pills & More overflow secondary filters
+    document.querySelectorAll('#mediaFilterPills .f-pill').forEach((btn) => {
+      btn.addEventListener('click', () => applyGalleryFilter(btn.dataset.filter));
+    });
+    document.querySelectorAll('#galleryMoreMenu [data-secondary-filter]').forEach((btn) => {
+      btn.addEventListener('click', () => applyGalleryFilter(btn.dataset.secondaryFilter));
     });
 
     // Subtle upload file picker button (great for mobile/tablet browsers alongside desktop drag-and-drop)

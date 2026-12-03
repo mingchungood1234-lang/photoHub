@@ -154,6 +154,7 @@ struct ServerGalleryView: View {
     @State private var isBatchUpdatingProtection: Bool = false
     @State private var showAlbumsSheet: Bool = false
     @State private var showCleanupSheet: Bool = false
+    @State private var sortOldestFirst: Bool = false
 
     private let columns = [
         GridItem(.adaptive(minimum: 102, maximum: 145), spacing: 6)
@@ -277,16 +278,32 @@ struct ServerGalleryView: View {
                         ZStack(alignment: .trailing) {
                             ScrollView {
                                 LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
-                                    // Web-matched Warm Sunset Hero & Storage Summary Card
-                                    cloudHeroStorageCard
+                                    // Minimal active-filter indicator chip (shown only when filtered; 1 tap returns to All)
+                                    if mediaTypeFilter != .all || filterMode != .all {
+                                        HStack(spacing: 8) {
+                                            Button {
+                                                mediaTypeFilter = .all
+                                                filterMode = .all
+                                            } label: {
+                                                HStack(spacing: 5) {
+                                                    Text(mediaTypeFilter != .all ? mediaTypeFilter.rawValue : filterMode.rawValue)
+                                                        .font(.caption.weight(.bold))
+                                                    Image(systemName: "xmark.circle.fill")
+                                                        .font(.caption)
+                                                }
+                                                .foregroundColor(PhotoHubPalette.orange)
+                                                .padding(.horizontal, 11)
+                                                .padding(.vertical, 6)
+                                                .background(PhotoHubPalette.orange.opacity(0.14), in: Capsule())
+                                                .overlay(Capsule().stroke(PhotoHubPalette.orange.opacity(0.35), lineWidth: 1))
+                                            }
+                                            .buttonStyle(.plain)
+                                            Spacer()
+                                        }
                                         .padding(.horizontal, 12)
-                                        .padding(.top, 8)
-                                        .padding(.bottom, 10)
-
-                                    // Web-matched Search, Filter Pills, Grouping & Year Quick Jump Card
-                                    cloudControlBar(scrollProxy: scrollProxy)
-                                        .padding(.horizontal, 12)
-                                        .padding(.bottom, 10)
+                                        .padding(.top, 6)
+                                        .padding(.bottom, 8)
+                                    }
 
                                     if let errorMessage {
                                         HStack(spacing: 8) {
@@ -474,11 +491,12 @@ struct ServerGalleryView: View {
                 }
             }
             .safeAreaInset(edge: .bottom) {
-                if isSelectionMode {
+                if isSelectionMode && !selectedPhotoHashes.isEmpty {
                     selectionRestoreBottomBar
                 }
             }
             .navigationTitle(isSelectionMode ? "\(selectedPhotoHashes.count) Selected" : "Cloud")
+            .searchable(text: $searchQuery, prompt: "Search photos, places, dates…")
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     if isSelectionMode {
@@ -491,12 +509,6 @@ struct ServerGalleryView: View {
                                 selectedPhotoHashes = Set(visible.map { $0.hash.lowercased() })
                             }
                         }
-                    } else {
-                        Button {
-                            IncomingShareCoordinator.shared.presentInAppPhotoPicker()
-                        } label: {
-                            Label("From Photos", systemImage: "square.and.arrow.up.on.square")
-                        }
                     }
                 }
 
@@ -507,55 +519,105 @@ struct ServerGalleryView: View {
                         }
                         .font(.body.weight(.semibold))
                     } else {
-                        Button("Select") {
-                            enterSelectionMode()
-                        }
-                        .disabled(activeSourcePhotos.isEmpty || isBatchRestoring || isBatchProxying || isBatchDeleting || isBatchUpdatingProtection)
-
+                        // 1. View & Filter Menu
                         Menu {
-                            if !photos.isEmpty {
-                                Button {
-                                    enterSelectionMode()
-                                } label: {
-                                    Label("Select Photos to Restore or Delete", systemImage: "checkmark.circle")
-                                }
-                                .disabled(isBatchRestoring || isBatchProxying || isBatchDeleting || isBatchUpdatingProtection)
-
-                                Divider()
+                            Button {
+                                mediaTypeFilter = .all
+                                filterMode = .all
+                            } label: {
+                                Label("All Photos", systemImage: mediaTypeFilter == .all && filterMode == .all ? "checkmark" : "photo.on.rectangle")
                             }
 
-                            Picker("Timeline View", selection: $timelineGrouping) {
+                            Button {
+                                showAlbumsSheet = true
+                            } label: {
+                                Label("Albums", systemImage: "rectangle.stack")
+                            }
+
+                            Button {
+                                mediaTypeFilter = .map
+                            } label: {
+                                Label("Map", systemImage: mediaTypeFilter == .map ? "checkmark" : "map")
+                            }
+
+                            Button {
+                                mediaTypeFilter = .favorites
+                            } label: {
+                                Label("Favorites", systemImage: mediaTypeFilter == .favorites ? "checkmark" : "heart")
+                            }
+
+                            Button {
+                                mediaTypeFilter = .videos
+                            } label: {
+                                Label("Videos", systemImage: mediaTypeFilter == .videos ? "checkmark" : "video")
+                            }
+
+                            Button {
+                                mediaTypeFilter = .protectedOnly
+                            } label: {
+                                Label("Protected", systemImage: mediaTypeFilter == .protectedOnly ? "checkmark" : "lock.shield")
+                            }
+
+                            Button {
+                                mediaTypeFilter = .trash
+                            } label: {
+                                Label(trashCount > 0 ? "Trash (\(trashCount))" : "Trash", systemImage: mediaTypeFilter == .trash ? "checkmark" : "trash")
+                            }
+
+                            Divider()
+
+                            Picker("Group By", selection: $timelineGrouping) {
                                 ForEach(ServerTimelineGrouping.allCases) { mode in
                                     Text(mode.rawValue).tag(mode)
                                 }
                             }
-
-                            Picker("Media Type", selection: $mediaTypeFilter) {
-                                ForEach(ServerMediaTypeFilter.allCases) { media in
-                                    Text(media.rawValue).tag(media)
-                                }
-                            }
-
-                            if !unproxiedPhotos.isEmpty || filterMode == .needsProxy {
-                                Picker("Proxy Status", selection: $filterMode) {
-                                    Text("All (\(photos.count))").tag(ServerGalleryFilter.all)
-                                    Text("Needs Proxy (\(unproxiedPhotos.count))").tag(ServerGalleryFilter.needsProxy)
-                                }
-                            }
                         } label: {
-                            Image(systemName: hasActiveFilter ? "line.3.horizontal.decrease.circle.fill" : "ellipsis.circle")
+                            Image(systemName: hasActiveFilter ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
                         }
 
-                        Button {
-                            Task { await loadPhotos() }
-                        } label: {
-                            if isLoading {
-                                ProgressView()
-                            } else {
-                                Image(systemName: "arrow.clockwise")
+                        // 2. Actions Overflow Menu (with compact storage usage summary)
+                        Menu {
+                            let usedStr = ByteCountFormatter.string(fromByteCount: totalServerBytes, countStyle: .file)
+                            Text("Cloud: \(usedStr) · \(photos.count) items")
+
+                            Divider()
+
+                            Button {
+                                enterSelectionMode()
+                            } label: {
+                                Label("Select", systemImage: "checkmark.circle")
                             }
+                            .disabled(activeSourcePhotos.isEmpty || isBatchRestoring || isBatchProxying || isBatchDeleting || isBatchUpdatingProtection)
+
+                            Button {
+                                Task { await loadPhotos() }
+                            } label: {
+                                Label("Sync Now", systemImage: "arrow.clockwise")
+                            }
+                            .disabled(isLoading)
+
+                            Button {
+                                sortOldestFirst.toggle()
+                            } label: {
+                                Label(sortOldestFirst ? "Sort: Oldest First" : "Sort: Newest First", systemImage: "arrow.up.arrow.down")
+                            }
+
+                            Divider()
+
+                            Button {
+                                showCleanupSheet = true
+                            } label: {
+                                Label("Smart Cleanup", systemImage: "sparkles")
+                            }
+
+                            Button {
+                                IncomingShareCoordinator.shared.presentInAppPhotoPicker()
+                            } label: {
+                                Label("Share Original from Photos", systemImage: "square.and.arrow.up.on.square")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
                         }
-                        .disabled(isLoading)
                     }
                 }
             }
@@ -584,6 +646,9 @@ struct ServerGalleryView: View {
                 rebuildTimeline()
             }
             .onChange(of: searchQuery) { _ in
+                rebuildTimeline()
+            }
+            .onChange(of: sortOldestFirst) { _ in
                 rebuildTimeline()
             }
             .onDisappear {
@@ -1974,8 +2039,26 @@ struct ServerGalleryView: View {
             searchQuery: searchQuery,
             locallyProtectedHashes: locallyProtectedHashes
         )
-        timelineData = built
-        let flat = built.sections.flatMap(\.photos)
+        let orderedSections: [ServerTimelineSection] = sortOldestFirst
+            ? built.sections.reversed().map { sec in
+                ServerTimelineSection(
+                    id: sec.id,
+                    anchorId: sec.anchorId,
+                    year: sec.year,
+                    yearLabel: sec.yearLabel,
+                    startsNewYear: sec.startsNewYear,
+                    title: sec.title,
+                    scrubLabel: sec.scrubLabel,
+                    subtitle: sec.subtitle,
+                    photos: sec.photos.reversed()
+                )
+            }
+            : built.sections
+        timelineData = ServerTimelineData(
+            sections: orderedSections,
+            years: sortOldestFirst ? built.years.reversed() : built.years
+        )
+        let flat = orderedSections.flatMap(\.photos)
         visibleFlatPhotos = flat
         var idxMap: [String: Int] = [:]
         idxMap.reserveCapacity(flat.count)
@@ -2860,17 +2943,57 @@ private struct ServerPhotoDetailView: View {
                             .buttonStyle(.plain)
                         }
 
-                        Button {
-                            showInfoSheet = true
+                        Menu {
+                            Button {
+                                showInfoSheet = true
+                            } label: {
+                                Label("Details", systemImage: "info.circle")
+                            }
+
+                            if let onShowOnMap, currentPhoto.gpsLat != nil, currentPhoto.gpsLng != nil {
+                                Button {
+                                    dismiss()
+                                    onShowOnMap(currentPhoto)
+                                } label: {
+                                    Label("Show on Map", systemImage: "map")
+                                }
+                            }
+
+                            if !isActiveItemTrashed {
+                                Button {
+                                    showShareLinkSheet = true
+                                } label: {
+                                    Label("Create Share Link", systemImage: "link")
+                                }
+
+                                Button {
+                                    Task { await saveCompressedProxyToPhotos() }
+                                } label: {
+                                    Label("Save Small Copy", systemImage: currentPhoto.isVideo ? "video" : "photo")
+                                }
+
+                                Button {
+                                    Task { await updateOriginalProtection(!isOriginalProtected) }
+                                } label: {
+                                    Label(isOriginalProtected ? "Allow Re-Proxy" : "Protect Original", systemImage: isOriginalProtected ? "lock.open" : "lock.shield")
+                                }
+                            }
+
+                            Divider()
+
+                            Button(role: .destructive) {
+                                showDeleteConfirm = true
+                            } label: {
+                                Label(isActiveItemTrashed ? "Delete Permanently" : "Move to Trash", systemImage: "trash")
+                            }
                         } label: {
-                            Image(systemName: "info")
+                            Image(systemName: "ellipsis")
                                 .font(.caption.weight(.heavy))
                                 .foregroundColor(lightboxInk)
                                 .frame(width: 34, height: 34)
                                 .background(Color.white.opacity(0.12), in: Circle())
                                 .overlay(Circle().stroke(lightboxBorder, lineWidth: 1))
                         }
-                        .buttonStyle(.plain)
 
                         Button {
                             dismiss()
