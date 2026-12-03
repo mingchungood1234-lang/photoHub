@@ -406,10 +406,11 @@ struct SettingsView: View {
         card(title: "Auto Backup", icon: "icloud.and.arrow.up.fill") {
             Toggle("Background Upload", isOn: $settings.nightlyAutoBackupEnabled)
                 .tint(PhotoHubPalette.orange)
-            if !settings.isBackupOnlyMode {
-                Toggle("Delete Alerts", isOn: $settings.notifyWhenBackgroundUploadFinishes)
-                    .tint(PhotoHubPalette.orange)
-            }
+            Toggle(
+                settings.isBackupOnlyMode ? "Backup Alerts" : "Delete Alerts",
+                isOn: $settings.notifyWhenBackgroundUploadFinishes
+            )
+            .tint(PhotoHubPalette.orange)
             Toggle("Charger Only", isOn: $settings.nightlyRequiresCharging)
                 .tint(PhotoHubPalette.orange)
                 .disabled(!settings.nightlyAutoBackupEnabled)

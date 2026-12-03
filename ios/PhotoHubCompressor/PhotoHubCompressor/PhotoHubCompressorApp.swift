@@ -224,6 +224,9 @@ struct PhotoHubCompressorApp: App {
                 pruneStaleTempShareDirs()
                 BackgroundUploadTransport.shared.reconcileOrphanedTasks()
                 BackgroundBackupManager.shared.pruneMissingAssetsFromStaged()
+                if settings.nightlyAutoBackupEnabled && settings.notifyWhenBackgroundUploadFinishes && settings.isSignedIn {
+                    BackgroundBackupManager.shared.requestNotificationPermissionIfNeeded()
+                }
                 BackgroundBackupManager.shared.triggerSilentAutoUpload(settings: settings, isMovingToBackground: false)
             }
         }

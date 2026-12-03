@@ -1,5 +1,6 @@
 import Foundation
 import Photos
+import UIKit
 
 extension Notification.Name {
     static let photoHubCheckRemainingSilentUploads = Notification.Name("photoHub.checkRemainingSilentUploads")
@@ -123,7 +124,7 @@ struct BackgroundUploadConfig: Sendable {
         self.keepLocalProxyInPhotos = !isBackupOnly && settings.keepLocalProxyInPhotos
         self.backupOnly = isBackupOnly
         self.cacheScopeKey = settings.apiKey
-        self.notifyOnComplete = !isBackupOnly && settings.notifyWhenBackgroundUploadFinishes
+        self.notifyOnComplete = settings.notifyWhenBackgroundUploadFinishes
         self.morningHour = settings.morningReminderHour
         self.wifiOnlyBackup = settings.wifiOnlyBackup
     }
@@ -171,37 +172,54 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
         let restoredIds = Set(jobsByTaskId.values.map { $0.assetId })
         AssetUploadCoordinator.shared.syncPersistedBackgroundAssetIds(restoredIds)
         _ = backgroundSession
-        reconcileOrphanedTasks()
     }
 
     /// Prunes any persisted jobs whose URLSessionTask is no longer alive (e.g. OS purged or app reinstalled)
     /// so assets never remain stuck in `AssetUploadCoordinator`.
-    func reconcileOrphanedTasks() {
-        backgroundSession.getAllTasks { [weak self] tasks in
+    /// Must only be called when the app enters `.active` foreground, never during `init()` where it could
+    /// race with queued background `didCompleteWithError` delegate callbacks.
+    func reconcileOrphanedTasks(graceDelaySeconds: TimeInterval = 0.5) {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0, graceDelaySeconds)) { [weak self] in
             guard let self else { return }
-            let liveTaskIds = Set(tasks.map { $0.taskIdentifier })
-            var orphanedJobs: [PendingBackgroundUploadJob] = []
-
             self.lock.lock()
-            let staleKeys = self.jobsByTaskId.keys.filter { !liveTaskIds.contains($0) }
-            for key in staleKeys {
-                if let removed = self.jobsByTaskId.removeValue(forKey: key) {
-                    orphanedJobs.append(removed)
-                }
-                self.responseDataByTaskId.removeValue(forKey: key)
-                self.progressByTaskId.removeValue(forKey: key)
-            }
-            if !staleKeys.isEmpty {
-                self.saveJobsLocked()
-            }
-            let remainingCount = self.jobsByTaskId.count
+            let isFinalizingBackground = (self.sessionCompletionHandler != nil || self.pendingFinalizationCount > 0)
             self.lock.unlock()
+            guard !isFinalizingBackground else { return }
 
-            for job in orphanedJobs {
-                try? FileManager.default.removeItem(at: URL(fileURLWithPath: job.stagedFilePath))
-                AssetUploadCoordinator.shared.releaseAsset(job.assetId, owner: .background)
+            self.backgroundSession.getAllTasks { [weak self] tasks in
+                guard let self else { return }
+                let liveTaskIds = Set(
+                    tasks
+                        .filter { $0.state == .running || $0.state == .suspended }
+                        .map { $0.taskIdentifier }
+                )
+                var orphanedJobs: [PendingBackgroundUploadJob] = []
+
+                self.lock.lock()
+                guard self.sessionCompletionHandler == nil, self.pendingFinalizationCount == 0 else {
+                    self.lock.unlock()
+                    return
+                }
+                let staleKeys = self.jobsByTaskId.keys.filter { !liveTaskIds.contains($0) }
+                for key in staleKeys {
+                    if let removed = self.jobsByTaskId.removeValue(forKey: key) {
+                        orphanedJobs.append(removed)
+                    }
+                    self.responseDataByTaskId.removeValue(forKey: key)
+                    self.progressByTaskId.removeValue(forKey: key)
+                }
+                if !staleKeys.isEmpty {
+                    self.saveJobsLocked()
+                }
+                let remainingCount = self.jobsByTaskId.count
+                self.lock.unlock()
+
+                for job in orphanedJobs {
+                    try? FileManager.default.removeItem(at: URL(fileURLWithPath: job.stagedFilePath))
+                    AssetUploadCoordinator.shared.releaseAsset(job.assetId, owner: .background)
+                }
+                self.emitProgressSnapshot(force: true, overrideCount: remainingCount)
             }
-            self.emitProgressSnapshot(force: true, overrideCount: remainingCount)
         }
     }
 
@@ -222,14 +240,28 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
         completionHandler: @escaping () -> Void
     ) {
         guard identifier == Self.sessionIdentifier else {
-            completionHandler()
+            DispatchQueue.main.async {
+                completionHandler()
+            }
             return
         }
+        var shouldInvokeImmediately = false
         lock.lock()
-        sessionCompletionHandler = completionHandler
-        didReceiveFinishEvents = false
+        if didReceiveFinishEvents && pendingFinalizationCount == 0 {
+            didReceiveFinishEvents = false
+            sessionCompletionHandler = nil
+            shouldInvokeImmediately = true
+        } else {
+            sessionCompletionHandler = completionHandler
+        }
         lock.unlock()
         _ = backgroundSession
+
+        if shouldInvokeImmediately {
+            DispatchQueue.main.async {
+                completionHandler()
+            }
+        }
     }
 
     /// Exports/stages `candidate` to Caches and starts an OS-managed background upload task.
@@ -573,58 +605,116 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
 
     // MARK: - Finalize Proxy & Notify for Deletion
 
+    private final class FinalizeBackgroundTaskGuard: @unchecked Sendable {
+        private let lock = NSLock()
+        private var taskId: UIBackgroundTaskIdentifier = .invalid
+        private var expired = false
+
+        var isExpired: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return expired
+        }
+
+        private func storeTaskIdIfNotExpired(_ id: UIBackgroundTaskIdentifier) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if expired {
+                return false
+            }
+            taskId = id
+            return true
+        }
+
+        func begin(name: String) async {
+            let id = await MainActor.run {
+                UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+                    self?.markExpiredAndEnd()
+                }
+            }
+            if !storeTaskIdIfNotExpired(id), id != .invalid {
+                await MainActor.run {
+                    UIApplication.shared.endBackgroundTask(id)
+                }
+            }
+        }
+
+        private func markExpiredAndEnd() {
+            lock.lock()
+            expired = true
+            let id = taskId
+            taskId = .invalid
+            lock.unlock()
+            if id != .invalid {
+                DispatchQueue.main.async {
+                    UIApplication.shared.endBackgroundTask(id)
+                }
+            }
+        }
+
+        func end() {
+            lock.lock()
+            let id = taskId
+            taskId = .invalid
+            lock.unlock()
+            if id != .invalid {
+                DispatchQueue.main.async {
+                    UIApplication.shared.endBackgroundTask(id)
+                }
+            }
+        }
+    }
+
     private func finalizeCompletedBackgroundUpload(
         job: PendingBackgroundUploadJob,
         stagedURL: URL,
         notifyNow: Bool,
         releaseCoordinatorAsset: Bool
     ) async {
+        let bgTaskGuard = FinalizeBackgroundTaskGuard()
+        await bgTaskGuard.begin(name: "PhotoHubFinalizeBgUpload")
         defer {
-            try? FileManager.default.removeItem(at: stagedURL)
-            if releaseCoordinatorAsset {
-                AssetUploadCoordinator.shared.releaseAsset(job.assetId, owner: .background)
-                if activeAssetIds().isEmpty {
-                    Task { @MainActor in
-                        NotificationCenter.default.post(name: .photoHubCheckRemainingSilentUploads, object: nil)
-                        let bg = BackgroundBackupManager.shared
-                        if !bg.isPausedForRestore {
-                            bg.triggerSilentAutoUpload(settings: AppSettings(), isMovingToBackground: true)
-                        }
-                    }
-                }
-            }
+            bgTaskGuard.end()
         }
 
-        let settings = await MainActor.run { AppSettings() }
-        let settingsBackupOnly = await MainActor.run { settings.isBackupOnlyMode }
+        let (settings, settingsBackupOnly, settingsNotifyOnFinish) = await MainActor.run {
+            let s = AppSettings()
+            return (s, s.isBackupOnlyMode, s.notifyWhenBackgroundUploadFinishes)
+        }
         let isBackupOnlyMode = job.backupOnly || settingsBackupOnly
+        let shouldNotify = notifyNow && settingsNotifyOnFinish && (job.notifyOnComplete || isBackupOnlyMode)
         let apiClient = PhotoHubAPIClient(settings: settings)
         let tracker = LocalProxyTracker.shared
         let photoService = PhotoLibraryService()
         let format = ProxyFormat(rawValue: job.proxyFormatRaw) ?? .heic
 
+        // Upload is already SHA-256 verified on the server; record immediately even if proxy work fails/times out.
+        tracker.markUploadedOriginal(assetId: job.assetId, masterHash: job.masterSha256)
+
         var proxyBytes: Int64 = 0
         var generatedProxy: GeneratedProxy?
 
-        do {
-            if job.isVideo {
-                generatedProxy = try await ProxyGenerator.createVideoProxy(
-                    from: stagedURL,
-                    maxPixelSize: job.proxyMaxPixelSize,
-                    quality: job.proxyQuality,
-                    masterHash: job.masterSha256
-                )
-            } else {
-                generatedProxy = try ProxyGenerator.createProxy(
-                    from: stagedURL,
-                    format: format,
-                    maxPixelSize: job.proxyMaxPixelSize,
-                    quality: job.proxyQuality,
-                    masterHash: job.masterSha256
-                )
+        if !bgTaskGuard.isExpired {
+            do {
+                if job.isVideo {
+                    generatedProxy = try await ProxyGenerator.createVideoProxy(
+                        from: stagedURL,
+                        maxPixelSize: job.proxyMaxPixelSize,
+                        quality: job.proxyQuality,
+                        masterHash: job.masterSha256
+                    )
+                } else {
+                    generatedProxy = try ProxyGenerator.createProxy(
+                        from: stagedURL,
+                        format: format,
+                        maxPixelSize: job.proxyMaxPixelSize,
+                        quality: job.proxyQuality,
+                        masterHash: job.masterSha256
+                    )
+                }
+            } catch {
+                generatedProxy = nil
             }
-        } catch {
-            generatedProxy = nil
         }
 
         defer {
@@ -632,7 +722,7 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
             ProxyGenerator.cleanupTempFile(generatedProxy?.posterFileURL)
         }
 
-        if let proxy = generatedProxy {
+        if let proxy = generatedProxy, !bgTaskGuard.isExpired {
             proxyBytes = proxy.sizeBytes
             let previewURL = job.isVideo ? proxy.posterFileURL : proxy.fileURL
             let previewFmt = job.isVideo ? "jpeg" : format.rawValue
@@ -644,7 +734,8 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
                 assetId: job.assetId,
                 proxyFileURL: previewURL,
                 proxyFormat: previewFmt,
-                videoProxyURL: videoURL
+                videoProxyURL: videoURL,
+                deviceProxySize: job.keepLocalProxyInPhotos ? proxy.sizeBytes : nil
             )
 
             if let previewURL {
@@ -654,7 +745,6 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
                 LocalProxyStore.shared.copyVideoProxy(from: proxy.fileURL, forHash: job.masterSha256)
             }
 
-            tracker.markUploadedOriginal(assetId: job.assetId, masterHash: job.masterSha256)
             let existingProxyPrefix = ProxyGenerator.proxyPrefixTag(forMasterHash: job.masterSha256)
             let alreadyHasProxyInPhotos = tracker.liveProxyAssetId(forMasterHash: job.masterSha256) != nil
                 || PhotoLibraryService.scanExistingProxyPrefixesInPhotos()[existingProxyPrefix] != nil
@@ -662,6 +752,7 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
             if !isBackupOnlyMode,
                job.keepLocalProxyInPhotos,
                !alreadyHasProxyInPhotos,
+               !bgTaskGuard.isExpired,
                let liveAsset = PhotoLibraryService.fetchLiveAssets(forLocalIdentifiers: [job.assetId]).first {
                 if let newAssetId = try? await photoService.saveCompressedProxyToPhotosAsync(
                     originalAsset: liveAsset,
@@ -673,7 +764,9 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
                         assetId: newAssetId,
                         proxySha256: proxy.sha256,
                         masterHash: job.masterSha256,
-                        originalName: job.filename
+                        originalName: job.filename,
+                        masterSizeBytes: job.masterBytes,
+                        localProxySizeBytes: proxy.sizeBytes
                     )
                 }
             } else {
@@ -681,33 +774,58 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
             }
         }
 
+        // Always stage cleanup item (or update Backup-Only summary) and strictly AWAIT notification delivery
+        // before releasing the background URLSession completion handler or triggering follow-up work.
         if isBackupOnlyMode {
             await MainActor.run {
                 BackgroundBackupManager.shared.updateSummary("Backed up · Originals kept on phone")
             }
-            return
-        }
-
-        let savedBytes = job.keepLocalProxyInPhotos ? max(0, job.masterBytes - proxyBytes) : job.masterBytes
-        let item = StagedCleanupItem(
-            id: job.assetId,
-            filename: job.filename,
-            masterSha256: job.masterSha256,
-            savedBytes: savedBytes,
-            verifiedAt: Date()
-        )
-
-        await MainActor.run {
-            let mgr = BackgroundBackupManager.shared
-            mgr.appendStagedItems([item])
-            mgr.pruneMissingAssetsFromStaged()
-            if notifyNow && job.notifyOnComplete && !mgr.stagedItems.isEmpty {
-                mgr.sendDeleteOriginalsNotification(
-                    count: mgr.stagedItems.count,
-                    savedBytes: mgr.stagedSavedBytes,
+            if shouldNotify {
+                await BackgroundBackupManager.shared.sendBackupCompletedNotificationAsync(
+                    count: 1,
                     immediate: true,
                     morningHour: job.morningHour
                 )
+            }
+        } else {
+            let savedBytes = job.keepLocalProxyInPhotos ? max(0, job.masterBytes - proxyBytes) : job.masterBytes
+            let item = StagedCleanupItem(
+                id: job.assetId,
+                filename: job.filename,
+                masterSha256: job.masterSha256,
+                savedBytes: savedBytes,
+                verifiedAt: Date()
+            )
+
+            let stagedSnapshot: (count: Int, bytes: Int64) = await MainActor.run {
+                let mgr = BackgroundBackupManager.shared
+                mgr.appendStagedItems([item])
+                mgr.pruneMissingAssetsFromStaged()
+                return (mgr.stagedItems.count, mgr.stagedSavedBytes)
+            }
+
+            if shouldNotify && stagedSnapshot.count > 0 {
+                await BackgroundBackupManager.shared.sendDeleteOriginalsNotificationAsync(
+                    count: stagedSnapshot.count,
+                    savedBytes: stagedSnapshot.bytes,
+                    immediate: true,
+                    morningHour: job.morningHour
+                )
+            }
+        }
+
+        // Clean up staged master file and trigger any remaining uploads only AFTER notification scheduling completes.
+        try? FileManager.default.removeItem(at: stagedURL)
+        if releaseCoordinatorAsset {
+            AssetUploadCoordinator.shared.releaseAsset(job.assetId, owner: .background)
+            if activeAssetIds().isEmpty {
+                await MainActor.run {
+                    NotificationCenter.default.post(name: .photoHubCheckRemainingSilentUploads, object: nil)
+                    let bg = BackgroundBackupManager.shared
+                    if !bg.isPausedForRestore {
+                        bg.triggerSilentAutoUpload(settings: AppSettings(), isMovingToBackground: true)
+                    }
+                }
             }
         }
     }

@@ -67,6 +67,7 @@ final class BackgroundBackupManager: NSObject, ObservableObject, UNUserNotificat
     static let refreshTaskIdentifier = "com.photohub.compressor.autoUploadRefresh"
     static let morningNotificationIdentifier = "com.photohub.compressor.morningFreeUp"
     static let deleteReadyNotificationIdentifier = "com.photohub.compressor.uploadFinishedDeleteOriginals"
+    static let backupCompletedNotificationIdentifier = "com.photohub.compressor.uploadFinishedBackupOnly"
 
     private let stagedStorageKey = "photohub.stagedOvernightCleanup.v1"
     private let lastRunSummaryKey = "photohub.lastOvernightSummary.v1"
@@ -365,54 +366,120 @@ final class BackgroundBackupManager: NSObject, ObservableObject, UNUserNotificat
         immediate: Bool,
         morningHour: Int
     ) {
-        guard count > 0 else { return }
-        UNUserNotificationCenter.current().getNotificationSettings { notifSettings in
-            guard notifSettings.authorizationStatus == .authorized ||
-                  notifSettings.authorizationStatus == .provisional else {
-                return
-            }
-
-            let sizeStr = ByteCountFormatter.string(fromByteCount: max(0, savedBytes), countStyle: .file)
-            let content = UNMutableNotificationContent()
-            content.title = "Delete \(count) Original Photo\(count == 1 ? "" : "s") to Free ~\(sizeStr)"
-            content.body = "\(count) original\(count == 1 ? " is" : "s are") uploaded & SHA-256 verified on your server. Tap to delete the original files from your iPhone."
-            content.sound = .default
-
-            let now = Date()
-            let cal = Calendar.current
-            let currentHour = cal.component(.hour, from: now)
-            let targetHour = min(22, max(6, morningHour))
-
-            let trigger: UNNotificationTrigger
-            let requestId: String
-            if immediate || (currentHour >= targetHour && currentHour < 23) {
-                trigger = UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false)
-                requestId = Self.deleteReadyNotificationIdentifier
-            } else {
-                var target = cal.nextDate(
-                    after: now,
-                    matching: DateComponents(hour: targetHour, minute: 0, second: 0),
-                    matchingPolicy: .nextTime
-                ) ?? now.addingTimeInterval(3600)
-                if target <= now {
-                    target = now.addingTimeInterval(3600)
-                }
-                let fireComps = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: target)
-                trigger = UNCalendarNotificationTrigger(dateMatching: fireComps, repeats: false)
-                requestId = Self.morningNotificationIdentifier
-            }
-
-            let req = UNNotificationRequest(
-                identifier: requestId,
-                content: content,
-                trigger: trigger
+        Task {
+            await sendDeleteOriginalsNotificationAsync(
+                count: count,
+                savedBytes: savedBytes,
+                immediate: immediate,
+                morningHour: morningHour
             )
-            UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [
-                Self.morningNotificationIdentifier,
-                Self.deleteReadyNotificationIdentifier,
-            ])
-            UNUserNotificationCenter.current().add(req)
         }
+    }
+
+    func sendDeleteOriginalsNotificationAsync(
+        count: Int,
+        savedBytes: Int64,
+        immediate: Bool,
+        morningHour: Int
+    ) async {
+        guard count > 0 else { return }
+        let center = UNUserNotificationCenter.current()
+        let notifSettings = await center.notificationSettings()
+        guard notifSettings.authorizationStatus == .authorized ||
+              notifSettings.authorizationStatus == .provisional ||
+              notifSettings.authorizationStatus == .ephemeral else {
+            return
+        }
+
+        let sizeStr = ByteCountFormatter.string(fromByteCount: max(0, savedBytes), countStyle: .file)
+        let content = UNMutableNotificationContent()
+        content.title = "Delete \(count) Original Photo\(count == 1 ? "" : "s") to Free ~\(sizeStr)"
+        content.body = "\(count) original\(count == 1 ? " is" : "s are") uploaded & SHA-256 verified on your server. Tap to delete the original files from your iPhone."
+        content.sound = .default
+
+        let now = Date()
+        let cal = Calendar.current
+        let currentHour = cal.component(.hour, from: now)
+        let targetHour = min(22, max(6, morningHour))
+
+        let trigger: UNNotificationTrigger?
+        let requestId: String
+        if immediate || (currentHour >= targetHour && currentHour < 23) {
+            trigger = nil
+            requestId = Self.deleteReadyNotificationIdentifier
+        } else {
+            var target = cal.nextDate(
+                after: now,
+                matching: DateComponents(hour: targetHour, minute: 0, second: 0),
+                matchingPolicy: .nextTime
+            ) ?? now.addingTimeInterval(3600)
+            if target <= now {
+                target = now.addingTimeInterval(3600)
+            }
+            let fireComps = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: target)
+            trigger = UNCalendarNotificationTrigger(dateMatching: fireComps, repeats: false)
+            requestId = Self.morningNotificationIdentifier
+        }
+
+        let req = UNNotificationRequest(
+            identifier: requestId,
+            content: content,
+            trigger: trigger
+        )
+        center.removePendingNotificationRequests(withIdentifiers: [
+            Self.morningNotificationIdentifier,
+            Self.deleteReadyNotificationIdentifier,
+        ])
+        try? await center.add(req)
+    }
+
+    func sendBackupCompletedNotificationAsync(
+        count: Int,
+        immediate: Bool = true,
+        morningHour: Int = 8
+    ) async {
+        guard count > 0 else { return }
+        let center = UNUserNotificationCenter.current()
+        let notifSettings = await center.notificationSettings()
+        guard notifSettings.authorizationStatus == .authorized ||
+              notifSettings.authorizationStatus == .provisional ||
+              notifSettings.authorizationStatus == .ephemeral else {
+            return
+        }
+
+        let content = UNMutableNotificationContent()
+        content.title = "Backed Up \(count) New Item\(count == 1 ? "" : "s")"
+        content.body = "Safely stored & SHA-256 verified on your PhotoHub server."
+        content.sound = .default
+
+        let now = Date()
+        let cal = Calendar.current
+        let currentHour = cal.component(.hour, from: now)
+        let targetHour = min(22, max(6, morningHour))
+
+        let trigger: UNNotificationTrigger?
+        if immediate || (currentHour >= targetHour && currentHour < 23) {
+            trigger = nil
+        } else {
+            var target = cal.nextDate(
+                after: now,
+                matching: DateComponents(hour: targetHour, minute: 0, second: 0),
+                matchingPolicy: .nextTime
+            ) ?? now.addingTimeInterval(3600)
+            if target <= now {
+                target = now.addingTimeInterval(3600)
+            }
+            let fireComps = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: target)
+            trigger = UNCalendarNotificationTrigger(dateMatching: fireComps, repeats: false)
+        }
+
+        let req = UNNotificationRequest(
+            identifier: Self.backupCompletedNotificationIdentifier,
+            content: content,
+            trigger: trigger
+        )
+        center.removePendingNotificationRequests(withIdentifiers: [Self.backupCompletedNotificationIdentifier])
+        try? await center.add(req)
     }
 
     // MARK: - UNUserNotificationCenterDelegate
@@ -430,9 +497,12 @@ final class BackgroundBackupManager: NSObject, ObservableObject, UNUserNotificat
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
-        Task { @MainActor in
-            BackgroundBackupManager.shared.pendingOpenCleanupFromNotification = true
-            NotificationCenter.default.post(name: .photoHubOpenCleanupPrompt, object: nil)
+        let identifier = response.notification.request.identifier
+        if identifier != Self.backupCompletedNotificationIdentifier {
+            Task { @MainActor in
+                BackgroundBackupManager.shared.pendingOpenCleanupFromNotification = true
+                NotificationCenter.default.post(name: .photoHubOpenCleanupPrompt, object: nil)
+            }
         }
         completionHandler()
     }
@@ -513,7 +583,7 @@ final class BackgroundBackupManager: NSObject, ObservableObject, UNUserNotificat
             return
         }
 
-        if settings.notifyWhenBackgroundUploadFinishes {
+        if !isMovingToBackground && settings.notifyWhenBackgroundUploadFinishes {
             requestNotificationPermissionIfNeeded()
         }
 
@@ -528,7 +598,7 @@ final class BackgroundBackupManager: NSObject, ObservableObject, UNUserNotificat
         let keepLocal = !backupOnly && settings.keepLocalProxyInPhotos
         let cacheScope = settings.apiKey
         let morningHour = settings.morningReminderHour
-        let notifyOnFinish = !backupOnly && settings.notifyWhenBackgroundUploadFinishes
+        let notifyOnFinish = settings.notifyWhenBackgroundUploadFinishes
         let existingStagedIds = Set(stagedItems.map { $0.id })
         let now = Date()
         recentFailureCooldownUntil = recentFailureCooldownUntil.filter { $0.value > now }
@@ -717,21 +787,31 @@ final class BackgroundBackupManager: NSObject, ObservableObject, UNUserNotificat
 
             let uploadedNewCount = counters.uploadedNewCount
             if uploadedNewCount > 0 {
-                await MainActor.run {
-                    guard let self else { return }
-                    if backupOnly {
-                        self.updateSummary("Backed up \(uploadedNewCount) · Originals kept on phone")
-                        return
+                if backupOnly {
+                    await MainActor.run {
+                        self?.updateSummary("Backed up \(uploadedNewCount) · Originals kept on phone")
                     }
-                    self.pruneMissingAssetsFromStaged()
-                    let totalCount = self.stagedItems.count
-                    let totalBytes = self.stagedSavedBytes
-                    let totalStr = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
-                    self.updateSummary("Backed up \(uploadedNewCount) · \(totalCount) ready (~\(totalStr))")
-                    if notifyOnFinish && totalCount > 0 {
-                        self.sendDeleteOriginalsNotification(
-                            count: totalCount,
-                            savedBytes: totalBytes,
+                    if notifyOnFinish {
+                        await self?.sendBackupCompletedNotificationAsync(
+                            count: uploadedNewCount,
+                            immediate: true,
+                            morningHour: morningHour
+                        )
+                    }
+                } else {
+                    let stagedSnapshot: (count: Int, bytes: Int64)? = await MainActor.run {
+                        guard let self else { return nil }
+                        self.pruneMissingAssetsFromStaged()
+                        let totalCount = self.stagedItems.count
+                        let totalBytes = self.stagedSavedBytes
+                        let totalStr = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+                        self.updateSummary("Backed up \(uploadedNewCount) · \(totalCount) ready (~\(totalStr))")
+                        return (totalCount, totalBytes)
+                    }
+                    if notifyOnFinish, let stagedSnapshot, stagedSnapshot.count > 0 {
+                        await self?.sendDeleteOriginalsNotificationAsync(
+                            count: stagedSnapshot.count,
+                            savedBytes: stagedSnapshot.bytes,
                             immediate: true,
                             morningHour: morningHour
                         )
@@ -790,7 +870,7 @@ final class BackgroundBackupManager: NSObject, ObservableObject, UNUserNotificat
         let keepLocal = !backupOnly && settings.keepLocalProxyInPhotos
         let cacheScope = settings.apiKey
         let morningHour = settings.morningReminderHour
-        let notifyImmediate = !backupOnly && settings.notifyWhenBackgroundUploadFinishes
+        let notifyImmediate = settings.notifyWhenBackgroundUploadFinishes
         let existingStagedIds = Set(stagedItems.map { $0.id })
         let activeBgIds = BackgroundUploadTransport.shared.activeAssetIds()
         let uploadConfig = BackgroundUploadConfig(settings: settings)
@@ -910,29 +990,43 @@ final class BackgroundBackupManager: NSObject, ObservableObject, UNUserNotificat
                 LocalProxySyncManager.shared.syncFromServerOnLaunch(settings: settings)
             }
 
-            await MainActor.run {
-                guard let self else { return }
-                if backupOnly {
-                    self.updateSummary(processedNew > 0 ? "Backed up \(processedNew) · Originals kept on phone" : "All backed up · Originals kept")
-                    return
+            if backupOnly {
+                await MainActor.run {
+                    self?.updateSummary(processedNew > 0 ? "Backed up \(processedNew) · Originals kept on phone" : "All backed up · Originals kept")
                 }
-                self.pruneMissingAssetsFromStaged()
-                let totalCount = self.stagedItems.count
-                let totalBytes = self.stagedSavedBytes
-                let totalStr = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+                if processedNew > 0 && notifyImmediate {
+                    await self?.sendBackupCompletedNotificationAsync(
+                        count: processedNew,
+                        immediate: !isOvernight,
+                        morningHour: morningHour
+                    )
+                }
+            } else {
+                let stagedSnapshot: (count: Int, bytes: Int64)? = await MainActor.run {
+                    guard let self else { return nil }
+                    self.pruneMissingAssetsFromStaged()
+                    let totalCount = self.stagedItems.count
+                    let totalBytes = self.stagedSavedBytes
+                    let totalStr = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
 
-                if totalCount > 0 {
-                    self.updateSummary("\(totalCount) ready to delete (~\(totalStr))")
-                    if (processedNew > 0 || isOvernight) && notifyImmediate {
-                        self.sendDeleteOriginalsNotification(
-                            count: totalCount,
-                            savedBytes: totalBytes,
-                            immediate: !isOvernight,
-                            morningHour: morningHour
-                        )
+                    if totalCount > 0 {
+                        self.updateSummary("\(totalCount) ready to delete (~\(totalStr))")
+                    } else {
+                        self.updateSummary("All synced")
                     }
-                } else {
-                    self.updateSummary("All synced")
+                    return (totalCount, totalBytes)
+                }
+
+                if let stagedSnapshot,
+                   stagedSnapshot.count > 0,
+                   (processedNew > 0 || isOvernight),
+                   notifyImmediate {
+                    await self?.sendDeleteOriginalsNotificationAsync(
+                        count: stagedSnapshot.count,
+                        savedBytes: stagedSnapshot.bytes,
+                        immediate: !isOvernight,
+                        morningHour: morningHour
+                    )
                 }
             }
 
