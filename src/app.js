@@ -211,6 +211,8 @@ async function createApp(configOverrides = {}) {
   const adminAuthMiddleware = createAdminAuthMiddleware({
     config,
     sessionSecret,
+    userDirectory,
+    sessionStore,
   });
 
   // Security rate limiters & per-user heavy-operation concurrency guards
@@ -852,8 +854,9 @@ async function createApp(configOverrides = {}) {
   app.get('/about', sendWebApp);
   app.get('/pricing', sendWebApp);
 
-  // Mount all `/api/*` routes, `/admin` web page, and register errorMiddleware LAST (Express error-handler rule)
-  app.get('/admin', controllers.adminController.getDashboardPage);
+  // Mount `/admin` (stealth 404 for unauthenticated/non-admin callers), all `/api/*` routes, and errorMiddleware LAST
+  app.get('/admin', adminAuthMiddleware, controllers.adminController.getDashboardPage);
+  app.use('/admin', adminAuthMiddleware, (_req, res) => res.status(404).type('text/plain').send('Not Found'));
   mountRoutes(app, { authMiddleware, adminAuthMiddleware, uploadMiddleware, controllers, securityGuards });
   app.use(errorMiddleware);
 

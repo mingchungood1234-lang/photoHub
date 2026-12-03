@@ -376,6 +376,7 @@ function getConfig(overrides = {}) {
       Math.floor(Number(overrides.maxUsers ?? process.env.MAX_USERS ?? 0) || 0)
     ),
     adminKey: String(overrides.adminKey ?? process.env.ADMIN_KEY ?? '').trim(),
+    adminToken: String(overrides.adminToken ?? process.env.ADMIN_TOKEN ?? '').trim(),
     adminEmails:
       overrides.adminEmails instanceof Set
         ? overrides.adminEmails

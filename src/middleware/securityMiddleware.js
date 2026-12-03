@@ -244,7 +244,7 @@ function createRateLimiter({
     if (countFailuresOnly) {
       // Only penalize failed authentication / passcode guesses (401/403)
       res.on('finish', () => {
-        if (failureStatuses.has(res.statusCode)) {
+        if (failureStatuses.has(res.statusCode) || (res.locals && res.locals.isAuthFailure)) {
           const finishNow = Date.now();
           const b = getOrCreateBucket(key, finishNow);
           b.count += 1;

@@ -636,11 +636,33 @@
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
+  function syncAdminMenuEntry() {
+    const existing = $('popoverAdminLink');
+    const isAdmin = Boolean(state.session && state.whoami && state.whoami.isAdmin === true);
+    if (!isAdmin) {
+      if (existing) existing.remove();
+      return;
+    }
+    if (!existing) {
+      const anchor = $('popoverAccountBtn');
+      if (anchor && anchor.parentNode) {
+        const link = document.createElement('a');
+        link.id = 'popoverAdminLink';
+        link.className = 'popover-item';
+        link.href = '/admin';
+        link.setAttribute('role', 'menuitem');
+        link.textContent = '🛡️ Admin Dashboard';
+        anchor.insertAdjacentElement('afterend', link);
+      }
+    }
+  }
+
   function updateAuthUI() {
     const signedIn = Boolean(state.session);
     $('navSignInBtn').classList.toggle('hidden', signedIn);
     $('navUserMenu').classList.toggle('hidden', !signedIn);
     $('heroSignInLabel').textContent = signedIn ? 'Open My Photos' : 'Sign In to My Photos';
+    syncAdminMenuEntry();
 
     if (signedIn) {
       const displayName =
@@ -1193,7 +1215,7 @@
       const amt = safeHtml(formatPlanPrice(cleanSen, state.billing.currency, { allowZero: true }));
       await loadBillingStatus();
       openBillingModal(
-        `<strong>PAYG Top-Up Request Recorded (${amt})</strong> · Reference: <code>${refId}</code><br/>An admin can approve this top-up immediately from <code>/admin</code>.`,
+        `<strong>PAYG Top-Up Request Recorded (${amt})</strong> · Reference: <code>${refId}</code><br/>Your top-up request has been submitted and is awaiting approval.`,
         false
       );
       showToast('PAYG top-up request submitted!', 'mint');

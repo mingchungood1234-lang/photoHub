@@ -1283,13 +1283,18 @@ test('Server Capacity Gate blocks new sign-ins when full while existing users & 
   assert.ok(loginAliceAgain.redirectUrl.searchParams.get('code'));
   assert.equal(loginAliceAgain.redirectUrl.searchParams.get('error'), null);
 
-  // 4. Admin Dashboard HTML + Admin Overview API (requires ADMIN_KEY)
-  const adminPageRes = await ctx.request('/admin');
+  // 4. Admin Dashboard HTML + Admin Overview API (stealth 404 when unauth; 200 with ADMIN_KEY)
+  const unauthAdminPage = await ctx.request('/admin');
+  assert.equal(unauthAdminPage.status, 404);
+
+  const adminPageRes = await ctx.request('/admin', {
+    headers: { 'X-Admin-Key': 'super_admin_secret_key' },
+  });
   assert.equal(adminPageRes.status, 200);
   assert.match(adminPageRes.buffer.toString('utf8'), /photoHub Admin Console/);
 
   const unauthAdmin = await ctx.request('/api/admin/overview');
-  assert.equal(unauthAdmin.status, 401);
+  assert.equal(unauthAdmin.status, 404);
 
   const overviewRes = await ctx.request('/api/admin/overview', {
     headers: { 'X-Admin-Key': 'super_admin_secret_key' },
@@ -3784,12 +3789,12 @@ test('Backend security hardening blocks path traversal, S3 tenant spoofing, JSON
   });
   assert.equal(initCap.status, 429);
 
-  // 9. Admin brute-force lockout after 3 failed ADMIN_KEY guesses (returns 429 + Retry-After)
+  // 9. Admin brute-force lockout after 3 failed ADMIN_KEY guesses (stealth 404 -> 429 + Retry-After)
   for (let i = 0; i < 3; i++) {
     const badAdmin = await ctx.request('/api/admin/overview', {
       headers: { 'X-Admin-Key': `wrong-admin-${i}` },
     });
-    assert.equal(badAdmin.status, 401);
+    assert.equal(badAdmin.status, 404);
   }
   const lockedAdmin = await ctx.request('/api/admin/overview', {
     headers: { 'X-Admin-Key': 'super-secret-admin-key' },
@@ -7881,4 +7886,111 @@ test('68) MYR pricing catalog, PAYG wallet top-up/dynamic quota/daily billing sw
 
   // 7. Verify /api/web-node/billing/topup allowlist (401 unauth, not 404)
   assert.equal((await ctx.request('/api/web-node/billing/topup', { method: 'POST' })).status, 401);
+});
+
+
+test('69) Stealth Admin Lockdown: unauth & non-admin get 404 on /admin & /api/admin/*, zero static /admin in index.html, and ADMIN_EMAILS admin gets 200', async (t) => {
+  let activeGoogleUser = {
+    sub: 'sub-regular-69',
+    email: 'regular69@example.com',
+    name: 'Regular User',
+    picture: '',
+  };
+
+  const ctx = await startTestServer({
+    requireAuth: true,
+    googleClientId: 'mock-google-client-69',
+    googleClientSecret: 'mock-google-secret-69',
+    adminEmails: 'boss@example.com',
+    adminToken: 'secret-admin-token-69',
+    rateLimitEnabled: false,
+    exchangeGoogleCodeForProfile: async () => activeGoogleUser,
+  });
+  t.after(() => ctx.cleanup());
+
+  async function signInCurrentGoogleUser() {
+    const verifier = `pkce-verifier-69-${crypto.randomBytes(16).toString('hex')}`;
+    const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+    const startRes = await ctx.request(
+      `/api/auth/google/start?code_challenge=${encodeURIComponent(challenge)}&redirect_uri=${encodeURIComponent('photohub://auth/callback')}`,
+      { redirect: 'manual' }
+    );
+    const stateParam = new URL(startRes.headers.location).searchParams.get('state');
+    const cbRes = await ctx.request(
+      `/api/auth/google/callback?code=mock-code-69&state=${encodeURIComponent(stateParam)}`,
+      { redirect: 'manual' }
+    );
+    const exchangeCode = new URL(cbRes.headers.location).searchParams.get('code');
+    const exRes = await ctx.request('/api/auth/exchange', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: exchangeCode, codeVerifier: verifier }),
+    });
+    assert.equal(exRes.status, 200);
+    return (await exRes.json()).token;
+  }
+
+  // 1. Unauthenticated requests to /admin, /admin/*, /api/admin/*, and /api/web-node/admin/* all return 404
+  assert.equal((await ctx.request('/admin')).status, 404);
+  assert.equal((await ctx.request('/admin/anything')).status, 404);
+  assert.equal((await ctx.request('/api/admin/overview')).status, 404);
+  assert.equal((await ctx.request('/api/admin/billing/orders')).status, 404);
+  assert.equal((await ctx.request('/api/web-node/admin/overview')).status, 404);
+
+  // Verify static index.html has ZERO /admin links
+  const htmlRes = await ctx.request('/');
+  assert.equal(htmlRes.status, 200);
+  const htmlText = htmlRes.buffer.toString('utf8');
+  assert.equal(htmlText.includes('href="/admin"'), false, 'Static index.html must never contain /admin link');
+
+  // 2. Authenticated regular user gets isAdmin: false and stealth 404 on /admin & /api/admin/*
+  const regularToken = await signInCurrentGoogleUser();
+  const regularHeaders = { Authorization: `Bearer ${regularToken}` };
+
+  const whoRegular = await (await ctx.request('/api/whoami', { headers: regularHeaders })).json();
+  assert.equal(whoRegular.isAdmin, false);
+
+  assert.equal((await ctx.request('/admin', { headers: regularHeaders })).status, 404);
+  assert.equal((await ctx.request('/api/admin/overview', { headers: regularHeaders })).status, 404);
+  assert.equal(
+    (
+      await ctx.request('/api/admin/users/sub-regular-69/quota', {
+        method: 'PATCH',
+        headers: { ...regularHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ isAdmin: true, unlimited: true }),
+      })
+    ).status,
+    404
+  );
+
+  // 3. Authenticated admin user (in ADMIN_EMAILS) gets isAdmin: true and 200 on /admin & /api/admin/*
+  activeGoogleUser = {
+    sub: 'sub-boss-69',
+    email: 'boss@example.com',
+    name: 'Admin Boss',
+    picture: '',
+  };
+  const adminSessionToken = await signInCurrentGoogleUser();
+  const adminSessionHeaders = { Authorization: `Bearer ${adminSessionToken}` };
+
+  const whoAdmin = await (await ctx.request('/api/whoami', { headers: adminSessionHeaders })).json();
+  assert.equal(whoAdmin.isAdmin, true);
+
+  const adminHtmlRes = await ctx.request('/admin', { headers: adminSessionHeaders });
+  assert.equal(adminHtmlRes.status, 200);
+  assert.match(adminHtmlRes.buffer.toString('utf8'), /photoHub Admin Console/);
+
+  const adminOverviewRes = await ctx.request('/api/admin/overview', { headers: adminSessionHeaders });
+  assert.equal(adminOverviewRes.status, 200);
+
+  // Also works with HttpOnly cookie & ADMIN_TOKEN header
+  const adminCookieRes = await ctx.request('/admin', {
+    headers: { Cookie: `photohub_session=${adminSessionToken}` },
+  });
+  assert.equal(adminCookieRes.status, 200);
+
+  const adminTokenRes = await ctx.request('/api/admin/overview', {
+    headers: { 'X-Admin-Token': 'secret-admin-token-69' },
+  });
+  assert.equal(adminTokenRes.status, 200);
 });

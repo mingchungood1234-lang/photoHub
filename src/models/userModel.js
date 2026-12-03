@@ -617,11 +617,15 @@ class UserDirectory {
         ? Math.max(0, Number(existing.quotaBytesOverride) || 0)
         : resolveQuotaBytes({ email: cleanEmail, folderName }, config);
 
+    const isEmailAdmin = Boolean(
+      config && config.adminEmails instanceof Set && cleanEmail && config.adminEmails.has(cleanEmail)
+    );
     const record = {
       sub: cleanSub,
       email: cleanEmail,
       name: String(name || cleanEmail.split('@')[0] || 'User').trim(),
       picture: picture ? String(picture) : null,
+      isAdmin: Boolean((existing && existing.isAdmin === true) || isEmailAdmin),
       folderName,
       nodeId,
       assignedUrl: serverUrl,

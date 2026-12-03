@@ -38,13 +38,23 @@ function createAccountController({
 
     async getWhoAmI(req, res) {
       try {
-        const { folderName, hashIndex, email, name, nodeId } = req.userContext;
+        const { folderName, hashIndex, email, name, nodeId, sub } = req.userContext;
         const storage = await contextService.buildStorageSummary(req.userContext);
+        const cleanEmail = String(email || '').trim().toLowerCase();
+        const userRec =
+          userDirectory &&
+          ((sub && userDirectory.getBySub(sub)) ||
+            (cleanEmail && userDirectory.getByEmail(cleanEmail)));
+        const isAdmin = Boolean(
+          (userRec && userRec.isAdmin === true) ||
+            (cleanEmail && config.adminEmails instanceof Set && config.adminEmails.has(cleanEmail))
+        );
         return res.json({
           success: true,
           userFolder: folderName || null,
           email: email || null,
           name: name || null,
+          isAdmin,
           nodeId: nodeId || 'primary',
           indexedPhotos: hashIndex.size(),
           storageBackend: isPrimaryS3Backend(config) ? 's3' : 'disk',
