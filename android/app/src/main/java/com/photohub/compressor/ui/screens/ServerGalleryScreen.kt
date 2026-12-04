@@ -3,6 +3,7 @@ package com.photohub.compressor.ui.screens
 import android.content.ComponentName
 import android.content.Intent
 import android.text.format.Formatter
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -26,6 +27,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -149,6 +151,15 @@ fun ServerGalleryScreen(
         } else {
             pendingRestoreIncludeProtected = includeAlreadyRestored
             galleryPermLauncher.launch(MediaLibraryService.galleryReadWritePermissions())
+        }
+    }
+
+    BackHandler(enabled = detailState == null && (uiState.isSelectionMode || uiState.activeAlbumFilter != null)) {
+        if (uiState.isSelectionMode) {
+            viewModel.exitSelectionMode()
+        } else if (uiState.activeAlbumFilter != null) {
+            viewModel.clearAlbumFilter()
+            showAlbumsDialog = true
         }
     }
 
@@ -378,9 +389,44 @@ fun ServerGalleryScreen(
                     }
                 )
             } else {
+                val activeAlbum = uiState.activeAlbumFilter
                 Column {
                     TopAppBar(
-                        title = { Text("Cloud", fontWeight = FontWeight.ExtraBold) },
+                        navigationIcon = {
+                            if (activeAlbum != null) {
+                                IconButton(
+                                    onClick = {
+                                        viewModel.exitSelectionMode()
+                                        viewModel.clearAlbumFilter()
+                                        showAlbumsDialog = true
+                                    }
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                        contentDescription = "Back to Albums"
+                                    )
+                                }
+                            }
+                        },
+                        title = {
+                            if (activeAlbum != null) {
+                                Column {
+                                    Text(
+                                        text = activeAlbum.name,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${uiState.visiblePhotos.size} item${if (uiState.visiblePhotos.size == 1) "" else "s"}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            } else {
+                                Text("Cloud", fontWeight = FontWeight.ExtraBold)
+                            }
+                        },
                         colors = TopAppBarDefaults.topAppBarColors(
                             containerColor = MaterialTheme.colorScheme.background
                         ),
@@ -643,53 +689,54 @@ fun ServerGalleryScreen(
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                             modifier = Modifier.fillMaxSize()
                         ) {
-                            // Single compact row of 4 primary FilterChips (`All`, `Albums`, `Map`, `Favorites`)
-                            // plus a dismissible secondary indicator chip when Videos / Protected / Trash is active
-                            item(key = "cloud-filter-row", span = { GridItemSpan(maxLineSpan) }) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .horizontalScroll(rememberScrollState())
-                                        .padding(bottom = 4.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    FilterChip(
-                                        selected = uiState.mediaTypeFilter == ServerMediaTypeFilter.ALL && uiState.filterMode == ServerGalleryFilter.ALL,
-                                        onClick = {
-                                            viewModel.setMediaTypeFilter(ServerMediaTypeFilter.ALL)
-                                            viewModel.setFilterMode(ServerGalleryFilter.ALL)
-                                        },
-                                        label = { Text("All") }
-                                    )
-                                    FilterChip(
-                                        selected = false,
-                                        onClick = { showAlbumsDialog = true },
-                                        label = { Text("Albums") }
-                                    )
-                                    FilterChip(
-                                        selected = uiState.mediaTypeFilter == ServerMediaTypeFilter.MAP,
-                                        onClick = { viewModel.setMediaTypeFilter(ServerMediaTypeFilter.MAP) },
-                                        label = { Text("Map") }
-                                    )
-                                    FilterChip(
-                                        selected = uiState.mediaTypeFilter == ServerMediaTypeFilter.FAVORITES,
-                                        onClick = { viewModel.setMediaTypeFilter(ServerMediaTypeFilter.FAVORITES) },
-                                        label = { Text("Favorites") }
-                                    )
-
-                                    val secondaryActive = uiState.mediaTypeFilter == ServerMediaTypeFilter.VIDEOS ||
-                                        uiState.mediaTypeFilter == ServerMediaTypeFilter.PROTECTED ||
-                                        uiState.mediaTypeFilter == ServerMediaTypeFilter.TRASH
-                                    if (secondaryActive) {
-                                        InputChip(
-                                            selected = true,
-                                            onClick = { viewModel.setMediaTypeFilter(ServerMediaTypeFilter.ALL) },
-                                            label = { Text(uiState.mediaTypeFilter.title) },
-                                            trailingIcon = {
-                                                Icon(Icons.Rounded.Close, contentDescription = "Clear filter", modifier = Modifier.size(16.dp))
-                                            }
+                            // Hide top filter chip strip while inside an opened album so header stays unambiguous
+                            if (uiState.activeAlbumFilter == null) {
+                                item(key = "cloud-filter-row", span = { GridItemSpan(maxLineSpan) }) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState())
+                                            .padding(bottom = 4.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        FilterChip(
+                                            selected = uiState.mediaTypeFilter == ServerMediaTypeFilter.ALL && uiState.filterMode == ServerGalleryFilter.ALL,
+                                            onClick = {
+                                                viewModel.setMediaTypeFilter(ServerMediaTypeFilter.ALL)
+                                                viewModel.setFilterMode(ServerGalleryFilter.ALL)
+                                            },
+                                            label = { Text("All") }
                                         )
+                                        FilterChip(
+                                            selected = false,
+                                            onClick = { showAlbumsDialog = true },
+                                            label = { Text("Albums") }
+                                        )
+                                        FilterChip(
+                                            selected = uiState.mediaTypeFilter == ServerMediaTypeFilter.MAP,
+                                            onClick = { viewModel.setMediaTypeFilter(ServerMediaTypeFilter.MAP) },
+                                            label = { Text("Map") }
+                                        )
+                                        FilterChip(
+                                            selected = uiState.mediaTypeFilter == ServerMediaTypeFilter.FAVORITES,
+                                            onClick = { viewModel.setMediaTypeFilter(ServerMediaTypeFilter.FAVORITES) },
+                                            label = { Text("Favorites") }
+                                        )
+
+                                        val secondaryActive = uiState.mediaTypeFilter == ServerMediaTypeFilter.VIDEOS ||
+                                            uiState.mediaTypeFilter == ServerMediaTypeFilter.PROTECTED ||
+                                            uiState.mediaTypeFilter == ServerMediaTypeFilter.TRASH
+                                        if (secondaryActive) {
+                                            InputChip(
+                                                selected = true,
+                                                onClick = { viewModel.setMediaTypeFilter(ServerMediaTypeFilter.ALL) },
+                                                label = { Text(uiState.mediaTypeFilter.title) },
+                                                trailingIcon = {
+                                                    Icon(Icons.Rounded.Close, contentDescription = "Clear filter", modifier = Modifier.size(16.dp))
+                                                }
+                                            )
+                                        }
                                     }
                                 }
                             }

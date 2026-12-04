@@ -504,7 +504,25 @@ struct ServerGalleryView: View {
                     selectionRestoreBottomBar
                 }
             }
-            .navigationTitle(isSelectionMode ? "\(selectedPhotoHashes.count) Selected" : "Cloud")
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 24, coordinateSpace: .local)
+                    .onEnded { value in
+                        if activeAlbumFilter != nil,
+                           !isSelectionMode,
+                           selectedPhoto == nil,
+                           value.startLocation.x < 32,
+                           value.translation.width > 70,
+                           abs(value.translation.height) < 60 {
+                            navigateBackToAlbums()
+                        }
+                    }
+            )
+            .navigationTitle(
+                isSelectionMode
+                    ? "\(selectedPhotoHashes.count) Selected"
+                    : (activeAlbumFilter?.name ?? "Cloud")
+            )
+            .navigationBarTitleDisplayMode(activeAlbumFilter != nil ? .inline : .automatic)
             .searchable(text: $searchQuery, prompt: "Search photos, places, dates…")
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
@@ -516,6 +534,16 @@ struct ServerGalleryView: View {
                                 selectedPhotoHashes.removeAll()
                             } else {
                                 selectedPhotoHashes = Set(visible.map { $0.hash.lowercased() })
+                            }
+                        }
+                    } else if activeAlbumFilter != nil {
+                        Button {
+                            navigateBackToAlbums()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "chevron.left")
+                                    .font(.body.weight(.semibold))
+                                Text("Albums")
                             }
                         }
                     }
@@ -531,43 +559,56 @@ struct ServerGalleryView: View {
                         // 1. View & Filter Menu
                         Menu {
                             Button {
+                                activeAlbumFilter = nil
+                                activeAlbumHashes.removeAll()
                                 mediaTypeFilter = .all
                                 filterMode = .all
+                                rebuildTimeline()
                             } label: {
-                                Label("All Photos", systemImage: mediaTypeFilter == .all && filterMode == .all ? "checkmark" : "photo.on.rectangle")
+                                Label("All Photos", systemImage: activeAlbumFilter == nil && mediaTypeFilter == .all && filterMode == .all ? "checkmark" : "photo.on.rectangle")
                             }
 
                             Button {
                                 showAlbumsSheet = true
                             } label: {
-                                Label("Albums", systemImage: "rectangle.stack")
+                                Label("Albums", systemImage: activeAlbumFilter != nil ? "checkmark" : "rectangle.stack")
                             }
 
                             Button {
+                                activeAlbumFilter = nil
+                                activeAlbumHashes.removeAll()
                                 mediaTypeFilter = .map
                             } label: {
                                 Label("Map", systemImage: mediaTypeFilter == .map ? "checkmark" : "map")
                             }
 
                             Button {
+                                activeAlbumFilter = nil
+                                activeAlbumHashes.removeAll()
                                 mediaTypeFilter = .favorites
                             } label: {
                                 Label("Favorites", systemImage: mediaTypeFilter == .favorites ? "checkmark" : "heart")
                             }
 
                             Button {
+                                activeAlbumFilter = nil
+                                activeAlbumHashes.removeAll()
                                 mediaTypeFilter = .videos
                             } label: {
                                 Label("Videos", systemImage: mediaTypeFilter == .videos ? "checkmark" : "video")
                             }
 
                             Button {
+                                activeAlbumFilter = nil
+                                activeAlbumHashes.removeAll()
                                 mediaTypeFilter = .protectedOnly
                             } label: {
                                 Label("Protected", systemImage: mediaTypeFilter == .protectedOnly ? "checkmark" : "lock.shield")
                             }
 
                             Button {
+                                activeAlbumFilter = nil
+                                activeAlbumHashes.removeAll()
                                 mediaTypeFilter = .trash
                             } label: {
                                 Label(trashCount > 0 ? "Trash (\(trashCount))" : "Trash", systemImage: mediaTypeFilter == .trash ? "checkmark" : "trash")
@@ -1331,6 +1372,14 @@ struct ServerGalleryView: View {
             targets: targets,
             isRestoreAll: false
         )
+    }
+
+    private func navigateBackToAlbums() {
+        exitSelectionMode()
+        activeAlbumFilter = nil
+        activeAlbumHashes.removeAll()
+        rebuildTimeline()
+        showAlbumsSheet = true
     }
 
     private func countProxiedOnDevice(_ items: [ServerPhoto]) -> Int {
