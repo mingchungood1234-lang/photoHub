@@ -2735,7 +2735,7 @@ final class PhotoHubAPIClient {
         let (data, response) = try await pooledSession.data(for: request)
         try validateHTTP(response: response, data: data)
         let decoded = try JSONDecoder().decode(ServerAlbumMutationResponse.self, from: data)
-        guard decoded.success, let album = decoded.album else {
+        guard decoded.success != false, let album = decoded.album else {
             throw APIClientError.invalidResponse
         }
         return album
