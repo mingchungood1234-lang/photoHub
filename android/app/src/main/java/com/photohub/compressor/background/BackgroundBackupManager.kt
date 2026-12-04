@@ -246,7 +246,7 @@ class BackgroundBackupManager private constructor(context: Context) {
 
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.UNMETERED)
-            .setRequiresCharging(cur.nightlyRequiresCharging)
+            .setRequiresCharging(false)
             .setRequiresBatteryNotLow(true)
             .build()
 
@@ -537,7 +537,7 @@ class BackgroundBackupManager private constructor(context: Context) {
                                 count = stagedCount,
                                 savedBytes = stagedBytes,
                                 immediate = true,
-                                morningHour = cur.morningReminderHour
+                                morningHour = 8
                             )
                         }
                     } else if (silentDeletedTotal > 0) {

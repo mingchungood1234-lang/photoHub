@@ -134,7 +134,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 authManager.refreshGatewayRouteAndStorage()
                 if (!settings.current.isSignedIn) return@launch
                 val info = PhotoHubApiClient(context, settings).whoami()
-                settings.updateServerCapabilities(info.storage, info.s3Enabled)
+                settings.updateServerCapabilities(info.storage, info.s3Enabled, info.plan)
                 _uiState.update {
                     it.copy(
                         connectionStatus = "Connected · ${info.indexedPhotos} items",

@@ -225,10 +225,7 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun scanAndAutoCompressIfEnabled(forceNow: Boolean = false) {
-        if (!forceNow) {
-            if (hasAutoStartedThisSession || !settings.current.autoCompressOnOpen) return
-            hasAutoStartedThisSession = true
-        }
+        if (!forceNow) return
         if (_uiState.value.isScanning || _uiState.value.isProcessing) return
         deepProxyScanJob?.cancel()
         _uiState.update { it.copy(isScanning = true, statusBanner = "Finding new photos & videos to back up…") }
@@ -288,7 +285,7 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
             withContext(Dispatchers.Main) {
                 applyScannedCandidates(sorted)
                 _uiState.update { it.copy(isScanning = false) }
-                if (eligibleCount > 0 && (forceNow || settings.current.autoCompressOnOpen)) {
+                if (eligibleCount > 0 && forceNow) {
                     selectAllEligible(true)
                     startProcessingSelectedPhotos()
                 } else if (eligibleCount == 0) {

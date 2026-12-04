@@ -29,6 +29,12 @@ const {
 } = require('../services/s3Service');
 const { safeDecodeURIComponent } = require('../middleware/securityMiddleware');
 
+function parseFavoriteFlag(raw) {
+  if (raw === true || raw === 1) return true;
+  const s = String(raw ?? '').trim().toLowerCase();
+  return s === '1' || s === 'true' || s === 'yes';
+}
+
 function createUploadController({
   config,
   contextService,
@@ -71,6 +77,31 @@ function createUploadController({
     });
   }
 
+  async function attachUploadSummary({ req, hashIndex, masterHash, fallbackRecord = null, mimeType = null }) {
+    const cleanHash = String(masterHash || '').trim().toLowerCase();
+    const record = (cleanHash && hashIndex && hashIndex.records && hashIndex.records.get(cleanHash)) || fallbackRecord;
+    let photo = null;
+    if (record && typeof hashIndex.formatMasterSummary === 'function') {
+      const summary = hashIndex.formatMasterSummary(record, cleanHash);
+      photo = {
+        ...summary,
+        filename: summary.originalName || '',
+        mimeType: mimeType || record.mimeType || null,
+        createdAt: summary.takenAt || summary.uploadedAt || new Date().toISOString(),
+        albumIds: Array.isArray(record.albumIds) ? record.albumIds : [],
+      };
+    }
+    let storage = null;
+    if (contextService && typeof contextService.buildStorageSummary === 'function') {
+      try {
+        storage = await contextService.buildStorageSummary(req.userContext);
+      } catch {
+        storage = null;
+      }
+    }
+    return { photo, storage };
+  }
+
   return {
     async uploadDirect(req, res) {
       try {
@@ -83,8 +114,8 @@ function createUploadController({
             ? safeDecodeURIComponent(req.headers['x-file-name'])
             : '';
           const mimeType = String(req.headers['content-type'] || 'application/octet-stream');
-          const photoDate = req.headers['x-photo-date'] || '';
-          const createdAt = req.headers['x-created-at'] || '';
+          const photoDate = req.headers['x-photo-date'] || req.headers['x-photo-created-at'] || '';
+          const createdAt = req.headers['x-photo-created-at'] || req.headers['x-created-at'] || '';
           const expectedHash =
             req.headers['x-file-sha256'] ||
             req.headers['x-file-hash'] ||
@@ -99,6 +130,7 @@ function createUploadController({
           const locationLabel = req.headers['x-location-label']
             ? safeDecodeURIComponent(req.headers['x-location-label'])
             : null;
+          const isFavorite = parseFavoriteFlag(req.headers['x-photo-favorite']);
 
           const { storageDir, hashIndex, folderName } = req.userContext;
           const quotaBytes = contextService.getQuotaBytesForContext(req.userContext);
@@ -119,6 +151,7 @@ function createUploadController({
             gpsLat,
             gpsLng,
             locationLabel,
+            isFavorite,
             s3Config: getPrimaryS3Config(),
             folderName,
             quotaReservationService,
@@ -142,6 +175,15 @@ function createUploadController({
             `[${new Date().toISOString()}] ${result.status.toUpperCase()}${folderName ? ` [${folderName}]` : ''}: ${displayPath} (${result.hash.slice(0, 12)}..., ${result.size} bytes) -> canDelete=${result.canDelete}`
           );
 
+          const uploadSummary = await attachUploadSummary({
+            req,
+            hashIndex,
+            masterHash: result.serverSha256 || result.hash,
+            mimeType: req.headers['content-type'] || null,
+          });
+          if (uploadSummary.photo) result.photo = uploadSummary.photo;
+          if (uploadSummary.storage) result.storage = uploadSummary.storage;
+
           return res.status(200).json(result);
         }
 
@@ -163,9 +205,11 @@ function createUploadController({
         const photoDate =
           bodyFields.photoDate ||
           req.headers['x-photo-date'] ||
+          req.headers['x-photo-created-at'] ||
           '';
         const createdAt =
           bodyFields.createdAt ||
+          req.headers['x-photo-created-at'] ||
           req.headers['x-created-at'] ||
           '';
         const expectedHash =
@@ -196,6 +240,9 @@ function createUploadController({
           )
             .trim()
             .toLowerCase() === 'true';
+        const isFavorite = parseFavoriteFlag(
+          bodyFields.isFavorite ?? bodyFields.favorite ?? req.headers['x-photo-favorite']
+        );
 
         const { storageDir, hashIndex, folderName } = req.userContext;
         const quotaBytes = contextService.getQuotaBytesForContext(req.userContext);
@@ -246,6 +293,7 @@ function createUploadController({
           createdAt,
           expectedHash,
           strictChecksum,
+          isFavorite,
           storageDir,
           hashIndex,
           quotaBytes,
@@ -275,6 +323,15 @@ function createUploadController({
         console.log(
           `[${new Date().toISOString()}] ${result.status.toUpperCase()}${folderName ? ` [${folderName}]` : ''}: ${displayPath} (${result.hash.slice(0, 12)}..., ${result.size} bytes) -> canDelete=${result.canDelete}`
         );
+
+        const uploadSummary = await attachUploadSummary({
+          req,
+          hashIndex,
+          masterHash: result.serverSha256 || result.hash,
+          mimeType,
+        });
+        if (uploadSummary.photo) result.photo = uploadSummary.photo;
+        if (uploadSummary.storage) result.storage = uploadSummary.storage;
 
         return res.status(200).json(result);
       } catch (err) {
@@ -306,6 +363,9 @@ function createUploadController({
         }
 
         const { fileName, mimeType, photoDate, createdAt, expectedHash, fileSize } = req.body || {};
+        const isFavorite = parseFavoriteFlag(
+          (req.body && (req.body.isFavorite ?? req.body.favorite)) ?? req.headers['x-photo-favorite']
+        );
         const cleanHash = String(expectedHash || '').trim().toLowerCase();
         if (!cleanHash || cleanHash.length !== 64) {
           return res.status(400).json({
@@ -319,6 +379,10 @@ function createUploadController({
         if (lookupResult.status !== 'missing' && lookupResult.record) {
           const existing = lookupResult.record;
           const isProxy = lookupResult.status === 'proxy';
+          if (isFavorite && !existing.isFavorite && typeof hashIndex.setFavorite === 'function') {
+            await hashIndex.setFavorite(lookupResult.masterHash, true);
+            existing.isFavorite = true;
+          }
           const keepOriginalOnDevice = Boolean(existing.keepOriginalOnDevice);
           return res.json({
             success: true,
@@ -326,6 +390,7 @@ function createUploadController({
             deduplicated: true,
             isProxy,
             skipped: isProxy,
+            isFavorite: Boolean(existing.isFavorite),
             isProtectedOriginal: keepOriginalOnDevice,
             keepOriginalOnDevice,
             checksumVerified: !isProxy,
@@ -432,6 +497,7 @@ function createUploadController({
             expectedHash: cleanHash,
             expectedSize: effectiveSize,
             expiresInSeconds: 900,
+            isFavorite,
           });
         }
 
@@ -583,6 +649,11 @@ function createUploadController({
           originalName: fileName || path.basename(cleanObjectKey),
           createdAt,
         });
+        const confirmFavRaw =
+          (req.body && (req.body.isFavorite ?? req.body.favorite)) ??
+          req.headers['x-photo-favorite'] ??
+          (pendingEntry && pendingEntry.isFavorite);
+        const isFavorite = parseFavoriteFlag(confirmFavRaw);
         const record = await hashIndex.set(actualSha256, {
           hash: actualSha256,
           diskHash: actualSha256,
@@ -592,6 +663,8 @@ function createUploadController({
           size,
           photoDate: dateFolder,
           takenAt: takenAt || null,
+          isFavorite,
+          favoritedAt: isFavorite ? new Date().toISOString() : null,
           uploadedAt: new Date().toISOString(),
         });
 
@@ -616,6 +689,14 @@ function createUploadController({
           source: 's3-presign',
         });
 
+        const uploadSummary = await attachUploadSummary({
+          req,
+          hashIndex,
+          masterHash: actualSha256,
+          fallbackRecord: record,
+          mimeType: (pendingEntry && pendingEntry.mimeType) || req.body.mimeType || null,
+        });
+
         return res.json({
           success: true,
           backedUp: true,
@@ -628,8 +709,11 @@ function createUploadController({
           savedPath: record.relativePath,
           size: record.size,
           photoDate: record.photoDate,
+          isFavorite: Boolean(record.isFavorite),
           userFolder: folderName,
           proxyQueued,
+          ...(uploadSummary.photo ? { photo: uploadSummary.photo } : {}),
+          ...(uploadSummary.storage ? { storage: uploadSummary.storage } : {}),
         });
       } catch (err) {
         const status = err.statusCode || 500;

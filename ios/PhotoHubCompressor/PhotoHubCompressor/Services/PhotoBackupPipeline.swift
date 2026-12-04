@@ -205,6 +205,7 @@ enum PhotoBackupPipeline {
                         mimeType: master.mimeType,
                         createdAt: candidate.creationDate,
                         expectedSha256: master.sha256,
+                        isFavorite: candidate.isFavorite,
                         onProgress: progressHandler
                     )
                 case .s3Presigned:
@@ -215,6 +216,7 @@ enum PhotoBackupPipeline {
                             mimeType: master.mimeType,
                             createdAt: candidate.creationDate,
                             expectedSha256: master.sha256,
+                            isFavorite: candidate.isFavorite,
                             onProgress: progressHandler
                         )
                     } catch APIClientError.httpError(501, _) {
@@ -225,10 +227,12 @@ enum PhotoBackupPipeline {
                             mimeType: master.mimeType,
                             createdAt: candidate.creationDate,
                             expectedSha256: master.sha256,
+                            isFavorite: candidate.isFavorite,
                             onProgress: progressHandler
                         )
                     }
                 }
+                LocalProxyTracker.shared.recordSyncedAppleFavorite(masterHash: master.sha256, isFavorite: candidate.isFavorite)
             } catch {
                 await releaseCommitTurnIfNeeded()
                 throw error
@@ -306,8 +310,8 @@ enum PhotoBackupPipeline {
             }
             return Int64(size)
         }()
-        LocalProxyStore.shared.upsertPhoto(
-            ServerPhoto(
+        LocalProxySyncManager.shared.ingestConfirmedUpload(
+            photo: ServerPhoto(
                 hash: master.sha256,
                 originalName: master.filename,
                 size: master.sizeBytes,
@@ -321,7 +325,8 @@ enum PhotoBackupPipeline {
                 proxySize: candidate.mediaType == .video ? posterSize : proxy.sizeBytes,
                 hasVideoProxy: candidate.mediaType == .video,
                 videoProxySize: candidate.mediaType == .video ? proxy.sizeBytes : nil,
-                keepOriginalOnDevice: false
+                keepOriginalOnDevice: false,
+                isFavorite: candidate.isFavorite
             ),
             baseURL: normalizedBaseURL,
             apiKey: cacheScopeKey

@@ -93,6 +93,8 @@ struct PhotoCandidate: Identifiable {
     let mediaType: PHAssetMediaType
     let duration: TimeInterval
     let filename: String
+
+    var isFavorite: Bool { asset.isFavorite }
     let pixelWidth: Int
     let pixelHeight: Int
     let creationDate: Date?

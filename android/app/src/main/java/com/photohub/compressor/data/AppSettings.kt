@@ -17,15 +17,15 @@ enum class BackupStorageMode(
 ) {
     OPTIMIZE_STORAGE(
         rawValue = "optimize_storage",
-        title = "Optimize Phone Storage",
-        shortTitle = "Optimize Storage",
-        subtitle = "Back up full-res originals & keep lightweight previews on phone to save up to 90% space."
+        title = "Free Up Phone Space",
+        shortTitle = "Free Up Space",
+        subtitle = "Saves a tiny compressed proxy to Gallery so originals can be deleted to free space."
     ),
     BACKUP_ONLY(
         rawValue = "backup_only",
         title = "Backup Only",
         shortTitle = "Backup Only",
-        subtitle = "Back up full-res photos & videos safely to cloud without deleting or modifying phone media."
+        subtitle = "Backs up originals to your server and keeps them untouched on your phone."
     );
 
     companion object {
@@ -82,28 +82,33 @@ data class AppSettingsState(
     val userFolder: String = "",
     val serverStorage: ServerStorageInfo? = null,
     val serverS3Enabled: Boolean = false,
+    val userPlan: String = "free",
     val backupStorageMode: BackupStorageMode = BackupStorageMode.OPTIMIZE_STORAGE,
     val hasCompletedOnboarding: Boolean = false,
-    val uploadMode: UploadMode = UploadMode.DIRECT_VPS,
     val proxyFormat: ProxyFormat = ProxyFormat.HEIC,
     val proxyMaxPixelSize: Int = 0,
     val proxyQuality: Float = 0.72f,
-    val minimumOriginalSizeKB: Int = 500,
     val keepLocalProxyInPhotos: Boolean = true,
-    val autoCompressOnOpen: Boolean = false,
-    val autoDownloadLocalProxies: Boolean = false,
-    val autoDownloadLocalVideos: Boolean = false,
-    val autoSaveProxiesToPhotosApp: Boolean = false,
     val nightlyAutoBackupEnabled: Boolean = true,
-    val nightlyRequiresCharging: Boolean = false,
     val wifiOnlyBackup: Boolean = false,
     val notifyWhenBackgroundUploadFinishes: Boolean = true,
     val silentAutoDeleteOriginals: Boolean = false,
-    val morningReminderHour: Int = 8,
     val candidateSortMode: CandidateSortMode = CandidateSortMode.LARGEST_VIDEOS_FIRST,
     val cachedServerSpaceSavedBytes: Long = 0L,
     val cachedServerProxiedCount: Int = 0
 ) {
+    val uploadMode: UploadMode
+        get() = if (serverS3Enabled) UploadMode.S3_PRESIGNED else UploadMode.DIRECT_VPS
+
+    val planDisplayName: String
+        get() = when (userPlan.lowercase()) {
+            "plus" -> "Plus"
+            "pro" -> "Pro"
+            "ultra" -> "Ultra"
+            "payg" -> "Pay-As-You-Go"
+            "custom", "unlimited" -> "Custom"
+            else -> "Free"
+        }
     val effectiveSpaceSavedBytes: Long
         get() = (serverStorage?.authoritativeSpaceSavedBytes ?: cachedServerSpaceSavedBytes).coerceAtLeast(0L)
 
@@ -173,23 +178,16 @@ class AppSettings private constructor(context: Context) {
     private object PrefKeys {
         const val BACKUP_STORAGE_MODE = "backupStorageMode"
         const val HAS_COMPLETED_ONBOARDING = "hasCompletedOnboarding"
-        const val UPLOAD_MODE = "uploadMode"
         const val SERVER_S3_ENABLED = "serverS3Enabled"
+        const val USER_PLAN = "userPlan"
         const val PROXY_FORMAT = "proxyFormat"
         const val PROXY_MAX_PX = "proxyMaxPixelSize"
         const val PROXY_QUALITY = "proxyQuality"
-        const val MIN_ORIG_KB = "minimumOriginalSizeKB"
         const val KEEP_LOCAL_PROXY = "keepLocalProxyInPhotos"
-        const val AUTO_COMPRESS_OPEN = "autoCompressOnOpen"
-        const val AUTO_DOWNLOAD_PROXIES = "autoDownloadLocalProxies"
-        const val AUTO_DOWNLOAD_VIDEOS = "autoDownloadLocalVideos"
-        const val AUTO_SAVE_PHOTOS = "autoSaveProxiesToPhotosApp"
         const val NIGHTLY_BACKUP = "nightlyAutoBackupEnabled"
-        const val NIGHTLY_CHARGING = "nightlyRequiresCharging"
         const val WIFI_ONLY_BACKUP = "wifiOnlyBackup"
         const val NOTIFY_ON_FINISH = "notifyWhenBackgroundUploadFinishes"
         const val SILENT_AUTO_DELETE = "silentAutoDeleteOriginals"
-        const val MORNING_HOUR = "morningReminderHour"
         const val SORT_MODE = "candidateSortMode"
         const val CACHED_SERVER_SPACE_SAVED = "cachedServerSpaceSavedBytes"
         const val CACHED_SERVER_PROXIED_COUNT = "cachedServerProxiedCount"
@@ -215,26 +213,21 @@ class AppSettings private constructor(context: Context) {
         userName = SecureTokenStore.get(appContext, SessionKeys.USER_NAME).orEmpty(),
         userFolder = SecureTokenStore.get(appContext, SessionKeys.USER_FOLDER).orEmpty(),
         serverS3Enabled = prefs.getBoolean(PrefKeys.SERVER_S3_ENABLED, false),
+        userPlan = prefs.getString(PrefKeys.USER_PLAN, "free").orEmpty().ifBlank { "free" },
         backupStorageMode = BackupStorageMode.fromRaw(
             prefs.getString(PrefKeys.BACKUP_STORAGE_MODE, BackupStorageMode.OPTIMIZE_STORAGE.rawValue)
         ),
         hasCompletedOnboarding = prefs.getBoolean(PrefKeys.HAS_COMPLETED_ONBOARDING, false),
-        uploadMode = if (prefs.getBoolean(PrefKeys.SERVER_S3_ENABLED, false)) UploadMode.S3_PRESIGNED else UploadMode.DIRECT_VPS,
         proxyFormat = ProxyFormat.fromRaw(prefs.getString(PrefKeys.PROXY_FORMAT, ProxyFormat.HEIC.rawValue)),
         proxyMaxPixelSize = prefs.getInt(PrefKeys.PROXY_MAX_PX, 0),
         proxyQuality = prefs.getFloat(PrefKeys.PROXY_QUALITY, 0.72f),
-        minimumOriginalSizeKB = prefs.getInt(PrefKeys.MIN_ORIG_KB, 500),
-        keepLocalProxyInPhotos = prefs.getBoolean(PrefKeys.KEEP_LOCAL_PROXY, true),
-        autoCompressOnOpen = prefs.getBoolean(PrefKeys.AUTO_COMPRESS_OPEN, false),
-        autoDownloadLocalProxies = prefs.getBoolean(PrefKeys.AUTO_DOWNLOAD_PROXIES, false),
-        autoDownloadLocalVideos = prefs.getBoolean(PrefKeys.AUTO_DOWNLOAD_VIDEOS, false),
-        autoSaveProxiesToPhotosApp = prefs.getBoolean(PrefKeys.AUTO_SAVE_PHOTOS, false),
+        keepLocalProxyInPhotos = BackupStorageMode.fromRaw(
+            prefs.getString(PrefKeys.BACKUP_STORAGE_MODE, BackupStorageMode.OPTIMIZE_STORAGE.rawValue)
+        ) == BackupStorageMode.OPTIMIZE_STORAGE,
         nightlyAutoBackupEnabled = prefs.getBoolean(PrefKeys.NIGHTLY_BACKUP, true),
-        nightlyRequiresCharging = prefs.getBoolean(PrefKeys.NIGHTLY_CHARGING, false),
         wifiOnlyBackup = prefs.getBoolean(PrefKeys.WIFI_ONLY_BACKUP, false),
         notifyWhenBackgroundUploadFinishes = prefs.getBoolean(PrefKeys.NOTIFY_ON_FINISH, true),
         silentAutoDeleteOriginals = prefs.getBoolean(PrefKeys.SILENT_AUTO_DELETE, false),
-        morningReminderHour = prefs.getInt(PrefKeys.MORNING_HOUR, 8),
         cachedServerSpaceSavedBytes = prefs.getLong(PrefKeys.CACHED_SERVER_SPACE_SAVED, 0L).coerceAtLeast(0L),
         cachedServerProxiedCount = prefs.getInt(PrefKeys.CACHED_SERVER_PROXIED_COUNT, 0).coerceAtLeast(0),
         candidateSortMode = CandidateSortMode.fromRaw(
@@ -379,20 +372,20 @@ class AppSettings private constructor(context: Context) {
         }
     }
 
-    fun updateServerCapabilities(storage: ServerStorageInfo?, s3Enabled: Boolean?) {
+    fun updateServerCapabilities(storage: ServerStorageInfo?, s3Enabled: Boolean?, plan: String? = null) {
         if (storage != null) {
             updateServerStorage(storage)
         }
-        if (s3Enabled != null) {
-            val mode = if (s3Enabled) UploadMode.S3_PRESIGNED else UploadMode.DIRECT_VPS
-            prefs.edit()
-                .putBoolean(PrefKeys.SERVER_S3_ENABLED, s3Enabled)
-                .putString(PrefKeys.UPLOAD_MODE, mode.rawValue)
-                .apply()
+        val cleanPlan = plan?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        if (s3Enabled != null || cleanPlan != null) {
+            prefs.edit().apply {
+                if (s3Enabled != null) putBoolean(PrefKeys.SERVER_S3_ENABLED, s3Enabled)
+                if (cleanPlan != null) putString(PrefKeys.USER_PLAN, cleanPlan)
+            }.apply()
             _state.update {
                 it.copy(
-                    serverS3Enabled = s3Enabled,
-                    uploadMode = mode
+                    serverS3Enabled = s3Enabled ?: it.serverS3Enabled,
+                    userPlan = cleanPlan ?: it.userPlan
                 )
             }
         }
@@ -403,6 +396,7 @@ class AppSettings private constructor(context: Context) {
         prefs.edit()
             .remove(PrefKeys.CACHED_SERVER_SPACE_SAVED)
             .remove(PrefKeys.CACHED_SERVER_PROXIED_COUNT)
+            .remove(PrefKeys.USER_PLAN)
             .apply()
         _state.update {
             it.copy(
@@ -413,6 +407,7 @@ class AppSettings private constructor(context: Context) {
                 userName = "",
                 userFolder = "",
                 serverStorage = null,
+                userPlan = "free",
                 cachedServerSpaceSavedBytes = 0L,
                 cachedServerProxiedCount = 0
             )
@@ -420,30 +415,33 @@ class AppSettings private constructor(context: Context) {
     }
 
     fun setBackupStorageMode(mode: BackupStorageMode) {
-        prefs.edit().putString(PrefKeys.BACKUP_STORAGE_MODE, mode.rawValue).apply()
-        _state.update { it.copy(backupStorageMode = mode) }
-    }
-
-    fun completeOnboarding(mode: BackupStorageMode) {
-        val editor = prefs.edit()
+        val keepProxy = (mode == BackupStorageMode.OPTIMIZE_STORAGE)
+        prefs.edit()
             .putString(PrefKeys.BACKUP_STORAGE_MODE, mode.rawValue)
-            .putBoolean(PrefKeys.HAS_COMPLETED_ONBOARDING, true)
-        if (mode == BackupStorageMode.OPTIMIZE_STORAGE) {
-            editor.putBoolean(PrefKeys.KEEP_LOCAL_PROXY, true)
-        }
-        editor.apply()
+            .putBoolean(PrefKeys.KEEP_LOCAL_PROXY, keepProxy)
+            .apply()
         _state.update {
             it.copy(
                 backupStorageMode = mode,
-                hasCompletedOnboarding = true,
-                keepLocalProxyInPhotos = if (mode == BackupStorageMode.OPTIMIZE_STORAGE) true else it.keepLocalProxyInPhotos
+                keepLocalProxyInPhotos = keepProxy
             )
         }
     }
 
-    fun setUploadMode(mode: UploadMode) {
-        prefs.edit().putString(PrefKeys.UPLOAD_MODE, mode.rawValue).apply()
-        _state.update { it.copy(uploadMode = mode) }
+    fun completeOnboarding(mode: BackupStorageMode) {
+        val keepProxy = (mode == BackupStorageMode.OPTIMIZE_STORAGE)
+        prefs.edit()
+            .putString(PrefKeys.BACKUP_STORAGE_MODE, mode.rawValue)
+            .putBoolean(PrefKeys.KEEP_LOCAL_PROXY, keepProxy)
+            .putBoolean(PrefKeys.HAS_COMPLETED_ONBOARDING, true)
+            .apply()
+        _state.update {
+            it.copy(
+                backupStorageMode = mode,
+                hasCompletedOnboarding = true,
+                keepLocalProxyInPhotos = keepProxy
+            )
+        }
     }
 
     fun setProxyFormat(format: ProxyFormat) {
@@ -467,34 +465,9 @@ class AppSettings private constructor(context: Context) {
         _state.update { it.copy(keepLocalProxyInPhotos = enabled) }
     }
 
-    fun setAutoCompressOnOpen(enabled: Boolean) {
-        prefs.edit().putBoolean(PrefKeys.AUTO_COMPRESS_OPEN, enabled).apply()
-        _state.update { it.copy(autoCompressOnOpen = enabled) }
-    }
-
-    fun setAutoDownloadLocalProxies(enabled: Boolean) {
-        prefs.edit().putBoolean(PrefKeys.AUTO_DOWNLOAD_PROXIES, enabled).apply()
-        _state.update { it.copy(autoDownloadLocalProxies = enabled) }
-    }
-
-    fun setAutoDownloadLocalVideos(enabled: Boolean) {
-        prefs.edit().putBoolean(PrefKeys.AUTO_DOWNLOAD_VIDEOS, enabled).apply()
-        _state.update { it.copy(autoDownloadLocalVideos = enabled) }
-    }
-
-    fun setAutoSaveProxiesToPhotosApp(enabled: Boolean) {
-        prefs.edit().putBoolean(PrefKeys.AUTO_SAVE_PHOTOS, enabled).apply()
-        _state.update { it.copy(autoSaveProxiesToPhotosApp = enabled) }
-    }
-
     fun setNightlyAutoBackupEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(PrefKeys.NIGHTLY_BACKUP, enabled).apply()
         _state.update { it.copy(nightlyAutoBackupEnabled = enabled) }
-    }
-
-    fun setNightlyRequiresCharging(enabled: Boolean) {
-        prefs.edit().putBoolean(PrefKeys.NIGHTLY_CHARGING, enabled).apply()
-        _state.update { it.copy(nightlyRequiresCharging = enabled) }
     }
 
     fun setWifiOnlyBackup(enabled: Boolean) {
@@ -510,12 +483,6 @@ class AppSettings private constructor(context: Context) {
     fun setSilentAutoDeleteOriginals(enabled: Boolean) {
         prefs.edit().putBoolean(PrefKeys.SILENT_AUTO_DELETE, enabled).apply()
         _state.update { it.copy(silentAutoDeleteOriginals = enabled) }
-    }
-
-    fun setMorningReminderHour(hour: Int) {
-        val clamped = hour.coerceIn(6, 11)
-        prefs.edit().putInt(PrefKeys.MORNING_HOUR, clamped).apply()
-        _state.update { it.copy(morningReminderHour = clamped) }
     }
 
     fun setCandidateSortMode(mode: CandidateSortMode) {

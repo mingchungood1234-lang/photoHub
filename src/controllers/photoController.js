@@ -1345,6 +1345,56 @@ function createPhotoController({ config }) {
       }
     },
 
+    async setFavoritesBatch(req, res) {
+      try {
+        const { hashIndex } = req.userContext;
+        const body = req.body || {};
+        let updates = [];
+
+        if (Array.isArray(body.updates)) {
+          updates = body.updates
+            .filter((u) => u && typeof u.hash === 'string' && u.hash.trim().length >= 8)
+            .slice(0, 1000)
+            .map((u) => ({
+              hash: u.hash.trim(),
+              isFavorite: Boolean(u.isFavorite !== undefined ? u.isFavorite : u.favorite),
+            }));
+        } else if (Array.isArray(body.hashes)) {
+          const flag =
+            body.isFavorite !== undefined
+              ? Boolean(body.isFavorite)
+              : body.favorite !== undefined
+                ? Boolean(body.favorite)
+                : true;
+          updates = body.hashes
+            .filter((h) => typeof h === 'string' && h.trim().length >= 8)
+            .slice(0, 1000)
+            .map((h) => ({ hash: h.trim(), isFavorite: flag }));
+        } else {
+          return res.status(400).json({
+            success: false,
+            error: 'Provide "updates" ([{ hash, isFavorite }]) or "hashes" (string[]).',
+          });
+        }
+
+        const result = await hashIndex.setFavoritesBatch(updates);
+        const counts = hashIndex.getCategoryCounts();
+        return res.json({
+          success: true,
+          updatedCount: result.updatedCount,
+          updatedHashes: result.updatedHashes,
+          protectedCount: counts.protectedCount,
+          favoriteCount: counts.favoriteCount,
+          trashCount: counts.trashCount,
+        });
+      } catch (err) {
+        return res.status(500).json({
+          success: false,
+          error: err.message,
+        });
+      }
+    },
+
     async updatePhotoMetadata(req, res) {
       try {
         const { hashIndex } = req.userContext;

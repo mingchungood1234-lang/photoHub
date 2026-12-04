@@ -1434,6 +1434,53 @@ class MediaLibraryService(private val context: Context) {
         scanCandidates(tracker = tracker, maxResults = 1, maxInspect = 30).firstOrNull()
     }
 
+    /**
+     * Enumerates local device photo/video albums safely across Android 10–14+ without any
+     * legacy `GROUP BY` SQL clause in `sortOrder` (which crashes on Android 10+ scoped storage).
+     */
+    fun fetchDeviceAlbums(): List<com.photohub.compressor.data.DeviceMediaAlbum> {
+        if (currentAccessLevel() == MediaAccessLevel.DENIED) return emptyList()
+        val counts = LinkedHashMap<String, Pair<String, Int>>()
+        val projection = arrayOf(
+            MediaStore.MediaColumns._ID,
+            MediaStore.MediaColumns.BUCKET_ID,
+            MediaStore.MediaColumns.BUCKET_DISPLAY_NAME,
+            MediaStore.MediaColumns.DATE_ADDED
+        )
+        val uris = listOf(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        )
+        for (uri in uris) {
+            runCatching {
+                context.contentResolver.query(
+                    uri,
+                    projection,
+                    null,
+                    null,
+                    "${MediaStore.MediaColumns.DATE_ADDED} DESC"
+                )?.use { cursor ->
+                    val bucketIdCol = cursor.getColumnIndex(MediaStore.MediaColumns.BUCKET_ID)
+                    val bucketNameCol = cursor.getColumnIndex(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
+                    while (cursor.moveToNext()) {
+                        val bId = if (bucketIdCol >= 0) cursor.getString(bucketIdCol).orEmpty() else ""
+                        if (bId.isBlank()) continue
+                        val bName = if (bucketNameCol >= 0) cursor.getString(bucketNameCol).orEmpty().ifBlank { "Album" } else "Album"
+                        val existing = counts[bId]
+                        if (existing == null) {
+                            counts[bId] = bName to 1
+                        } else {
+                            counts[bId] = existing.first to (existing.second + 1)
+                        }
+                    }
+                }
+            }
+        }
+        return counts.entries.map { (id, pair) ->
+            com.photohub.compressor.data.DeviceMediaAlbum(bucketId = id, name = pair.first, count = pair.second)
+        }.sortedByDescending { it.count }
+    }
+
     companion object {
         val galleryWriteMutex = Mutex()
         private val LAST_RECONCILE_ELAPSED_MS = AtomicLong(0L)

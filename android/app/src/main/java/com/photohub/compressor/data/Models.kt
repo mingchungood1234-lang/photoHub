@@ -126,6 +126,7 @@ data class WhoAmIResponse(
     val nodeId: String?,
     val indexedPhotos: Int,
     val s3Enabled: Boolean?,
+    val plan: String? = null,
     val storage: ServerStorageInfo?
 )
 
@@ -199,7 +200,11 @@ data class ServerPhoto(
     val cameraModel: String? = null,
     val gpsLat: Double? = null,
     val gpsLng: Double? = null,
-    val locationLabel: String? = null
+    val locationLabel: String? = null,
+    val albumIds: List<String> = emptyList(),
+    val hasOriginal: Boolean? = null,
+    val isProxiedOnDevice: Boolean? = null,
+    val createdAt: String? = null
 ) {
     val isProtectedOriginal: Boolean
         get() = keepOriginalOnDevice == true
@@ -220,7 +225,8 @@ data class ServerPhoto(
         get() = (hasProxy != true) || (hasPreview == false)
 
     val parsedCreationDateMs: Long?
-        get() = parseDateMs(takenAt)
+        get() = parseDateMs(createdAt)
+            ?: parseDateMs(takenAt)
             ?: parseDateMs(photoDate)
             ?: parseDayFromSavedPath(savedPath)
             ?: parseDateMs(uploadedAt)
@@ -232,6 +238,7 @@ data class ServerPhoto(
         put("photoDate", photoDate)
         if (takenAt != null) put("takenAt", takenAt)
         put("uploadedAt", uploadedAt)
+        if (createdAt != null) put("createdAt", createdAt)
         put("savedPath", savedPath)
         if (hasProxy != null) put("hasProxy", hasProxy)
         if (hasPreview != null) put("hasPreview", hasPreview)
@@ -259,6 +266,7 @@ data class ServerPhoto(
             photoDate = obj.optString("photoDate", ""),
             takenAt = obj.optString("takenAt", "").takeIf { it.isNotBlank() },
             uploadedAt = obj.optString("uploadedAt", ""),
+            createdAt = obj.optString("createdAt", "").takeIf { it.isNotBlank() && !obj.isNull("createdAt") },
             savedPath = obj.optString("savedPath", ""),
             hasProxy = if (obj.has("hasProxy") && !obj.isNull("hasProxy")) obj.optBoolean("hasProxy") else null,
             hasPreview = if (obj.has("hasPreview") && !obj.isNull("hasPreview")) obj.optBoolean("hasPreview") else null,
@@ -361,7 +369,7 @@ data class ServerPhoto(
         get() = canonicalDayKey?.let { parseLocalNoonMs(it) }
 
     val intraDaySortMs: Long?
-        get() = parseDateMs(takenAt) ?: parseDateMs(uploadedAt) ?: canonicalLocalDayMs
+        get() = parseDateMs(createdAt) ?: parseDateMs(takenAt) ?: parseDateMs(uploadedAt) ?: canonicalLocalDayMs
 }
 
 sealed class PhotoCompressionState {
@@ -494,6 +502,12 @@ data class ServerAlbum(
     val coverHash: String?,
     val photoCount: Int,
     val hashes: List<String> = emptyList()
+)
+
+data class DeviceMediaAlbum(
+    val bucketId: String,
+    val name: String,
+    val count: Int
 )
 
 data class CleanupSuggestionGroup(

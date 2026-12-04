@@ -560,6 +560,7 @@ class PhotoHubApiClient(
                 Instant.ofEpochMilli(createdAtMs).atZone(java.time.ZoneId.systemDefault())
             )
             builder.header("X-Photo-Date", iso)
+            builder.header("X-Photo-Created-At", Instant.ofEpochMilli(createdAtMs).toString())
         }
 
         val body = StreamingFileRequestBody(file, mimeType.toMediaTypeOrNull(), onProgress)
@@ -937,20 +938,6 @@ class PhotoHubApiClient(
                 val previewBytes = downloadPhotoPreviewData(serverUpdated.hash)
                 if (previewBytes.isNotEmpty()) {
                     LocalProxyStore.getInstance(context).cacheDownloadedPreviewData(previewBytes, serverUpdated.hash)
-                }
-            }
-            if (current.autoDownloadLocalVideos &&
-                serverUpdated.isVideo &&
-                serverUpdated.hasVideoProxy == true &&
-                LocalProxyStore.getInstance(context).videoProxyFileIfExists(serverUpdated.hash) == null
-            ) {
-                runCatching {
-                    val tempVideo = downloadVideoProxyToTempFile(serverUpdated.hash)
-                    try {
-                        LocalProxyStore.getInstance(context).copyVideoProxy(tempVideo, serverUpdated.hash)
-                    } finally {
-                        tempVideo.delete()
-                    }
                 }
             }
             LocalProxyStore.getInstance(context).updatePhoto(
@@ -1810,6 +1797,30 @@ class PhotoHubApiClient(
         }
     }
 
+    private fun parseServerAlbum(obj: JSONObject, fallbackName: String = "Untitled Album", fallbackCategory: String = "General"): ServerAlbum {
+        val hashesArr = obj.optJSONArray("hashes") ?: obj.optJSONArray("photoHashes")
+        val hashes = mutableListOf<String>()
+        if (hashesArr != null) {
+            for (j in 0 until hashesArr.length()) {
+                hashesArr.optString(j).takeIf { it.isNotBlank() }?.let { hashes.add(it) }
+            }
+        }
+        val count = when {
+            obj.has("photoCount") && !obj.isNull("photoCount") -> obj.optInt("photoCount", hashes.size)
+            obj.has("itemCount") && !obj.isNull("itemCount") -> obj.optInt("itemCount", hashes.size)
+            else -> hashes.size
+        }
+        return ServerAlbum(
+            id = obj.optString("id"),
+            name = obj.optString("name", fallbackName).ifBlank { fallbackName },
+            category = obj.optString("category", fallbackCategory).ifBlank { fallbackCategory },
+            description = obj.optString("description", ""),
+            coverHash = obj.optString("coverHash", "").takeIf { it.isNotBlank() && !obj.isNull("coverHash") },
+            photoCount = count,
+            hashes = hashes
+        )
+    }
+
     suspend fun fetchAlbums(): List<ServerAlbum> = withContext(Dispatchers.IO) {
         val req = Request.Builder()
             .url(makeUrl("/api/albums"))
@@ -1818,33 +1829,62 @@ class PhotoHubApiClient(
             .build()
 
         client.newCall(req).execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
+            val text = resp.body?.string().orEmpty().trim()
             if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
-            val json = JSONObject(text)
-            val arr = json.optJSONArray("albums") ?: JSONArray()
+            val arr = if (text.startsWith("[")) {
+                JSONArray(text)
+            } else {
+                JSONObject(text).optJSONArray("albums") ?: JSONArray()
+            }
             val out = ArrayList<ServerAlbum>(arr.length())
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
-                val hashesArr = obj.optJSONArray("hashes")
-                val hashes = mutableListOf<String>()
-                if (hashesArr != null) {
-                    for (j in 0 until hashesArr.length()) {
-                        hashesArr.optString(j).takeIf { it.isNotBlank() }?.let { hashes.add(it) }
-                    }
-                }
-                out.add(
-                    ServerAlbum(
-                        id = obj.optString("id"),
-                        name = obj.optString("name", "Untitled Album"),
-                        category = obj.optString("category", "General"),
-                        description = obj.optString("description", ""),
-                        coverHash = obj.optString("coverHash", "").takeIf { it.isNotBlank() && !obj.isNull("coverHash") },
-                        photoCount = obj.optInt("photoCount", hashes.size),
-                        hashes = hashes
+                out.add(parseServerAlbum(obj))
+            }
+            out
+        }
+    }
+
+    suspend fun fetchAlbumDetail(albumId: String): Pair<ServerAlbum?, List<ServerPhoto>> = withContext(Dispatchers.IO) {
+        val encoded = URLEncoder.encode(albumId, "UTF-8")
+        val req = Request.Builder()
+            .url(makeUrl("/api/albums/$encoded"))
+            .applyAuth()
+            .get()
+            .build()
+
+        client.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
+            val json = JSONObject(text)
+            val album = json.optJSONObject("album")?.let { parseServerAlbum(it) }
+            val photosArr = json.optJSONArray("photos") ?: JSONArray()
+            val photos = ArrayList<ServerPhoto>(photosArr.length())
+            for (i in 0 until photosArr.length()) {
+                val pObj = photosArr.optJSONObject(i) ?: continue
+                val h = pObj.optString("hash").trim()
+                if (h.isEmpty()) continue
+                photos.add(
+                    ServerPhoto(
+                        hash = h,
+                        originalName = pObj.optString("originalName", h),
+                        size = pObj.optLong("size", 0L),
+                        photoDate = pObj.optString("photoDate", ""),
+                        takenAt = pObj.optString("takenAt", "").takeIf { it.isNotBlank() && !pObj.isNull("takenAt") },
+                        uploadedAt = pObj.optString("uploadedAt", ""),
+                        savedPath = pObj.optString("savedPath", ""),
+                        hasProxy = if (pObj.has("hasProxy")) pObj.optBoolean("hasProxy") else null,
+                        hasPreview = if (pObj.has("hasPreview")) pObj.optBoolean("hasPreview") else null,
+                        proxyHash = pObj.optString("proxyHash", "").takeIf { it.isNotBlank() && !pObj.isNull("proxyHash") },
+                        proxySize = if (pObj.has("proxySize") && !pObj.isNull("proxySize")) pObj.optLong("proxySize") else null,
+                        hasVideoProxy = if (pObj.has("hasVideoProxy")) pObj.optBoolean("hasVideoProxy") else null,
+                        videoProxySize = if (pObj.has("videoProxySize") && !pObj.isNull("videoProxySize")) pObj.optLong("videoProxySize") else null,
+                        keepOriginalOnDevice = if (pObj.has("keepOriginalOnDevice")) pObj.optBoolean("keepOriginalOnDevice") else null,
+                        isFavorite = if (pObj.has("isFavorite")) pObj.optBoolean("isFavorite") else null
                     )
                 )
             }
-            out
+            album to photos
         }
     }
 
@@ -1868,15 +1908,7 @@ class PhotoHubApiClient(
             val text = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
             val obj = JSONObject(text).optJSONObject("album") ?: throw IOException("Invalid create album response")
-            ServerAlbum(
-                id = obj.optString("id"),
-                name = obj.optString("name", name),
-                category = obj.optString("category", category),
-                description = obj.optString("description", ""),
-                coverHash = obj.optString("coverHash", "").takeIf { it.isNotBlank() && !obj.isNull("coverHash") },
-                photoCount = obj.optInt("photoCount", hashes.size),
-                hashes = hashes
-            )
+            parseServerAlbum(obj, fallbackName = name, fallbackCategory = category)
         }
     }
 
@@ -1893,8 +1925,8 @@ class PhotoHubApiClient(
         client.newCall(req).execute().use { resp ->
             val text = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
-            val json = JSONObject(text)
-            json.optJSONObject("album")?.optInt("photoCount", hashes.size) ?: hashes.size
+            val albumObj = JSONObject(text).optJSONObject("album")
+            if (albumObj != null) parseServerAlbum(albumObj).photoCount else hashes.size
         }
     }
 

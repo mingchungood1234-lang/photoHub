@@ -217,7 +217,7 @@ class PhotoUploadWorker(
                             count = stagedCount,
                             savedBytes = stagedBytes,
                             immediate = !isOvernight,
-                            morningHour = cur.morningReminderHour
+                            morningHour = 8
                         )
                     }
                 } else if (totalSilent > 0) {

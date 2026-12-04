@@ -3795,17 +3795,74 @@
     }
   }
 
-  function openConfirmModal(title, text, onConfirm, okLabel = 'Confirm') {
+  function openConfirmModal(title, text, onConfirm, okLabel = 'Confirm', options = {}) {
     $('confirmTitle').textContent = title;
     $('confirmText').textContent = text;
     $('confirmOkBtn').textContent = okLabel;
     state.confirmCallback = onConfirm;
+    const secBtn = $('confirmSecondaryBtn');
+    if (secBtn) {
+      if (options && options.secondaryLabel && typeof options.onSecondary === 'function') {
+        secBtn.textContent = options.secondaryLabel;
+        secBtn.classList.remove('hidden');
+        state.confirmSecondaryCallback = options.onSecondary;
+      } else {
+        secBtn.classList.add('hidden');
+        state.confirmSecondaryCallback = null;
+      }
+    }
     $('confirmModal').classList.remove('hidden');
   }
 
   function closeConfirmModal() {
     $('confirmModal').classList.add('hidden');
     state.confirmCallback = null;
+    state.confirmSecondaryCallback = null;
+    const secBtn = $('confirmSecondaryBtn');
+    if (secBtn) secBtn.classList.add('hidden');
+  }
+
+  async function downloadTrashedOriginals(items) {
+    const list = (items || []).filter((p) => p && p.hash);
+    if (list.length === 0) return false;
+    try {
+      showToast(`Downloading ${list.length} full-resolution original${list.length === 1 ? '' : 's'}…`, 'mint');
+      if (list.length === 1) {
+        const p = list[0];
+        const res = await apiFetch(`/api/photo/${encodeURIComponent(p.hash)}`);
+        if (!res.ok) throw new Error(`Download failed (HTTP ${res.status})`);
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = p.originalName || `${p.hash}.bin`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+      } else {
+        const res = await apiFetch('/api/photos/download-zip', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ hashes: list.map((p) => p.hash) }),
+        });
+        if (!res.ok) throw new Error(`ZIP download failed (HTTP ${res.status})`);
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `photohub-trash-originals-${new Date().toISOString().slice(0, 10)}.zip`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 15000);
+      }
+      showToast('Originals downloaded. You can now safely empty Trash.', 'mint');
+      return true;
+    } catch (err) {
+      showToast(err.message || 'Could not download originals — Trash was NOT emptied.', 'rose');
+      return false;
+    }
   }
 
   async function movePhotosToTrash(hashes, { silentToast = false } = {}) {
@@ -7281,6 +7338,8 @@
         uploadState.duplicateCount++;
       } else {
         uploadState.uploadedCount++;
+        ingestConfirmedWebUpload(res.data.photo, res.data.storage);
+        scheduleUploadTaskGalleryRefresh();
       }
     } catch (err) {
       if (!err || !err.isAbort) {
@@ -7293,6 +7352,47 @@
       uploadState.completedCount++;
       renderUploadTray();
     }
+  }
+
+  function ingestConfirmedWebUpload(photo, storage) {
+    if (storage && typeof storage === 'object') {
+      if (state.whoami) state.whoami.storage = storage;
+      updateStorageBanner(storage);
+    }
+    if (!photo || !photo.hash) return;
+    const normHash = String(photo.hash).toLowerCase();
+    const existingIdx = state.photos.findIndex((p) => p && String(p.hash || '').toLowerCase() === normHash);
+    if (existingIdx >= 0) {
+      state.photos[existingIdx] = { ...state.photos[existingIdx], ...photo };
+    } else {
+      state.photos.unshift(photo);
+      state.photos.sort((a, b) => {
+        const aDay = String(a.photoDate || (a.takenAt || '').slice(0, 10) || '');
+        const bDay = String(b.photoDate || (b.takenAt || '').slice(0, 10) || '');
+        const cmp = bDay.localeCompare(aDay);
+        if (cmp !== 0) return cmp;
+        return String(b.takenAt || b.uploadedAt || '').localeCompare(String(a.takenAt || a.uploadedAt || ''));
+      });
+    }
+    if (state.activeView === 'gallery' && state.filterMedia !== 'trash' && state.filterMedia !== 'album') {
+      renderGallery();
+    }
+  }
+
+  let uploadTaskRefreshTimer = null;
+  function scheduleUploadTaskGalleryRefresh() {
+    if (!state.session) return;
+    clearTimeout(uploadTaskRefreshTimer);
+    uploadTaskRefreshTimer = setTimeout(async () => {
+      uploadTaskRefreshTimer = null;
+      if (!state.session) return;
+      state.photosEtag = null;
+      try {
+        await loadGallery(false, { silent: true });
+      } catch {
+        // Silent background refresh
+      }
+    }, 500);
   }
 
   async function drainUploadQueue() {
@@ -7960,11 +8060,32 @@
     });
     $('emptyTrashBtn').addEventListener('click', () => {
       if (state.trashPhotos.length === 0) return;
+      const trashItems = state.trashPhotos.slice();
+      const totalBytes = trashItems.reduce((acc, p) => acc + (Number(p.size) || 0), 0);
+      const proxiedCount = trashItems.filter((p) => p.isProxiedOnDevice !== false && !p.keepOriginalOnDevice).length;
+      const riskNote =
+        proxiedCount > 0
+          ? `${proxiedCount} item(s) in Trash (${formatBytes(totalBytes)} total) may only have compressed proxies on your phone. `
+          : `${trashItems.length} item(s) (${formatBytes(totalBytes)} total). `;
       openConfirmModal(
-        `Empty Trash (${state.trashPhotos.length} item(s))?`,
-        'This permanently deletes all trashed originals and proxies from your server and frees space immediately.',
+        `Empty Trash (${trashItems.length} item${trashItems.length === 1 ? '' : 's'})?`,
+        `${riskNote}Emptying Trash will permanently delete their full-resolution originals from the server.`,
         () => emptyTrashOnServer(null),
-        'Empty Trash'
+        'Empty Trash Permanently',
+        {
+          secondaryLabel: 'Download Originals First',
+          onSecondary: async () => {
+            const ok = await downloadTrashedOriginals(trashItems);
+            if (ok) {
+              openConfirmModal(
+                'Originals Downloaded — Empty Trash?',
+                'Your full-resolution originals were downloaded. Permanently empty Trash now?',
+                () => emptyTrashOnServer(null),
+                'Empty Trash Permanently'
+              );
+            }
+          },
+        }
       );
     });
 
@@ -8310,6 +8431,13 @@
       closeConfirmModal();
       if (cb) await cb();
     });
+    if ($('confirmSecondaryBtn')) {
+      $('confirmSecondaryBtn').addEventListener('click', async () => {
+        const cb = state.confirmSecondaryCallback;
+        closeConfirmModal();
+        if (cb) await cb();
+      });
+    }
 
     // Lightbox controls + keyboard + zoom + swipe
     $('lbCloseBtn').addEventListener('click', closeLightbox);

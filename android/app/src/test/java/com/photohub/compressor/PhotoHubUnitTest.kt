@@ -522,4 +522,34 @@ class PhotoHubUnitTest {
         val highZoom = PhotoMapClusterBuilder.build(listOf(p1, p2, p3), zoom = 15.0)
         assertEquals(3, highZoom.size)
     }
+
+    @Test
+    fun `ISO-8601 date parser resolves fractional, plain UTC, and offset timestamps to the exact same epoch instant`() {
+        val withFrac = ServerPhoto.parseDateMs("2026-12-04T02:57:00.000Z")
+        val plainUtc = ServerPhoto.parseDateMs("2026-12-04T02:57:00Z")
+        val withOffset = ServerPhoto.parseDateMs("2026-12-04T10:57:00+08:00")
+
+        assertNotNull(withFrac)
+        assertEquals(withFrac, plainUtc)
+        assertEquals(withFrac, withOffset)
+
+        val photo = ServerPhoto(
+            hash = "abc",
+            originalName = "OLD.JPG",
+            size = 1000L,
+            photoDate = "2024-06-15",
+            takenAt = "2024-06-15T14:30:00.000Z",
+            uploadedAt = "2026-12-04T02:57:00.000Z",
+            createdAt = "2024-06-15T14:30:00.000Z",
+            savedPath = "2024/2024-06-15/OLD.JPG",
+            hasProxy = true,
+            hasPreview = true,
+            proxyHash = "def",
+            proxySize = 100L,
+            hasVideoProxy = false,
+            videoProxySize = null,
+            keepOriginalOnDevice = false
+        )
+        assertEquals(ServerPhoto.parseDateMs("2024-06-15T14:30:00.000Z"), photo.parsedCreationDateMs)
+    }
 }

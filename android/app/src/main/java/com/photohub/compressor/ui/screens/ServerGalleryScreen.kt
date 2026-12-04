@@ -16,10 +16,12 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -98,10 +100,15 @@ fun ServerGalleryScreen(
 
     if (showAlbumsDialog) {
         ServerAlbumsDialog(
+            selectedHashes = uiState.selectedHashes.toList(),
             onDismiss = { showAlbumsDialog = false },
-            onSelectAlbumSearch = { albumName ->
+            onSelectAlbum = { album ->
                 showAlbumsDialog = false
-                viewModel.setSearchQuery(albumName)
+                viewModel.selectAlbum(album)
+            },
+            onAddedToAlbum = { albumName, count ->
+                showAlbumsDialog = false
+                viewModel.notifyAddedToAlbum(albumName, count)
             }
         )
     }
@@ -147,12 +154,14 @@ fun ServerGalleryScreen(
 
     LaunchedEffect(Unit) {
         viewModel.onEnterScreen()
+        viewModel.reconcileCloudIfDirty()
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.reconcileCloudIfDirty()
                 viewModel.syncIfStale(minIntervalMs = 4_000L)
             }
         }
@@ -189,17 +198,31 @@ fun ServerGalleryScreen(
         val totalBytes = targets.sumOf { maxOf(0L, it.size) }
         val sizeStr = Formatter.formatFileSize(context, totalBytes)
         val permanent = uiState.deleteConfirmIsPermanent
+        val proxiedCount = if (permanent) viewModel.countProxiedOnDevice(targets) else 0
         AlertDialog(
             onDismissRequest = { viewModel.dismissDeleteConfirm() },
-            title = { Text(if (permanent) "Delete Permanently?" else "Move to Trash?") },
+            title = { Text(if (permanent) "Empty Trash Permanently?" else "Move to Trash?") },
             text = {
-                Text(
-                    if (permanent) {
-                        "Permanently delete ${targets.size} item(s) (~$sizeStr) from your server? This cannot be undone."
-                    } else {
-                        "Move ${targets.size} item(s) (~$sizeStr) to Trash? You can restore them anytime within 30 days."
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        when {
+                            permanent && proxiedCount > 0 ->
+                                "$proxiedCount item(s) in Trash (~$sizeStr) only have compressed proxies on your phone. Emptying Trash will permanently delete their full-resolution originals from the server."
+                            permanent ->
+                                "Permanently delete ${targets.size} item(s) (~$sizeStr) from your server? This cannot be undone."
+                            else ->
+                                "Move ${targets.size} item(s) (~$sizeStr) to Trash? You can restore them anytime within 30 days."
+                        }
+                    )
+                    if (permanent && proxiedCount > 0) {
+                        Button(
+                            onClick = { viewModel.restoreOriginalsBeforeEmptyingTrash(targets) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Restore Originals to Phone First", fontWeight = FontWeight.Bold)
+                        }
                     }
-                )
+                }
             },
             confirmButton = {
                 Button(
@@ -209,7 +232,13 @@ fun ServerGalleryScreen(
                         contentColor = MaterialTheme.colorScheme.onError
                     )
                 ) {
-                    Text(if (permanent) "Delete Forever (${targets.size})" else "Move to Trash (${targets.size})")
+                    Text(
+                        when {
+                            permanent && proxiedCount > 0 -> "Empty Trash Without Restoring"
+                            permanent -> "Delete Forever (${targets.size})"
+                            else -> "Move to Trash (${targets.size})"
+                        }
+                    )
                 }
             },
             dismissButton = {
@@ -1189,10 +1218,15 @@ private fun CloudControlBar(
 
     if (showAlbumsDialog) {
         ServerAlbumsDialog(
+            selectedHashes = uiState.selectedHashes.toList(),
             onDismiss = { showAlbumsDialog = false },
-            onSelectAlbumSearch = { albumName ->
+            onSelectAlbum = { album ->
                 showAlbumsDialog = false
-                viewModel.setSearchQuery(albumName)
+                viewModel.selectAlbum(album)
+            },
+            onAddedToAlbum = { albumName, count ->
+                showAlbumsDialog = false
+                viewModel.notifyAddedToAlbum(albumName, count)
             }
         )
     }
@@ -2396,8 +2430,10 @@ fun shareFileViaChooser(context: android.content.Context, file: File) {
 
 @Composable
 private fun ServerAlbumsDialog(
+    selectedHashes: List<String> = emptyList(),
     onDismiss: () -> Unit,
-    onSelectAlbumSearch: (String) -> Unit
+    onSelectAlbum: (ServerAlbum) -> Unit,
+    onAddedToAlbum: (String, Int) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -2420,7 +2456,12 @@ private fun ServerAlbumsDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Cloud Albums", fontWeight = FontWeight.ExtraBold) },
+        title = {
+            Text(
+                if (selectedHashes.isEmpty()) "Cloud Albums" else "Add ${selectedHashes.size} to Album",
+                fontWeight = FontWeight.ExtraBold
+            )
+        },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
@@ -2441,9 +2482,15 @@ private fun ServerAlbumsDialog(
                             isCreating = true
                             scope.launch {
                                 try {
-                                    val created = PhotoHubApiClient(context, settings).createAlbum(title)
+                                    val created = PhotoHubApiClient(context, settings).createAlbum(
+                                        name = title,
+                                        hashes = selectedHashes
+                                    )
                                     albums = listOf(created) + albums
                                     newAlbumName = ""
+                                    if (selectedHashes.isNotEmpty()) {
+                                        onAddedToAlbum(created.name, selectedHashes.size)
+                                    }
                                 } catch (err: Exception) {
                                     errorMsg = err.localizedMessage ?: "Could not create album"
                                 } finally {
@@ -2462,7 +2509,23 @@ private fun ServerAlbumsDialog(
                     else -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         albums.take(12).forEach { alb ->
                             Surface(
-                                onClick = { onSelectAlbumSearch(alb.name) },
+                                onClick = {
+                                    if (selectedHashes.isNotEmpty()) {
+                                        scope.launch {
+                                            try {
+                                                val count = PhotoHubApiClient(context, settings).addPhotosToAlbum(
+                                                    albumId = alb.id,
+                                                    hashes = selectedHashes
+                                                )
+                                                onAddedToAlbum(alb.name, count)
+                                            } catch (err: Exception) {
+                                                errorMsg = err.localizedMessage ?: "Could not add to album"
+                                            }
+                                        }
+                                    } else {
+                                        onSelectAlbum(alb)
+                                    }
+                                },
                                 shape = RoundedCornerShape(12.dp),
                                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
                                 modifier = Modifier.fillMaxWidth()
@@ -2476,7 +2539,11 @@ private fun ServerAlbumsDialog(
                                         Text(alb.name, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         Text("${alb.category} · ${alb.photoCount} item(s)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
-                                    Icon(Icons.Rounded.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Icon(
+                                        if (selectedHashes.isEmpty()) Icons.Rounded.ChevronRight else Icons.Rounded.AddCircle,
+                                        null,
+                                        tint = if (selectedHashes.isEmpty()) MaterialTheme.colorScheme.onSurfaceVariant else PhotoHubOrange
+                                    )
                                 }
                             }
                         }

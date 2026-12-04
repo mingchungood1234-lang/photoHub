@@ -34,6 +34,7 @@ function createPhotoRoutes({ photoController, shareController, albumController, 
   router.post('/photos/trash/empty', photoController.emptyTrash);
   router.post('/photos/download-zip', heavyLimit, zipGuard, photoController.downloadZip);
   router.post('/photos/protect-original', photoController.setProtectOriginalsBatch);
+  router.post('/photos/favorite', photoController.setFavoritesBatch);
   router.post('/photos/delete', photoController.deletePhotosBatch);
   router.delete('/photos', photoController.deletePhotosBatch);
 

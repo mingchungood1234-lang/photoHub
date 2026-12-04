@@ -972,6 +972,53 @@ class HashIndex {
     return record;
   }
 
+  async setFavoritesBatch(updates = []) {
+    if (!Array.isArray(updates) || updates.length === 0) {
+      return { updatedCount: 0, updatedHashes: [] };
+    }
+    let updatedCount = 0;
+    const updatedHashes = [];
+    const nowIso = new Date().toISOString();
+
+    for (const item of updates) {
+      if (!item || !item.hash) continue;
+      const lookupResult = await this.lookup(item.hash, { allowStatFastPath: true });
+      if (lookupResult.status === 'missing' || !lookupResult.record) continue;
+      const normMaster = (lookupResult.masterHash || String(item.hash || '')).trim().toLowerCase();
+      const flag = Boolean(item.isFavorite);
+      const favAt = flag ? nowIso : null;
+      const found = this.findMasterRecordKeys(normMaster);
+      let changed = false;
+      if (found && found.keys.length > 0) {
+        for (const k of found.keys) {
+          const entry = this.records.get(k);
+          if (entry) {
+            if (Boolean(entry.isFavorite) !== flag) changed = true;
+            entry.isFavorite = flag;
+            entry.favoritedAt = favAt;
+          }
+        }
+      } else {
+        const record = this.records.get(normMaster) || lookupResult.record;
+        if (Boolean(record.isFavorite) !== flag) changed = true;
+        record.isFavorite = flag;
+        record.favoritedAt = favAt;
+        this.records.set(normMaster, record);
+      }
+      updatedCount += 1;
+      updatedHashes.push(normMaster);
+      if (changed) {
+        this._markDirty();
+      }
+    }
+
+    if (updatedCount > 0) {
+      this._markDirty();
+      await this.persist();
+    }
+    return { updatedCount, updatedHashes };
+  }
+
   async updatePhotoMetadata(masterHash, patch = {}) {
     const lookupResult = await this.lookup(masterHash, { allowStatFastPath: true });
     if (lookupResult.status === 'missing' || !lookupResult.record) {
@@ -1279,6 +1326,7 @@ class HashIndex {
       size: entry.size || 0,
       photoDate: entry.photoDate || fallbackDay,
       takenAt: entry.takenAt || null,
+      createdAt: entry.takenAt || entry.uploadedAt || '',
       year: yearNum,
       uploadedAt: entry.uploadedAt || '',
       savedPath: entry.relativePath,
@@ -1290,6 +1338,8 @@ class HashIndex {
       hasVideoProxy: Boolean(entry.videoProxyRelativePath),
       videoProxySize: entry.videoProxySize || null,
       keepOriginalOnDevice: Boolean(entry.keepOriginalOnDevice),
+      hasOriginal: true,
+      isProxiedOnDevice: !Boolean(entry.keepOriginalOnDevice),
       isFavorite: Boolean(entry.isFavorite),
       deletedAt: entry.deletedAt || null,
       cameraModel: entry.cameraModel || null,

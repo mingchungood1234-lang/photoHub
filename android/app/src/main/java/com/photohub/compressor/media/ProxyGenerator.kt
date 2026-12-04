@@ -85,6 +85,36 @@ object ProxyGenerator {
         return trimmed.length == 64 && trimmed.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
     }
 
+    /** Copies original capture timestamps & GPS EXIF attributes from `sourceFile` onto `targetFile`. */
+    fun copyOriginalExifTimestampsAndGps(sourceFile: File, targetFile: File) {
+        runCatching {
+            val src = ExifInterface(sourceFile)
+            val dst = ExifInterface(targetFile)
+            val tags = listOf(
+                ExifInterface.TAG_DATETIME_ORIGINAL,
+                ExifInterface.TAG_DATETIME_DIGITIZED,
+                ExifInterface.TAG_DATETIME,
+                ExifInterface.TAG_OFFSET_TIME_ORIGINAL,
+                ExifInterface.TAG_OFFSET_TIME_DIGITIZED,
+                ExifInterface.TAG_OFFSET_TIME,
+                ExifInterface.TAG_SUBSEC_TIME_ORIGINAL,
+                ExifInterface.TAG_GPS_LATITUDE,
+                ExifInterface.TAG_GPS_LATITUDE_REF,
+                ExifInterface.TAG_GPS_LONGITUDE,
+                ExifInterface.TAG_GPS_LONGITUDE_REF
+            )
+            var copied = false
+            for (tag in tags) {
+                val value = src.getAttribute(tag)
+                if (!value.isNullOrBlank()) {
+                    dst.setAttribute(tag, value)
+                    copied = true
+                }
+            }
+            if (copied) dst.saveAttributes()
+        }
+    }
+
     /** Writes `PhotoHubProxy:<masterHash>` EXIF metadata into a compressed JPEG proxy for cross-app identification. */
     fun embedMasterHashExifMarker(jpegFile: File, masterHash: String?): Boolean {
         val cleanMaster = cleanMasterHashString(masterHash) ?: return false
@@ -298,6 +328,7 @@ object ProxyGenerator {
             scaled.recycle()
         }
 
+        copyOriginalExifTimestampsAndGps(masterFile, outFile)
         embedMasterHashExifMarker(outFile, masterHash)
 
         val sizeBytes = outFile.length()

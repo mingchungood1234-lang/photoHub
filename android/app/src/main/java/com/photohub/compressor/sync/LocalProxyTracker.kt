@@ -105,6 +105,10 @@ class LocalProxyTracker private constructor(context: Context) {
         assetIds.contains(assetId)
     }
 
+    fun allTrackedProxyAssetToMaster(): Map<String, String> = synchronized(lock) {
+        HashMap(assetToMaster)
+    }
+
     fun isKnownProxySha256(sha256: String): Boolean = synchronized(lock) {
         proxyHashes.contains(sha256.lowercase())
     }

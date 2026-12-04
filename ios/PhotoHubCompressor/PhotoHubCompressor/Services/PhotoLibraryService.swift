@@ -2951,4 +2951,79 @@ final class NativeGalleryThumbnailCache: NSObject, PHPhotoLibraryChangeObserver,
         await decodeSemaphore.release()
         return result
     }
+
+    // MARK: - Device Albums Enumeration (PhotoKit Smart Albums + User Albums)
+
+    struct DevicePhotoAlbum: Identifiable, Sendable {
+        let id: String
+        let title: String
+        let count: Int
+        let isSmartAlbum: Bool
+    }
+
+    /// Enumerates non-empty Apple Photos smart albums and user/synced albums without relying on
+    /// `collection.estimatedAssetCount` (which returns `NSNotFound` for smart albums).
+    static func fetchDeviceAlbums() -> [DevicePhotoAlbum] {
+        let auth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard auth == .authorized || auth == .limited else { return [] }
+
+        let fetchOptions = PHFetchOptions()
+        fetchOptions.predicate = NSPredicate(
+            format: "mediaType == %d OR mediaType == %d",
+            PHAssetMediaType.image.rawValue,
+            PHAssetMediaType.video.rawValue
+        )
+
+        var seenIds = Set<String>()
+        var results: [DevicePhotoAlbum] = []
+
+        func collect(from collections: PHFetchResult<PHAssetCollection>, isSmart: Bool) {
+            collections.enumerateObjects { collection, _, _ in
+                let id = collection.localIdentifier
+                guard !id.isEmpty, seenIds.insert(id).inserted else { return }
+                let assets = PHAsset.fetchAssets(in: collection, options: fetchOptions)
+                guard assets.firstObject != nil else { return }
+                let title = (collection.localizedTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                results.append(
+                    DevicePhotoAlbum(
+                        id: id,
+                        title: title.isEmpty ? "Album" : title,
+                        count: assets.count,
+                        isSmartAlbum: isSmart
+                    )
+                )
+            }
+        }
+
+        let smartSubtypes: [PHAssetCollectionSubtype] = [
+            .smartAlbumUserLibrary,
+            .smartAlbumFavorites,
+            .smartAlbumVideos,
+            .smartAlbumScreenshots,
+            .smartAlbumSelfPortraits,
+        ]
+        for subtype in smartSubtypes {
+            let smart = PHAssetCollection.fetchAssetCollections(with: .smartAlbum, subtype: subtype, options: nil)
+            collect(from: smart, isSmart: true)
+        }
+        let userAlbums = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: nil)
+        collect(from: userAlbums, isSmart: false)
+        return results
+    }
+
+    /// Presents Apple's native Limited Library Picker so users with `.limited` Photos access can add albums/items.
+    @MainActor
+    static func presentLimitedLibraryPicker() {
+        guard PHPhotoLibrary.authorizationStatus(for: .readWrite) == .limited else { return }
+        guard let windowScene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive }),
+              var topVC = windowScene.windows.first(where: { $0.isKeyWindow })?.rootViewController else {
+            return
+        }
+        while let presented = topVC.presentedViewController {
+            topVC = presented
+        }
+        PHPhotoLibrary.shared().presentLimitedLibraryPicker(from: topVC)
+    }
 }

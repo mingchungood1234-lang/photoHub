@@ -97,10 +97,32 @@ enum ProxyGenerator {
         }
     }
 
-    static func taggedImageProperties(masterHash: String?, quality: Double? = nil) -> [CFString: Any] {
+    static func taggedImageProperties(
+        masterHash: String?,
+        quality: Double? = nil,
+        sourceMetadata: [CFString: Any]? = nil
+    ) -> [CFString: Any] {
         var props: [CFString: Any] = [:]
         if let quality {
             props[kCGImageDestinationLossyCompressionQuality] = quality
+        }
+        var exifDict: [CFString: Any] = [:]
+        if let srcExif = sourceMetadata?[kCGImagePropertyExifDictionary] as? [CFString: Any] {
+            let safeExifKeys: [CFString] = [
+                kCGImagePropertyExifDateTimeOriginal,
+                kCGImagePropertyExifDateTimeDigitized,
+                kCGImagePropertyExifOffsetTimeOriginal,
+                kCGImagePropertyExifOffsetTimeDigitized,
+                kCGImagePropertyExifSubsecTimeOriginal,
+            ]
+            for key in safeExifKeys {
+                if let val = srcExif[key] {
+                    exifDict[key] = val
+                }
+            }
+        }
+        if let srcGps = sourceMetadata?[kCGImagePropertyGPSDictionary] as? [CFString: Any], !srcGps.isEmpty {
+            props[kCGImagePropertyGPSDictionary] = srcGps
         }
         if let cleanMaster = cleanMasterHashString(masterHash) {
             let marker = "\(proxyMarkerPrefix)\(cleanMaster)"
@@ -108,9 +130,10 @@ enum ProxyGenerator {
                 kCGImagePropertyTIFFSoftware: "PhotoHub Proxy",
                 kCGImagePropertyTIFFImageDescription: marker,
             ]
-            props[kCGImagePropertyExifDictionary] = [
-                kCGImagePropertyExifUserComment: marker,
-            ]
+            exifDict[kCGImagePropertyExifUserComment] = marker
+        }
+        if !exifDict.isEmpty {
+            props[kCGImagePropertyExifDictionary] = exifDict
         }
         return props
     }
@@ -424,10 +447,13 @@ enum ProxyGenerator {
             throw ProxyGeneratorError.failedToCreateThumbnail
         }
 
-        // Use clean encoding properties without copying raw {MakerApple}/LivePhoto/HDR/dimension dictionaries
-        // from the original master (which cause photolibraryd to reject the proxy container during performChanges).
-        // Creation date, GPS location, and favorite status are preserved directly via PHAssetChangeRequest.
-        let encodeProps = taggedImageProperties(masterHash: masterHash, quality: quality)
+        // Preserve safe EXIF capture timestamps + GPS from baseMetadata without copying raw
+        // {MakerApple}/LivePhoto/HDR/dimension dictionaries (which cause photolibraryd to reject containers).
+        let encodeProps = taggedImageProperties(
+            masterHash: masterHash,
+            quality: quality,
+            sourceMetadata: baseMetadata
+        )
 
         let utType: UTType = (format == .heic) ? .heic : .jpeg
         let ext = (format == .heic) ? "heic" : "jpg"
@@ -495,6 +521,20 @@ enum ProxyGenerator {
             exportSession.outputURL = candidateURL
             exportSession.outputFileType = .mp4
             exportSession.shouldOptimizeForNetworkUse = true
+            var exportMeta: [AVMetadataItem] = []
+            let commonMeta: [AVMetadataItem]
+            if #available(iOS 16.0, *) {
+                commonMeta = (try? await avAsset.load(.commonMetadata)) ?? []
+            } else {
+                commonMeta = avAsset.commonMetadata
+            }
+            for id in [AVMetadataIdentifier.commonIdentifierCreationDate, AVMetadataIdentifier.commonIdentifierLocation] {
+                for item in AVMetadataItem.metadataItems(from: commonMeta, filteredByIdentifier: id) {
+                    if let mutable = item.mutableCopy() as? AVMutableMetadataItem {
+                        exportMeta.append(mutable)
+                    }
+                }
+            }
             if let cleanMaster = cleanMasterHashString(masterHash) {
                 let descItem = AVMutableMetadataItem()
                 descItem.identifier = .commonIdentifierDescription
@@ -502,7 +542,10 @@ enum ProxyGenerator {
                 let swItem = AVMutableMetadataItem()
                 swItem.identifier = .commonIdentifierSoftware
                 swItem.value = "PhotoHub Proxy" as NSString
-                exportSession.metadata = [descItem, swItem]
+                exportMeta.append(contentsOf: [descItem, swItem])
+            }
+            if !exportMeta.isEmpty {
+                exportSession.metadata = exportMeta
             }
 
             let once = OnceFlag()

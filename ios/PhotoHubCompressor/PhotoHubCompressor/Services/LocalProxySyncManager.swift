@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Photos
 
 private struct LocalPrefetchWorkItem: Sendable {
     let photo: ServerPhoto
@@ -18,11 +19,39 @@ final class LocalProxySyncManager: ObservableObject {
     @Published private(set) var totalCount: Int = 0
     @Published private(set) var savedToPhotosCount: Int = 0
     @Published private(set) var statusText: String = ""
+    @Published var needsCloudRefresh: Bool = false
 
     private let lock = NSLock()
     private var activeTask: Task<Void, Never>?
+    private var favoritesSyncTask: Task<Void, Never>?
 
     private init() {}
+
+    /// Optimistically inserts/updates a confirmed uploaded photo in the local Cloud cache
+    /// without firing a per-file `GET /api/photos` request, and marks `needsCloudRefresh = true`
+    /// so opening the Cloud tab reconciles once silently.
+    func ingestConfirmedUpload(
+        photo: ServerPhoto,
+        storage: ServerStorageInfo? = nil,
+        settings: AppSettings? = nil,
+        baseURL: URL? = nil,
+        apiKey: String? = nil
+    ) {
+        let resolvedURL = baseURL ?? settings?.normalizedBaseURL
+        let resolvedKey = apiKey ?? settings?.apiKey ?? ""
+        LocalProxyStore.shared.upsertPhoto(photo, baseURL: resolvedURL, apiKey: resolvedKey)
+        Task { @MainActor [weak self] in
+            if let storage, let settings {
+                settings.applyServerStorage(storage)
+            }
+            self?.needsCloudRefresh = true
+        }
+    }
+
+    @MainActor
+    func clearNeedsCloudRefresh() {
+        needsCloudRefresh = false
+    }
 
     func cancel() {
         lock.lock()
@@ -38,18 +67,16 @@ final class LocalProxySyncManager: ObservableObject {
         }
     }
 
-    /// Fetches the server gallery index on launch and auto-caches / auto-saves proxied items.
+    /// Fetches the server gallery index on launch to sync protection state, Apple Favorites, and metadata.
     func syncFromServerOnLaunch(settings: AppSettings) {
+        syncAppleFavoritesToServer(settings: settings)
+
         guard settings.isSignedIn,
-              (settings.autoDownloadLocalProxies || settings.autoSaveProxiesToPhotosApp),
               settings.normalizedBaseURL != nil else {
             return
         }
 
         let client = PhotoHubAPIClient(settings: settings)
-        let cachePreviews = settings.autoDownloadLocalProxies
-        let cacheVideos = settings.autoDownloadLocalProxies && settings.autoDownloadLocalVideos
-        let saveToPhotos = settings.autoSaveProxiesToPhotosApp
         let baseURL = settings.normalizedBaseURL
         let apiKey = settings.apiKey
 
@@ -70,11 +97,15 @@ final class LocalProxySyncManager: ObservableObject {
                 await self.prefetchMissingProxies(
                     photos: fetched,
                     client: client,
-                    cachePreviewsLocally: cachePreviews,
-                    cacheVideosLocally: cacheVideos,
-                    saveToPhotosApp: saveToPhotos,
+                    cachePreviewsLocally: false,
+                    cacheVideosLocally: false,
+                    saveToPhotosApp: false,
                     forceAllMissingInPhotos: false
                 )
+                await MainActor.run {
+                    self.syncAppleFavoritesToServer(settings: settings)
+                }
+                await self.repairMisdatedLocalProxies(serverPhotos: fetched)
             } catch {
                 // Silent on launch; errors surface interactively on the Server tab.
             }
@@ -83,33 +114,165 @@ final class LocalProxySyncManager: ObservableObject {
         lock.unlock()
     }
 
-    /// Auto-downloads compressed proxies that exist on the server but are not yet cached / saved locally.
-    func startPrefetchIfNeeded(for photos: [ServerPhoto], settings: AppSettings) {
-        guard settings.autoDownloadLocalProxies || settings.autoSaveProxiesToPhotosApp else {
-            cancel()
+    /// One-time idempotent repair pass that fixes Apple Photos `PHAsset.creationDate` on any
+    /// previously saved local proxies whose date differs from the server's authoritative capture date by > 60s.
+    func repairMisdatedLocalProxies(serverPhotos: [ServerPhoto]) async {
+        let repairKey = "photohub_proxy_date_repair_v1"
+        guard !UserDefaults.standard.bool(forKey: repairKey), !serverPhotos.isEmpty else { return }
+        let auth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard auth == .authorized || auth == .limited else { return }
+
+        var serverDateByHash: [String: Date] = [:]
+        serverDateByHash.reserveCapacity(serverPhotos.count)
+        for photo in serverPhotos {
+            if let dt = photo.parsedCreationDate {
+                serverDateByHash[photo.hash.lowercased()] = dt
+            }
+        }
+        guard !serverDateByHash.isEmpty else { return }
+
+        let tracker = LocalProxyTracker.shared
+        let tracked = tracker.allTrackedMasterToAssetIds()
+        var targetDateByAssetId: [String: Date] = [:]
+        for (masterHash, assetIds) in tracked {
+            guard let serverDate = serverDateByHash[masterHash.lowercased()] else { continue }
+            for id in assetIds where tracker.isKnownProxy(assetId: id) {
+                targetDateByAssetId[id] = serverDate
+            }
+        }
+        guard !targetDateByAssetId.isEmpty else {
+            UserDefaults.standard.set(true, forKey: repairKey)
             return
         }
 
+        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: Array(targetDateByAssetId.keys), options: nil)
+        var updates: [(asset: PHAsset, targetDate: Date)] = []
+        for i in 0..<fetched.count {
+            let asset = fetched.object(at: i)
+            guard let targetDate = targetDateByAssetId[asset.localIdentifier] else { continue }
+            if let existing = asset.creationDate, abs(existing.timeIntervalSince(targetDate)) <= 60.0 {
+                continue
+            }
+            updates.append((asset: asset, targetDate: targetDate))
+        }
+
+        guard !updates.isEmpty else {
+            UserDefaults.standard.set(true, forKey: repairKey)
+            return
+        }
+
+        let succeeded: Bool = await withCheckedContinuation { continuation in
+            PHPhotoLibrary.shared().performChanges({
+                for item in updates {
+                    let req = PHAssetChangeRequest(for: item.asset)
+                    req.creationDate = item.targetDate
+                }
+            }, completionHandler: { ok, _ in
+                continuation.resume(returning: ok)
+            })
+        }
+        if succeeded {
+            UserDefaults.standard.set(true, forKey: repairKey)
+        }
+    }
+
+    /// Scans tracked Apple Photos assets (proxies, uploaded originals, and restored originals)
+    /// and syncs native `PHAsset.isFavorite` hearts/unhearts to the server without re-uploading media.
+    func syncAppleFavoritesToServer(settings: AppSettings) {
+        guard settings.isSignedIn, settings.normalizedBaseURL != nil else { return }
+        let auth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard auth == .authorized || auth == .limited else { return }
+
         let client = PhotoHubAPIClient(settings: settings)
-        let cachePreviews = settings.autoDownloadLocalProxies
-        let cacheVideos = settings.autoDownloadLocalProxies && settings.autoDownloadLocalVideos
-        let saveToPhotos = settings.autoSaveProxiesToPhotosApp
+        let baseURL = settings.normalizedBaseURL
+        let apiKey = settings.apiKey
 
         lock.lock()
-        activeTask?.cancel()
-        let task = Task.detached(priority: .utility) { [weak self] in
-            guard let self else { return }
-            await self.prefetchMissingProxies(
-                photos: photos,
-                client: client,
-                cachePreviewsLocally: cachePreviews,
-                cacheVideosLocally: cacheVideos,
-                saveToPhotosApp: saveToPhotos,
-                forceAllMissingInPhotos: false
-            )
+        favoritesSyncTask?.cancel()
+        let task = Task.detached(priority: .utility) {
+            let tracker = LocalProxyTracker.shared
+            let masterToIds = tracker.allTrackedMasterToAssetIds()
+            guard !masterToIds.isEmpty else { return }
+
+            var uniqueIds = Set<String>()
+            for ids in masterToIds.values {
+                for id in ids where !id.isEmpty {
+                    uniqueIds.insert(id)
+                }
+            }
+            guard !uniqueIds.isEmpty else { return }
+
+            let fetched = PHAsset.fetchAssets(withLocalIdentifiers: Array(uniqueIds), options: nil)
+            var liveFavoriteByAssetId: [String: Bool] = [:]
+            liveFavoriteByAssetId.reserveCapacity(fetched.count)
+            for i in 0..<fetched.count {
+                let asset = fetched.object(at: i)
+                liveFavoriteByAssetId[asset.localIdentifier] = asset.isFavorite
+            }
+            guard !liveFavoriteByAssetId.isEmpty else { return }
+
+            var updatesToSend: [(masterHash: String, isFavorite: Bool)] = []
+            var baselineNotFavorited: [(masterHash: String, isFavorite: Bool)] = []
+
+            for (masterHash, ids) in masterToIds {
+                let liveStates = ids.compactMap { liveFavoriteByAssetId[$0] }
+                guard !liveStates.isEmpty else { continue }
+                let appleFavorite = liveStates.contains(true)
+                let lastSynced = tracker.syncedAppleFavoriteState(forMasterHash: masterHash)
+
+                if let lastSynced {
+                    if lastSynced != appleFavorite {
+                        updatesToSend.append((masterHash: masterHash, isFavorite: appleFavorite))
+                    }
+                } else {
+                    if appleFavorite {
+                        // Retroactively promote existing Apple Favorites to the server.
+                        updatesToSend.append((masterHash: masterHash, isFavorite: true))
+                    } else {
+                        // Record baseline false locally without clobbering favorites set on Web/Android.
+                        baselineNotFavorited.append((masterHash: masterHash, isFavorite: false))
+                    }
+                }
+            }
+
+            if !baselineNotFavorited.isEmpty {
+                tracker.recordSyncedAppleFavorites(baselineNotFavorited)
+            }
+            guard !updatesToSend.isEmpty else { return }
+
+            let chunkSize = 500
+            var syncedAny = false
+            var idx = 0
+            while idx < updatesToSend.count {
+                if Task.isCancelled { return }
+                let end = min(idx + chunkSize, updatesToSend.count)
+                let slice = Array(updatesToSend[idx..<end])
+                idx = end
+                do {
+                    _ = try await client.batchSetFavorite(updates: slice)
+                    tracker.recordSyncedAppleFavorites(slice)
+                    syncedAny = true
+                } catch {
+                    // Leave unsynced so the next launch or library change retries cleanly.
+                }
+            }
+
+            if syncedAny, !Task.isCancelled {
+                if let refreshed = try? await client.fetchAllServerPhotos(sync: false) {
+                    LocalProxyStore.shared.savePhotos(refreshed, baseURL: baseURL, apiKey: apiKey)
+                }
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(name: .localProxyStoreDidChange, object: nil)
+                }
+            }
         }
-        activeTask = task
+        favoritesSyncTask = task
         lock.unlock()
+    }
+
+    /// Auto-caching is now handled automatically on demand with an LRU cap; this reconciles local links only.
+    func startPrefetchIfNeeded(for photos: [ServerPhoto], settings: AppSettings) {
+        cancel()
     }
 
     /// Explicit user-triggered download of all proxied server photos/videos into the iPhone Photos app.
@@ -117,8 +280,6 @@ final class LocalProxySyncManager: ObservableObject {
         guard settings.normalizedBaseURL != nil else { return }
 
         let client = PhotoHubAPIClient(settings: settings)
-        let cachePreviews = settings.autoDownloadLocalProxies
-        let cacheVideos = settings.autoDownloadLocalProxies && settings.autoDownloadLocalVideos
         let baseURL = settings.normalizedBaseURL
         let apiKey = settings.apiKey
 
@@ -155,8 +316,8 @@ final class LocalProxySyncManager: ObservableObject {
             await self.prefetchMissingProxies(
                 photos: targetPhotos,
                 client: client,
-                cachePreviewsLocally: cachePreviews,
-                cacheVideosLocally: cacheVideos,
+                cachePreviewsLocally: false,
+                cacheVideosLocally: false,
                 saveToPhotosApp: true,
                 forceAllMissingInPhotos: true
             )

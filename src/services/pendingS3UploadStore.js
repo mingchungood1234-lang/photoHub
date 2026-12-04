@@ -51,7 +51,7 @@ class PendingS3UploadStore {
     return this.writePromise;
   }
 
-  async record({ objectKey, folderName = null, expectedHash = '', expectedSize = 0, expiresInSeconds = 900 }) {
+  async record({ objectKey, folderName = null, expectedHash = '', expectedSize = 0, expiresInSeconds = 900, isFavorite = false }) {
     const cleanKey = String(objectKey || '').trim();
     if (!cleanKey) return null;
     const now = Date.now();
@@ -61,6 +61,7 @@ class PendingS3UploadStore {
       folderName: folderName || null,
       expectedHash: String(expectedHash || '').trim().toLowerCase(),
       expectedSize: Math.max(0, Math.floor(Number(expectedSize) || 0)),
+      isFavorite: Boolean(isFavorite),
       createdAt: new Date(now).toISOString(),
       expiresAt: new Date(now + ttlMs).toISOString(),
     };

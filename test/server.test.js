@@ -8088,3 +8088,471 @@ test('70) Proxy re-upload guard: registered proxy SHA-256, PHOTOHUB_PROXY_<prefi
   assert.equal(listJson.total, 1);
   assert.equal(listJson.photos[0].hash, masterHash);
 });
+
+
+test('71) Apple Photos Native Favorites Sync: upload header, presign/confirm, duplicate promotion, and batch /api/photos/favorite', async (t) => {
+  const s3Objects = new Map();
+  const mockS3 = http.createServer((req, res) => {
+    const urlPath = (req.url || '/').split('?')[0];
+    const parts = urlPath.replace(/^\/+/, '').split('/');
+    const key = decodeURIComponent(parts.slice(1).join('/'));
+    if (req.method === 'PUT') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        s3Objects.set(key, Buffer.concat(chunks));
+        res.writeHead(200, { ETag: '"mock-etag-71"' });
+        res.end();
+      });
+      return;
+    }
+    if (req.method === 'HEAD') {
+      const buf = s3Objects.get(key);
+      if (!buf) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Length': String(buf.length), 'Content-Type': 'image/jpeg', ETag: '"mock-etag-71"' });
+      res.end();
+      return;
+    }
+    if (req.method === 'GET') {
+      const buf = s3Objects.get(key);
+      if (!buf) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Length': String(buf.length), 'Content-Type': 'image/jpeg' });
+      res.end(buf);
+      return;
+    }
+    if (req.method === 'DELETE') {
+      s3Objects.delete(key);
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(405);
+    res.end();
+  });
+  await new Promise((resolve) => mockS3.listen(0, '127.0.0.1', resolve));
+  const mockS3Port = mockS3.address().port;
+  t.after(() => {
+    if (typeof mockS3.closeAllConnections === 'function') mockS3.closeAllConnections();
+    mockS3.close();
+  });
+
+  const ctx = await startTestServer({
+    apiKey: 'fav-sync-key-71',
+    requireAuth: true,
+    storageBackend: 's3',
+    s3Endpoint: `http://127.0.0.1:${mockS3Port}`,
+    s3Region: 'us-east-1',
+    s3Bucket: 'photohub-71',
+    s3AccessKeyId: 'ak-71',
+    s3SecretAccessKey: 'sk-71',
+    s3ForcePathStyle: true,
+    s3UploadVerifyMode: 'head',
+    rateLimitEnabled: false,
+  });
+  t.after(() => ctx.cleanup());
+
+  const headers = { Authorization: 'Bearer fav-sync-key-71' };
+
+  // 1. Direct upload with X-Photo-Favorite: 1 preserves full-res original + isFavorite: true
+  const directFavBuf = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.alloc(320, 0x11)]);
+  const directFavHash = crypto.createHash('sha256').update(directFavBuf).digest('hex');
+  const up1 = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: {
+      ...headers,
+      'Content-Type': 'image/jpeg',
+      'X-File-Name': 'APPLE_FAV_DIRECT.JPG',
+      'X-Photo-Favorite': '1',
+    },
+    body: directFavBuf,
+  });
+  assert.equal(up1.status, 200);
+  const up1Json = await up1.json();
+  assert.equal(up1Json.isFavorite, true);
+
+  // 2. Presign + PUT + confirm with isFavorite: true on presign preserves isFavorite: true
+  const presignFavBuf = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.alloc(340, 0x22)]);
+  const presignFavHash = crypto.createHash('sha256').update(presignFavBuf).digest('hex');
+  const presignRes = await ctx.request('/api/upload/presign', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      expectedHash: presignFavHash,
+      fileName: 'APPLE_FAV_PRESIGN.JPG',
+      fileSize: presignFavBuf.length,
+      mimeType: 'image/jpeg',
+      isFavorite: true,
+    }),
+  });
+  assert.equal(presignRes.status, 200);
+  const presignData = await presignRes.json();
+  assert.ok(presignData.uploadUrl);
+  const putRes = await fetch(presignData.uploadUrl, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'image/jpeg' },
+    body: presignFavBuf,
+  });
+  assert.equal(putRes.status, 200);
+  const confirmRes = await ctx.request('/api/upload/confirm', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      expectedHash: presignFavHash,
+      objectKey: presignData.objectKey,
+      fileName: 'APPLE_FAV_PRESIGN.JPG',
+    }),
+  });
+  assert.equal(confirmRes.status, 200);
+  const confirmJson = await confirmRes.json();
+  assert.equal(confirmJson.isFavorite, true);
+
+  // 3. Upload a non-favorite photo, then re-upload same hash with X-Photo-Favorite: 1 -> promotes to favorite without duplicating
+  const promoBuf = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.alloc(360, 0x33)]);
+  const promoHash = crypto.createHash('sha256').update(promoBuf).digest('hex');
+  const upPlain = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: {
+      ...headers,
+      'Content-Type': 'image/jpeg',
+      'X-File-Name': 'PROMOTE_ME.JPG',
+    },
+    body: promoBuf,
+  });
+  assert.equal(upPlain.status, 200);
+  assert.equal((await upPlain.json()).isFavorite, false);
+
+  const reupFav = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: {
+      ...headers,
+      'Content-Type': 'image/jpeg',
+      'X-File-Name': 'PROMOTE_ME.JPG',
+      'X-Photo-Favorite': '1',
+    },
+    body: promoBuf,
+  });
+  assert.equal(reupFav.status, 200);
+  const reupFavJson = await reupFav.json();
+  assert.equal(reupFavJson.deduplicated, true);
+  assert.equal(reupFavJson.isFavorite, true);
+
+  const listAll = await (await ctx.request('/api/photos', { headers })).json();
+  assert.equal(listAll.total, 3);
+  assert.equal(listAll.favoriteCount, 3);
+  assert.ok(listAll.photos.every((p) => p.isFavorite === true));
+
+  // 4. Batch POST /api/photos/favorite with mixed updates [{ hash, isFavorite }]
+  const batchRes = await ctx.request('/api/photos/favorite', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      updates: [
+        { hash: directFavHash, isFavorite: false },
+        { hash: presignFavHash, isFavorite: true },
+        { hash: promoHash, isFavorite: false },
+      ],
+    }),
+  });
+  assert.equal(batchRes.status, 200);
+  const batchJson = await batchRes.json();
+  assert.equal(batchJson.success, true);
+  assert.equal(batchJson.updatedCount, 3);
+  assert.equal(batchJson.favoriteCount, 1);
+
+  const favOnly = await (await ctx.request('/api/photos?favorite=1', { headers })).json();
+  assert.equal(favOnly.total, 1);
+  assert.equal(favOnly.photos[0].hash, presignFavHash);
+  assert.equal(favOnly.photos[0].isFavorite, true);
+
+  // Also test { hashes: [...], isFavorite: true } shorthand form
+  const batchShorthand = await ctx.request('/api/photos/favorite', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      hashes: [directFavHash, promoHash],
+      isFavorite: true,
+    }),
+  });
+  assert.equal(batchShorthand.status, 200);
+  const shortJson = await batchShorthand.json();
+  assert.equal(shortJson.updatedCount, 2);
+  assert.equal(shortJson.favoriteCount, 3);
+});
+
+
+test('72) Optimistic upload photo+storage payload, Trash isProxiedOnDevice + batch protect-original, and Cloud Albums API/web-node allowlist', async (t) => {
+  const s3Objects = new Map();
+  const mockS3 = http.createServer((req, res) => {
+    const urlPath = (req.url || '/').split('?')[0];
+    const parts = urlPath.replace(/^\/+/, '').split('/');
+    const key = decodeURIComponent(parts.slice(1).join('/'));
+    if (req.method === 'PUT') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        s3Objects.set(key, Buffer.concat(chunks));
+        res.writeHead(200, { ETag: '"etag-72"' });
+        res.end();
+      });
+      return;
+    }
+    if (req.method === 'HEAD') {
+      const buf = s3Objects.get(key);
+      if (!buf) { res.writeHead(404); res.end(); return; }
+      res.writeHead(200, { 'Content-Length': String(buf.length), 'Content-Type': 'image/jpeg', ETag: '"etag-72"' });
+      res.end();
+      return;
+    }
+    if (req.method === 'GET') {
+      const buf = s3Objects.get(key);
+      if (!buf) { res.writeHead(404); res.end(); return; }
+      res.writeHead(200, { 'Content-Length': String(buf.length), 'Content-Type': 'image/jpeg' });
+      res.end(buf);
+      return;
+    }
+    if (req.method === 'DELETE') {
+      s3Objects.delete(key);
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(405);
+    res.end();
+  });
+  await new Promise((resolve) => mockS3.listen(0, '127.0.0.1', resolve));
+  const mockS3Port = mockS3.address().port;
+  t.after(() => {
+    if (typeof mockS3.closeAllConnections === 'function') mockS3.closeAllConnections();
+    mockS3.close();
+  });
+
+  const ctx = await startTestServer({
+    apiKey: 'upgrade-key-72',
+    requireAuth: true,
+    storageBackend: 's3',
+    s3Endpoint: `http://127.0.0.1:${mockS3Port}`,
+    s3Region: 'us-east-1',
+    s3Bucket: 'photohub-72',
+    s3AccessKeyId: 'ak-72',
+    s3SecretAccessKey: 'sk-72',
+    s3ForcePathStyle: true,
+    s3UploadVerifyMode: 'head',
+    rateLimitEnabled: false,
+  });
+  t.after(() => ctx.cleanup());
+
+  const headers = { Authorization: 'Bearer upgrade-key-72' };
+
+  // 1a. Direct POST /api/upload returns normalized `photo` + `storage` summary
+  const buf1 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.alloc(310, 0x61)]);
+  const hash1 = crypto.createHash('sha256').update(buf1).digest('hex');
+  const up1Res = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'image/jpeg', 'X-File-Name': 'OPT_DIRECT.JPG' },
+    body: buf1,
+  });
+  assert.equal(up1Res.status, 200);
+  const up1Json = await up1Res.json();
+  assert.ok(up1Json.photo, 'Direct upload must return photo metadata');
+  assert.equal(up1Json.photo.hash, hash1);
+  assert.equal(up1Json.photo.filename, 'OPT_DIRECT.JPG');
+  assert.equal(up1Json.photo.size, buf1.length);
+  assert.equal(up1Json.photo.hasOriginal, true);
+  assert.equal(up1Json.photo.isProxiedOnDevice, true);
+  assert.ok(Array.isArray(up1Json.photo.albumIds));
+  assert.ok(up1Json.storage && typeof up1Json.storage.usedBytes === 'number');
+
+  // 1b. S3 presign + PUT + confirmUpload returns normalized `photo` + `storage` summary
+  const buf2 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.alloc(330, 0x62)]);
+  const hash2 = crypto.createHash('sha256').update(buf2).digest('hex');
+  const presignJson = await (
+    await ctx.request('/api/upload/presign', {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedHash: hash2, fileName: 'OPT_S3.JPG', fileSize: buf2.length, mimeType: 'image/jpeg' }),
+    })
+  ).json();
+  await fetch(presignJson.uploadUrl, { method: 'PUT', headers: { 'Content-Type': 'image/jpeg' }, body: buf2 });
+  const confirmJson = await (
+    await ctx.request('/api/upload/confirm', {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedHash: hash2, objectKey: presignJson.objectKey, fileName: 'OPT_S3.JPG' }),
+    })
+  ).json();
+  assert.equal(confirmJson.success, true);
+  assert.ok(confirmJson.photo, 'S3 confirmUpload must return photo metadata');
+  assert.equal(confirmJson.photo.hash, hash2);
+  assert.equal(confirmJson.photo.size, buf2.length);
+  assert.ok(confirmJson.storage && confirmJson.storage.usedBytes >= buf1.length + buf2.length);
+
+  // 2. Cloud Albums CRUD returns both itemCount & photoCount + hashes & photoHashes
+  const createAlbRes = await ctx.request('/api/albums', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'Tokyo 2026', category: 'Trip', hashes: [hash1] }),
+  });
+  assert.equal(createAlbRes.status, 201);
+  const createdAlb = (await createAlbRes.json()).album;
+  assert.equal(createdAlb.itemCount, 1);
+  assert.equal(createdAlb.photoCount, 1);
+  assert.deepEqual(createdAlb.photoHashes, [hash1]);
+
+  const addRes = await ctx.request(`/api/albums/${createdAlb.id}/photos`, {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ hashes: [hash2] }),
+  });
+  assert.equal(addRes.status, 200);
+  const addJson = await addRes.json();
+  assert.equal(addJson.album.photoCount, 2);
+
+  const listAlbsJson = await (await ctx.request('/api/albums', { headers })).json();
+  assert.equal(listAlbsJson.albums.length, 1);
+  assert.equal(listAlbsJson.albums[0].photoCount, 2);
+
+  // Verify /api/web-node/albums passes WEB_PROXY_ALLOWED_PATH_RE (does not return 404 unsupported proxy endpoint)
+  const webNodeAlbsRes = await ctx.request('/api/web-node/albums', { headers });
+  assert.notEqual(webNodeAlbsRes.status, 404);
+
+  // 3. Trash metadata exposes hasOriginal + isProxiedOnDevice + size, and batch protect-original works before empty
+  const trashMoveRes = await ctx.request('/api/photos/trash', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ hashes: [hash1] }),
+  });
+  assert.equal(trashMoveRes.status, 200);
+
+  const trashListJson = await (await ctx.request('/api/photos/trash', { headers })).json();
+  assert.equal(trashListJson.photos.length, 1);
+  assert.equal(trashListJson.photos[0].size, buf1.length);
+  assert.equal(trashListJson.photos[0].hasOriginal, true);
+  assert.equal(trashListJson.photos[0].isProxiedOnDevice, true);
+
+  const protectBatchRes = await ctx.request('/api/photos/protect-original', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ hashes: [hash1], keepOriginalOnDevice: true }),
+  });
+  assert.equal(protectBatchRes.status, 200);
+  const protectBatchJson = await protectBatchRes.json();
+  assert.equal(protectBatchJson.updatedCount, 1);
+  assert.equal(protectBatchJson.photos[0].isProxiedOnDevice, false);
+});
+
+
+test('73) Original capture timestamp preservation via X-Photo-Created-At and S3 confirmUpload createdAt (never overwritten by server clock)', async (t) => {
+  const s3Objects = new Map();
+  const mockS3 = http.createServer((req, res) => {
+    const urlPath = (req.url || '/').split('?')[0];
+    const parts = urlPath.replace(/^\/+/, '').split('/');
+    const key = decodeURIComponent(parts.slice(1).join('/'));
+    if (req.method === 'PUT') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        s3Objects.set(key, Buffer.concat(chunks));
+        res.writeHead(200, { ETag: '"etag-73"' });
+        res.end();
+      });
+      return;
+    }
+    if (req.method === 'HEAD') {
+      const buf = s3Objects.get(key);
+      if (!buf) { res.writeHead(404); res.end(); return; }
+      res.writeHead(200, { 'Content-Length': String(buf.length), 'Content-Type': 'image/jpeg', ETag: '"etag-73"' });
+      res.end();
+      return;
+    }
+    res.writeHead(405);
+    res.end();
+  });
+  await new Promise((resolve) => mockS3.listen(0, '127.0.0.1', resolve));
+  const mockS3Port = mockS3.address().port;
+  t.after(() => {
+    if (typeof mockS3.closeAllConnections === 'function') mockS3.closeAllConnections();
+    mockS3.close();
+  });
+
+  const ctx = await startTestServer({
+    apiKey: 'ts-key-73',
+    requireAuth: true,
+    storageBackend: 's3',
+    s3Endpoint: `http://127.0.0.1:${mockS3Port}`,
+    s3Region: 'us-east-1',
+    s3Bucket: 'photohub-73',
+    s3AccessKeyId: 'ak-73',
+    s3SecretAccessKey: 'sk-73',
+    s3ForcePathStyle: true,
+    s3UploadVerifyMode: 'head',
+    rateLimitEnabled: false,
+  });
+  t.after(() => ctx.cleanup());
+
+  const headers = { Authorization: 'Bearer ts-key-73' };
+  const oldCaptureIso = '2024-06-15T14:30:00.000Z';
+
+  // 1. Direct upload with X-Photo-Created-At preserves 2024-06-15 original capture time
+  const buf1 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.alloc(240, 0x71)]);
+  const up1Json = await (
+    await ctx.request('/api/upload', {
+      method: 'POST',
+      headers: {
+        ...headers,
+        'Content-Type': 'image/jpeg',
+        'X-File-Name': 'OLD_DIRECT.JPG',
+        'X-Photo-Created-At': oldCaptureIso,
+      },
+      body: buf1,
+    })
+  ).json();
+  assert.equal(up1Json.success, true);
+  assert.equal(up1Json.photo.photoDate, '2024-06-15');
+  assert.equal(up1Json.photo.createdAt, oldCaptureIso);
+
+  // 2. S3 presign + PUT + confirm with createdAt preserves 2024-06-15 original capture time
+  const buf2 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.alloc(260, 0x72)]);
+  const hash2 = crypto.createHash('sha256').update(buf2).digest('hex');
+  const presignJson = await (
+    await ctx.request('/api/upload/presign', {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        expectedHash: hash2,
+        fileName: 'OLD_S3.JPG',
+        fileSize: buf2.length,
+        mimeType: 'image/jpeg',
+        createdAt: oldCaptureIso,
+      }),
+    })
+  ).json();
+  await fetch(presignJson.uploadUrl, { method: 'PUT', headers: { 'Content-Type': 'image/jpeg' }, body: buf2 });
+  const confirmJson = await (
+    await ctx.request('/api/upload/confirm', {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        expectedHash: hash2,
+        objectKey: presignJson.objectKey,
+        fileName: 'OLD_S3.JPG',
+        createdAt: oldCaptureIso,
+      }),
+    })
+  ).json();
+  assert.equal(confirmJson.success, true);
+  assert.equal(confirmJson.photo.photoDate, '2024-06-15');
+  assert.equal(confirmJson.photo.createdAt, oldCaptureIso);
+
+  // 3. GET /api/photos returns canonical createdAt matching original capture time (not today's upload clock)
+  const listJson = await (await ctx.request('/api/photos', { headers })).json();
+  assert.equal(listJson.total, 2);
+  assert.ok(listJson.photos.every((p) => p.photoDate === '2024-06-15' && p.createdAt === oldCaptureIso));
+});

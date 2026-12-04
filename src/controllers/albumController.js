@@ -48,8 +48,10 @@ function createAlbumController({ albumStore }) {
     return {
       ...album,
       hashes: activeHashes,
+      photoHashes: activeHashes,
       coverHash,
       itemCount: activeHashes.length,
+      photoCount: activeHashes.length,
       dateRange: minDate && maxDate ? (minDate === maxDate ? minDate : `${minDate} – ${maxDate}`) : null,
     };
   }

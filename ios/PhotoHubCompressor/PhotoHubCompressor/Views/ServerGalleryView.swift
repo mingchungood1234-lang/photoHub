@@ -53,6 +53,7 @@ private struct DeleteConfirmPrompt {
     let targets: [ServerPhoto]
     let totalBytes: Int64
     let isPermanent: Bool
+    let proxiedCount: Int
 }
 
 private struct CloudGalleryStats {
@@ -153,6 +154,10 @@ struct ServerGalleryView: View {
     @State private var deleteConfirmPrompt: DeleteConfirmPrompt?
     @State private var isBatchUpdatingProtection: Bool = false
     @State private var showAlbumsSheet: Bool = false
+    @State private var activeAlbumFilter: PhotoHubAPIClient.ServerAlbum? = nil
+    @State private var activeAlbumHashes: Set<String> = []
+    @State private var isRestoringBeforeEmptyTrash: Bool = false
+    @State private var restoreBeforeEmptyProgress: String = ""
     @State private var showCleanupSheet: Bool = false
     @State private var sortOldestFirst: Bool = false
 
@@ -165,7 +170,11 @@ struct ServerGalleryView: View {
     }
 
     private var activeSourcePhotos: [ServerPhoto] {
-        isViewingTrash ? trashPhotos : photos
+        if isViewingTrash { return trashPhotos }
+        if activeAlbumFilter != nil {
+            return photos.filter { activeAlbumHashes.contains($0.hash.lowercased()) }
+        }
+        return photos
     }
 
     private var unproxiedPhotos: [ServerPhoto] { stats.unproxiedPhotos }
@@ -623,7 +632,12 @@ struct ServerGalleryView: View {
             }
             .onAppear {
                 loadFromLocalStore()
-                Task { await loadPhotos() }
+                if syncManager.needsCloudRefresh {
+                    syncManager.clearNeedsCloudRefresh()
+                    Task { await loadPhotos(silent: true) }
+                } else {
+                    Task { await loadPhotos() }
+                }
             }
             .onChange(of: scenePhase) { newPhase in
                 if newPhase == .active {
@@ -706,9 +720,27 @@ struct ServerGalleryView: View {
             .sheet(isPresented: $showAlbumsSheet) {
                 ServerAlbumsSheetView(
                     settings: settings,
-                    onSelectAlbumSearch: { albumName in
+                    selectedHashesForAdd: Array(selectedPhotoHashes),
+                    onSelectAlbum: { album in
                         showAlbumsSheet = false
-                        searchQuery = albumName
+                        mediaTypeFilter = .all
+                        activeAlbumFilter = album
+                        activeAlbumHashes = Set((album.hashes ?? []).map { $0.lowercased() })
+                        rebuildTimeline()
+                        Task {
+                            if let detail = try? await PhotoHubAPIClient(settings: settings).fetchAlbumDetail(albumId: album.id) {
+                                let detailHashes = Set(detail.photos.map { $0.hash.lowercased() })
+                                if !detailHashes.isEmpty || activeAlbumHashes.isEmpty {
+                                    activeAlbumHashes = detailHashes
+                                    rebuildTimeline()
+                                }
+                            }
+                        }
+                    },
+                    onAddedToAlbum: { albumName, addedCount in
+                        showAlbumsSheet = false
+                        exitSelectionMode()
+                        deleteBannerMessage = "Added \(addedCount) item(s) to \"\(albumName)\"."
                     }
                 )
             }
@@ -727,16 +759,21 @@ struct ServerGalleryView: View {
                 startBatchRestore(targets: targets, exitSelectionAfter: !prompt.isRestoreAll)
             }
             .alert(
-                deleteConfirmPrompt?.isPermanent == true ? "Delete Permanently?" : "Move to Trash?",
+                deleteConfirmPrompt?.isPermanent == true ? "Empty Trash Permanently?" : "Move to Trash?",
                 isPresented: Binding(
                     get: { deleteConfirmPrompt != nil },
                     set: { if !$0 { deleteConfirmPrompt = nil } }
                 ),
                 presenting: deleteConfirmPrompt
             ) { prompt in
+                if prompt.isPermanent && prompt.proxiedCount > 0 {
+                    Button("Restore Originals to Phone First") {
+                        restoreOriginalsBeforeEmptyingTrash(targets: prompt.targets)
+                    }
+                }
                 Button(
                     prompt.isPermanent
-                        ? "Delete Forever (\(prompt.targets.count))"
+                        ? (prompt.proxiedCount > 0 ? "Empty Trash Without Restoring" : "Delete Forever (\(prompt.targets.count))")
                         : "Move to Trash (\(prompt.targets.count))",
                     role: .destructive
                 ) {
@@ -747,7 +784,11 @@ struct ServerGalleryView: View {
                 }
             } message: { prompt in
                 let sizeStr = ByteCountFormatter.string(fromByteCount: max(0, prompt.totalBytes), countStyle: .file)
-                if prompt.isPermanent {
+                if prompt.isPermanent && prompt.proxiedCount > 0 {
+                    Text(
+                        "\(prompt.proxiedCount) item(s) in Trash (~\(sizeStr)) only have compressed proxies on your phone. Emptying Trash will permanently delete their full-resolution originals from the server."
+                    )
+                } else if prompt.isPermanent {
                     Text(
                         "Permanently delete \(prompt.targets.count) item(s) (~\(sizeStr)) from your server? This cannot be undone."
                     )
@@ -1292,17 +1333,89 @@ struct ServerGalleryView: View {
         )
     }
 
+    private func countProxiedOnDevice(_ items: [ServerPhoto]) -> Int {
+        let tracker = LocalProxyTracker.shared
+        return items.filter { photo in
+            if photo.isProtectedOriginal || tracker.liveRestoredAssetId(forMasterHash: photo.hash) != nil {
+                return false
+            }
+            return (photo.isProxiedOnDevice ?? true)
+        }.count
+    }
+
     private func requestDeleteSelected() {
         let targets = selectedPhotos
-        guard !isBatchRestoring, !isBatchProxying, !isBatchDeleting, !isBatchUpdatingProtection, !targets.isEmpty else { return }
+        guard !isBatchRestoring, !isBatchProxying, !isBatchDeleting, !isBatchUpdatingProtection, !isRestoringBeforeEmptyTrash, !targets.isEmpty else { return }
         let totalBytes = targets.reduce(into: Int64(0)) { $0 += max(0, $1.size) }
-        deleteConfirmPrompt = DeleteConfirmPrompt(targets: targets, totalBytes: totalBytes, isPermanent: isViewingTrash)
+        deleteConfirmPrompt = DeleteConfirmPrompt(
+            targets: targets,
+            totalBytes: totalBytes,
+            isPermanent: isViewingTrash,
+            proxiedCount: isViewingTrash ? countProxiedOnDevice(targets) : 0
+        )
     }
 
     private func requestEmptyTrashAll() {
-        guard !trashPhotos.isEmpty, !isBatchDeleting else { return }
+        guard !trashPhotos.isEmpty, !isBatchDeleting, !isRestoringBeforeEmptyTrash else { return }
         let totalBytes = trashPhotos.reduce(into: Int64(0)) { $0 += max(0, $1.size) }
-        deleteConfirmPrompt = DeleteConfirmPrompt(targets: trashPhotos, totalBytes: totalBytes, isPermanent: true)
+        deleteConfirmPrompt = DeleteConfirmPrompt(
+            targets: trashPhotos,
+            totalBytes: totalBytes,
+            isPermanent: true,
+            proxiedCount: countProxiedOnDevice(trashPhotos)
+        )
+    }
+
+    /// Downloads every trashed original to Apple Photos and protects it on the server BEFORE
+    /// allowing Trash to be emptied. Aborts safely if any item fails so zero originals are lost.
+    private func restoreOriginalsBeforeEmptyingTrash(targets: [ServerPhoto]) {
+        guard !isRestoringBeforeEmptyTrash, !targets.isEmpty else { return }
+        deleteConfirmPrompt = nil
+        isRestoringBeforeEmptyTrash = true
+        restoreBeforeEmptyProgress = "Restoring 0 of \(targets.count) originals…"
+        deleteBannerMessage = restoreBeforeEmptyProgress
+
+        let client = PhotoHubAPIClient(settings: settings)
+        let tracker = LocalProxyTracker.shared
+
+        Task {
+            let authorized = await PhotoLibraryService.requestWriteAuthorizationAsync()
+            guard authorized else {
+                isRestoringBeforeEmptyTrash = false
+                deleteBannerMessage = "Allow Photos permission in iOS Settings to restore originals. Trash was NOT emptied."
+                return
+            }
+
+            var restoredHashes: [String] = []
+            for (idx, photo) in targets.enumerated() {
+                restoreBeforeEmptyProgress = "Restoring \(idx + 1) of \(targets.count) originals…"
+                deleteBannerMessage = restoreBeforeEmptyProgress
+                do {
+                    let tempURL = try await client.downloadMasterToTempFile(
+                        hash: photo.hash,
+                        preferredFilename: photo.originalName
+                    )
+                    defer { client.cleanupTempShareURL(tempURL) }
+                    let savedAssetId = try await PhotoLibraryService.saveRestoredOriginalToPhotosAsync(
+                        photo: photo,
+                        fileURL: tempURL
+                    )
+                    tracker.markRestoredOriginal(assetId: savedAssetId, masterHash: photo.hash)
+                    restoredHashes.append(photo.hash)
+                } catch {
+                    isRestoringBeforeEmptyTrash = false
+                    deleteBannerMessage = "Stopped: could not restore \"\(photo.originalName)\" (\(error.localizedDescription)). Trash was NOT emptied."
+                    return
+                }
+            }
+
+            if !restoredHashes.isEmpty {
+                _ = try? await client.setOriginalsProtectedBatch(masterHashes: restoredHashes, protected: true)
+            }
+            isRestoringBeforeEmptyTrash = false
+            deleteBannerMessage = "Restored all \(restoredHashes.count) original(s) to Apple Photos. You can now safely empty Trash."
+            await loadTrashPhotos()
+        }
     }
 
     private func loadTrashPhotos() async {
@@ -2162,10 +2275,10 @@ struct ServerGalleryView: View {
         await loadPhotos()
     }
 
-    private func loadPhotos() async {
+    private func loadPhotos(silent: Bool = false) async {
         guard !isLoading else { return }
-        isLoading = true
-        defer { isLoading = false }
+        if !silent { isLoading = true }
+        defer { if !silent { isLoading = false } }
         let client = PhotoHubAPIClient(settings: settings)
         async let whoamiTask: WhoAmIResponse? = try? await client.whoami()
         do {
@@ -4080,7 +4193,9 @@ private struct ShareLinkModalSheet: View {
 
 private struct ServerAlbumsSheetView: View {
     @ObservedObject var settings: AppSettings
-    let onSelectAlbumSearch: (String) -> Void
+    let selectedHashesForAdd: [String]
+    let onSelectAlbum: (PhotoHubAPIClient.ServerAlbum) -> Void
+    let onAddedToAlbum: (String, Int) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var albums: [PhotoHubAPIClient.ServerAlbum] = []
@@ -4102,18 +4217,36 @@ private struct ServerAlbumsSheetView: View {
                     }
                 }
 
-                Section("Your Cloud Albums") {
+                Section(selectedHashesForAdd.isEmpty ? "Your Cloud Albums" : "Add \(selectedHashesForAdd.count) Selected to Album") {
                     if isLoading {
                         ProgressView("Loading albums…")
                     } else if let errorText {
-                        Text(errorText).foregroundColor(.red)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(errorText).foregroundColor(.red)
+                            Button("Retry") { Task { await loadAlbums() } }
+                                .font(.caption.weight(.bold))
+                        }
                     } else if albums.isEmpty {
                         Text("No albums yet. Create one above to organize trips & favorites.")
                             .foregroundColor(.secondary)
                     } else {
                         ForEach(albums) { alb in
                             Button {
-                                onSelectAlbumSearch(alb.name)
+                                if !selectedHashesForAdd.isEmpty {
+                                    Task {
+                                        do {
+                                            let count = try await PhotoHubAPIClient(settings: settings).addPhotosToAlbum(
+                                                albumId: alb.id,
+                                                hashes: selectedHashesForAdd
+                                            )
+                                            onAddedToAlbum(alb.name, count)
+                                        } catch {
+                                            errorText = error.localizedDescription
+                                        }
+                                    }
+                                } else {
+                                    onSelectAlbum(alb)
+                                }
                             } label: {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 3) {
@@ -4125,9 +4258,9 @@ private struct ServerAlbumsSheetView: View {
                                             .foregroundColor(.secondary)
                                     }
                                     Spacer()
-                                    Image(systemName: "chevron.right")
+                                    Image(systemName: selectedHashesForAdd.isEmpty ? "chevron.right" : "plus.circle.fill")
                                         .font(.caption)
-                                        .foregroundColor(.secondary)
+                                        .foregroundColor(selectedHashesForAdd.isEmpty ? .secondary : PhotoHubPalette.orange)
                                 }
                             }
                         }
@@ -4162,9 +4295,15 @@ private struct ServerAlbumsSheetView: View {
         isCreating = true
         defer { isCreating = false }
         do {
-            let created = try await PhotoHubAPIClient(settings: settings).createAlbum(name: trimmed)
+            let created = try await PhotoHubAPIClient(settings: settings).createAlbum(
+                name: trimmed,
+                hashes: selectedHashesForAdd
+            )
             albums.insert(created, at: 0)
             newAlbumName = ""
+            if !selectedHashesForAdd.isEmpty {
+                onAddedToAlbum(created.name, selectedHashesForAdd.count)
+            }
         } catch {
             errorText = error.localizedDescription
         }

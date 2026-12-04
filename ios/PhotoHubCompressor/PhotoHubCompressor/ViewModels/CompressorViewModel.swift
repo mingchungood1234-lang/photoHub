@@ -137,10 +137,7 @@ final class CompressorViewModel: ObservableObject {
 
     func scanAndAutoCompressIfEnabled(forceNow: Bool = false) {
         if !forceNow {
-            guard !hasAutoStartedThisSession, settings.autoCompressOnOpen else {
-                return
-            }
-            hasAutoStartedThisSession = true
+            return
         }
         guard !isScanning && !isProcessing else { return }
         deepProxyScanTask?.cancel()
@@ -203,7 +200,7 @@ final class CompressorViewModel: ObservableObject {
                         guard let self else { return }
                         self.applyScannedCandidates(sorted)
                         self.isScanning = false
-                        if eligibleCount > 0 && (forceNow || self.settings.autoCompressOnOpen) {
+                        if eligibleCount > 0 && forceNow {
                             self.selectAllEligible(true)
                             self.startProcessingSelectedPhotos()
                         } else if eligibleCount == 0 {
@@ -419,7 +416,7 @@ final class CompressorViewModel: ObservableObject {
         beginAppBackgroundTask()
         activeUploadTask?.cancel()
         let notifyOnFinish = !backupOnly && settings.notifyWhenBackgroundUploadFinishes
-        let morningHour = settings.morningReminderHour
+        let morningHour = 8
 
         let apiClient = PhotoHubAPIClient(settings: settings)
         let format = settings.proxyFormat

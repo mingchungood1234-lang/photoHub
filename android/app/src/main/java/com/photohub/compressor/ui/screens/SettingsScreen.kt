@@ -1,17 +1,19 @@
 package com.photohub.compressor.ui.screens
 
-import android.app.Activity
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.text.format.Formatter
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -24,19 +26,19 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.photohub.compressor.BuildConfig
 import com.photohub.compressor.data.*
-import com.photohub.compressor.media.MediaLibraryService
 import com.photohub.compressor.network.PhotoHubApiClient
 import com.photohub.compressor.ui.components.*
 import com.photohub.compressor.ui.theme.*
 import com.photohub.compressor.viewmodel.SettingsViewModel
 import kotlinx.coroutines.launch
+import java.net.URI
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -46,19 +48,22 @@ fun SettingsScreen(viewModel: SettingsViewModel) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val settingsState by viewModel.settings.state.collectAsStateWithLifecycle()
     val bgState by viewModel.bgManager.state.collectAsStateWithLifecycle()
-    val syncState by viewModel.syncManager.state.collectAsStateWithLifecycle()
 
-    var showHourMenu by remember { mutableStateOf(false) }
+    var showAdvancedCompression by remember { mutableStateOf(false) }
     var showFormatMenu by remember { mutableStateOf(false) }
     var showResMenu by remember { mutableStateOf(false) }
     var showDetailMenu by remember { mutableStateOf(false) }
-    var showDiagnostics by remember { mutableStateOf(false) }
-    var showOnboardingReplay by remember { mutableStateOf(false) }
-    var pendingRestoreIncludeProtected by remember { mutableStateOf<Boolean?>(null) }
+    var showClearCacheConfirm by remember { mutableStateOf(false) }
     var showDeleteAccountConfirm by remember { mutableStateOf(false) }
     var isDeletingAccount by remember { mutableStateOf(false) }
     var accountActionError by remember { mutableStateOf<String?>(null) }
     val accountScope = rememberCoroutineScope()
+
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        viewModel.bgManager.refreshNotificationPermissionLabel()
+    }
 
     if (showDeleteAccountConfirm) {
         AlertDialog(
@@ -98,52 +103,30 @@ fun SettingsScreen(viewModel: SettingsViewModel) {
         )
     }
 
-    val testTrashLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartIntentSenderForResult()
-    ) { result ->
-        viewModel.onDiagnosticTrashResult(result.resultCode == Activity.RESULT_OK)
-    }
-
-    val proxyDeleteLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartIntentSenderForResult()
-    ) { result ->
-        viewModel.onProxyDeleteConfirmationResult(result.resultCode == Activity.RESULT_OK)
-    }
-
-    val restoreGalleryPermLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) { _ ->
-        val includeProtected = pendingRestoreIncludeProtected
-        pendingRestoreIncludeProtected = null
-        if (includeProtected != null) {
-            if (viewModel.canWriteGallery()) {
-                viewModel.executeRestoreOriginalsConfirm(includeProtected)
-            } else {
-                viewModel.dismissRestoreOriginalsConfirm()
-                viewModel.reportRestoreOriginalsPermissionDenied()
+    if (showClearCacheConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearCacheConfirm = false },
+            title = { Text("Clear App Cache?", fontWeight = FontWeight.ExtraBold) },
+            text = {
+                Text("Removes regenerable cloud thumbnails and cached video proxies from PhotoHub. Your device Gallery and login session are never affected.")
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = PhotoHubRed, contentColor = Color.White),
+                    onClick = {
+                        showClearCacheConfirm = false
+                        viewModel.clearLocalProxyCache()
+                    }
+                ) {
+                    Text("Clear Cache")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearCacheConfirm = false }) {
+                    Text("Cancel")
+                }
             }
-        }
-    }
-
-    fun triggerConfirmedRestoreOriginals(includeAlreadyRestored: Boolean) {
-        if (viewModel.canWriteGallery()) {
-            viewModel.executeRestoreOriginalsConfirm(includeAlreadyRestored)
-        } else {
-            pendingRestoreIncludeProtected = includeAlreadyRestored
-            restoreGalleryPermLauncher.launch(MediaLibraryService.galleryReadWritePermissions())
-        }
-    }
-
-    LaunchedEffect(uiState.pendingTestTrashIntentSender) {
-        val sender = uiState.pendingTestTrashIntentSender ?: return@LaunchedEffect
-        viewModel.clearPendingTestTrash()
-        testTrashLauncher.launch(IntentSenderRequest.Builder(sender).build())
-    }
-
-    LaunchedEffect(uiState.pendingProxyDeleteIntentSender) {
-        val sender = uiState.pendingProxyDeleteIntentSender ?: return@LaunchedEffect
-        viewModel.clearPendingProxyDeleteIntent()
-        proxyDeleteLauncher.launch(IntentSenderRequest.Builder(sender).build())
+        )
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -159,41 +142,14 @@ fun SettingsScreen(viewModel: SettingsViewModel) {
 
     LaunchedEffect(Unit) {
         viewModel.onAppear()
-        if (settingsState.isSignedIn) {
-            if (settingsState.serverStorage == null) {
-                viewModel.refreshAccountAndStorage()
-            }
-            viewModel.refreshRestoreOriginalsSummary(fetchRemote = true)
+        if (settingsState.isSignedIn && settingsState.serverStorage == null) {
+            viewModel.refreshAccountAndStorage()
         }
     }
 
-    if (showOnboardingReplay) {
-        Dialog(
-            onDismissRequest = { showOnboardingReplay = false },
-            properties = DialogProperties(usePlatformDefaultWidth = false)
-        ) {
-            OnboardingScreen(
-                initialMode = settingsState.backupStorageMode,
-                isReplay = true,
-                onComplete = { chosenMode ->
-                    viewModel.settings.completeOnboarding(chosenMode)
-                    if (chosenMode == BackupStorageMode.BACKUP_ONLY) {
-                        viewModel.bgManager.clearAllStagedItems()
-                    }
-                    showOnboardingReplay = false
-                },
-                onDismissReplay = { showOnboardingReplay = false }
-            )
-        }
-    }
-
-    uiState.restoreOriginalsConfirmRequest?.let { req ->
-        BatchRestoreConfirmDialog(
-            request = req,
-            onDismiss = { viewModel.dismissRestoreOriginalsConfirm() },
-            onDeleteLeftoverProxies = { viewModel.executeDeleteLeftoverCompressedProxies() },
-            onConfirm = { includeProtected -> triggerConfirmedRestoreOriginals(includeProtected) }
-        )
+    val serverHost = remember(settingsState.normalizedBaseUrl) {
+        val raw = settingsState.normalizedBaseUrl ?: return@remember ""
+        runCatching { URI(raw).host }.getOrNull()?.takeIf { it.isNotBlank() } ?: raw
     }
 
     Scaffold(
@@ -212,25 +168,36 @@ fun SettingsScreen(viewModel: SettingsViewModel) {
                 .fillMaxSize()
                 .padding(padding),
             contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // 1. Account Card with Sunny Mascot
+            // 1. Account & Cloud Storage
             item {
-                WarmCard {
+                SectionBlock(title = "Account & Cloud Storage", icon = Icons.Rounded.AccountCircle) {
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                         SunnyMascot(
                             mood = if (bgState.activeBackgroundCount > 0) MascotMood.UPLOADING else MascotMood.HAPPY,
-                            size = 56.dp
+                            size = 52.dp
                         )
                         Spacer(modifier = Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Text(
-                                text = settingsState.userName.ifBlank { "Account" },
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = settingsState.userName.ifBlank { "Account" },
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                WarmStatChip(
+                                    text = settingsState.planDisplayName,
+                                    tint = PhotoHubOrange,
+                                    icon = Icons.Rounded.AutoAwesome
+                                )
+                            }
                             if (settingsState.userEmail.isNotBlank()) {
                                 Text(
                                     text = settingsState.userEmail,
@@ -240,102 +207,33 @@ fun SettingsScreen(viewModel: SettingsViewModel) {
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                val isOnline = uiState.connectionStatus?.startsWith("Offline") != true
-                                WarmStatChip(
-                                    text = if (isOnline) "Online · Synced" else "Offline",
-                                    tint = if (isOnline) PhotoHubMint else PhotoHubRed,
-                                    icon = if (isOnline) Icons.Rounded.CloudDone else Icons.Rounded.CloudOff
-                                )
-                            }
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        SoftOrangeButton(
-                            text = if (uiState.isTestingConnection) "Checking…" else "Refresh",
-                            icon = Icons.Rounded.Refresh,
-                            enabled = !uiState.isTestingConnection,
-                            onClick = { viewModel.refreshAccountAndStorage() },
-                            modifier = Modifier.weight(1f)
-                        )
-                        Surface(
-                            onClick = { viewModel.signOut() },
-                            shape = CircleShape,
-                            color = PhotoHubRed.copy(alpha = 0.12f),
-                            modifier = Modifier.height(46.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier.padding(horizontal = 18.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text("Sign Out", color = PhotoHubRed, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelLarge)
-                            }
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        TextButton(
-                            onClick = {
-                                accountScope.launch {
-                                    try {
-                                        PhotoHubApiClient(context, viewModel.settings).revokeAllSessions()
-                                        viewModel.signOut()
-                                    } catch (err: Exception) {
-                                        accountActionError = err.localizedMessage ?: "Could not sign out all devices"
-                                    }
+                            if (serverHost.isNotBlank()) {
+                                val isOffline = uiState.connectionStatus?.startsWith("Offline") == true
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (isOffline) Icons.Rounded.CloudOff else Icons.Rounded.Dns,
+                                        contentDescription = null,
+                                        tint = if (isOffline) PhotoHubRed else PhotoHubMint,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Text(
+                                        text = if (isOffline) "$serverHost · Offline" else serverHost,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
                             }
-                        ) {
-                            Text("Sign Out All Devices", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        TextButton(
-                            enabled = !isDeletingAccount,
-                            onClick = { showDeleteAccountConfirm = true }
-                        ) {
-                            Text("Delete Account", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = PhotoHubRed)
                         }
                     }
 
-                    settingsState.gatewayUrl?.trimEnd('/')?.takeIf { it.isNotBlank() }?.let { gw ->
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            TextButton(
-                                onClick = {
-                                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("$gw/privacy"))) }
-                                }
-                            ) {
-                                Text("Privacy Policy", style = MaterialTheme.typography.labelSmall)
-                            }
-                            TextButton(
-                                onClick = {
-                                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("$gw/terms"))) }
-                                }
-                            ) {
-                                Text("Terms of Service", style = MaterialTheme.typography.labelSmall)
-                            }
-                        }
-                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
-                    accountActionError?.let { err ->
-                        Text(err, style = MaterialTheme.typography.labelSmall, color = PhotoHubRed)
-                    }
-                }
-            }
-
-            // 2. Storage Card
-            item {
-                val storage = settingsState.serverStorage
-                SectionBlock(title = "Storage", icon = Icons.Rounded.Storage) {
+                    val storage = settingsState.serverStorage
                     if (storage != null) {
                         val tint = when {
                             storage.usageFraction >= 0.9f -> PhotoHubRed
@@ -395,490 +293,385 @@ fun SettingsScreen(viewModel: SettingsViewModel) {
                                 )
                             }
                         }
-
-                        if (storage.mastersBytes != null && storage.proxiesBytes != null) {
-                            Row(modifier = Modifier.fillMaxWidth()) {
-                                Text("Originals · Proxies", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
-                                Text(
-                                    "${Formatter.formatFileSize(context, storage.mastersBytes)} · ${Formatter.formatFileSize(context, storage.proxiesBytes)}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
-                        }
                     } else {
                         Text(
-                            text = if (uiState.isTestingConnection) "Loading…" else "Tap Refresh",
+                            text = if (uiState.isTestingConnection) "Checking storage…" else "Tap Refresh to check cloud storage",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                }
-            }
 
-            // 2b. Backup Mode Card (Optimize Storage vs Backup Only + Replay Tutorial)
-            item {
-                SectionBlock(title = "Backup Mode", icon = Icons.Rounded.VerifiedUser) {
-                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                        SegmentedButton(
-                            selected = !settingsState.isBackupOnlyMode,
-                            onClick = { viewModel.setBackupStorageMode(BackupStorageMode.OPTIMIZE_STORAGE) },
-                            shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        SoftOrangeButton(
+                            text = if (uiState.isTestingConnection) "Checking…" else "Refresh",
+                            icon = Icons.Rounded.Refresh,
+                            enabled = !uiState.isTestingConnection,
+                            onClick = { viewModel.refreshAccountAndStorage() },
+                            modifier = Modifier.weight(1f)
+                        )
+                        Surface(
+                            onClick = { viewModel.signOut() },
+                            shape = CircleShape,
+                            color = PhotoHubRed.copy(alpha = 0.12f),
+                            modifier = Modifier.height(46.dp)
                         ) {
-                            Text("Optimize Storage", style = MaterialTheme.typography.labelMedium, maxLines = 1)
-                        }
-                        SegmentedButton(
-                            selected = settingsState.isBackupOnlyMode,
-                            onClick = { viewModel.setBackupStorageMode(BackupStorageMode.BACKUP_ONLY) },
-                            shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2)
-                        ) {
-                            Text("Backup Only", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                            Box(
+                                modifier = Modifier.padding(horizontal = 18.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    "Sign Out",
+                                    color = PhotoHubRed,
+                                    fontWeight = FontWeight.Bold,
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                            }
                         }
                     }
 
                     Row(
-                        verticalAlignment = Alignment.Top,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(
-                            imageVector = if (settingsState.isBackupOnlyMode) Icons.Rounded.Lock else Icons.Rounded.AutoAwesome,
-                            contentDescription = null,
-                            tint = if (settingsState.isBackupOnlyMode) PhotoHubMint else PhotoHubOrange,
-                            modifier = Modifier
-                                .padding(top = 2.dp)
-                                .size(16.dp)
-                        )
-                        Text(
-                            text = settingsState.backupStorageMode.subtitle,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        TextButton(
+                            onClick = {
+                                accountScope.launch {
+                                    try {
+                                        PhotoHubApiClient(context, viewModel.settings).revokeAllSessions()
+                                        viewModel.signOut()
+                                    } catch (err: Exception) {
+                                        accountActionError = err.localizedMessage ?: "Could not sign out all devices"
+                                    }
+                                }
+                            }
+                        ) {
+                            Text(
+                                "Sign Out All Devices",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        TextButton(
+                            enabled = !isDeletingAccount,
+                            onClick = { showDeleteAccountConfirm = true }
+                        ) {
+                            Text(
+                                "Delete Account",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = PhotoHubRed
+                            )
+                        }
                     }
 
-                    SoftOrangeButton(
-                        text = "Replay Welcome Tutorial",
-                        icon = Icons.Rounded.PlayCircle,
-                        onClick = { showOnboardingReplay = true },
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    accountActionError?.let { err ->
+                        Text(err, style = MaterialTheme.typography.labelSmall, color = PhotoHubRed)
+                    }
                 }
             }
 
-            // 3. Auto Backup Card
+            // 2. Backup Preferences
             item {
-                SectionBlock(title = "Auto Backup", icon = Icons.Rounded.CloudUpload) {
-                    SwitchRow("Background Upload", settingsState.nightlyAutoBackupEnabled) { enabled ->
+                SectionBlock(title = "Backup Preferences", icon = Icons.Rounded.CloudUpload) {
+                    SwitchRow("Auto Backup", settingsState.nightlyAutoBackupEnabled) { enabled ->
                         viewModel.settings.setNightlyAutoBackupEnabled(enabled)
                         viewModel.bgManager.scheduleBackgroundWorkersIfEnabled()
                         if (enabled) viewModel.bgManager.triggerSilentAutoUpload(isMovingToBackground = false)
                     }
-                    if (!settingsState.isBackupOnlyMode) {
-                        SwitchRow("Silent Delete", settingsState.silentAutoDeleteOriginals) { enabled ->
-                            viewModel.setSilentAutoDeleteOriginals(enabled)
-                            if (enabled && !uiState.hasAllFilesAccess) {
-                                openAllFilesAccessSettings(context)
-                            }
-                        }
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+
+                    if (uiState.mediaPermissionLabel != "Full Access") {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = PhotoHubAmber.copy(alpha = 0.12f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text("All Files Access", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                                WarmStatChip(
-                                    text = if (uiState.hasAllFilesAccess) "Allowed" else "Needed",
-                                    tint = if (uiState.hasAllFilesAccess) PhotoHubMint else PhotoHubAmber
+                                Icon(
+                                    Icons.Rounded.Warning,
+                                    contentDescription = null,
+                                    tint = PhotoHubAmber,
+                                    modifier = Modifier.size(16.dp)
                                 )
-                                TextButton(onClick = { openAllFilesAccessSettings(context) }) {
-                                    Text(if (uiState.hasAllFilesAccess) "Manage" else "Grant")
+                                Text(
+                                    text = "Photos permission: ${uiState.mediaPermissionLabel}. Allow Full Access for seamless backup.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(
+                                    onClick = {
+                                        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                            data = Uri.fromParts("package", context.packageName, null)
+                                            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                                        }
+                                        context.startActivity(intent)
+                                    }
+                                ) {
+                                    Text("Settings", fontWeight = FontWeight.Bold)
                                 }
                             }
                         }
-                        SwitchRow("Delete Alerts", settingsState.notifyWhenBackgroundUploadFinishes) {
-                            viewModel.settings.setNotifyWhenBackgroundUploadFinishes(it)
-                        }
-                    } else {
-                        WarmStatChip(
-                            text = "Originals stay untouched on phone",
-                            tint = PhotoHubMint,
-                            icon = Icons.Rounded.VerifiedUser
-                        )
                     }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Storage Mode",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            SegmentedButton(
+                                selected = !settingsState.isBackupOnlyMode,
+                                onClick = { viewModel.setBackupStorageMode(BackupStorageMode.OPTIMIZE_STORAGE) },
+                                shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2)
+                            ) {
+                                Text("Free Up Space", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                            }
+                            SegmentedButton(
+                                selected = settingsState.isBackupOnlyMode,
+                                onClick = { viewModel.setBackupStorageMode(BackupStorageMode.BACKUP_ONLY) },
+                                shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2)
+                            ) {
+                                Text("Backup Only", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                            }
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(
+                                imageVector = if (settingsState.isBackupOnlyMode) Icons.Rounded.Lock else Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                tint = if (settingsState.isBackupOnlyMode) PhotoHubMint else PhotoHubOrange,
+                                modifier = Modifier
+                                    .padding(top = 2.dp)
+                                    .size(16.dp)
+                            )
+                            Text(
+                                text = settingsState.backupStorageMode.subtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
                     SwitchRow(
                         label = "Wi-Fi Only",
-                        checked = settingsState.wifiOnlyBackup,
-                        enabled = settingsState.nightlyAutoBackupEnabled
+                        checked = settingsState.wifiOnlyBackup
                     ) {
                         viewModel.settings.setWifiOnlyBackup(it)
                         viewModel.bgManager.scheduleBackgroundWorkersIfEnabled()
                         viewModel.bgManager.scheduleMediaContentTriggerIfEnabled(replaceExisting = true)
                     }
+
                     SwitchRow(
-                        label = "Charger Only",
-                        checked = settingsState.nightlyRequiresCharging,
-                        enabled = settingsState.nightlyAutoBackupEnabled
-                    ) {
-                        viewModel.settings.setNightlyRequiresCharging(it)
-                        viewModel.bgManager.scheduleBackgroundWorkersIfEnabled()
-                    }
-
-                    if (!settingsState.isBackupOnlyMode) {
-                        Box {
-                            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Text("Reminder", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                                TextButton(
-                                    onClick = { showHourMenu = true },
-                                    enabled = settingsState.nightlyAutoBackupEnabled
-                                ) {
-                                    Text("${settingsState.morningReminderHour}:00 AM", fontWeight = FontWeight.SemiBold)
-                                }
-                            }
-                            DropdownMenu(expanded = showHourMenu, onDismissRequest = { showHourMenu = false }) {
-                                (6..11).forEach { hr ->
-                                    DropdownMenuItem(
-                                        text = { Text("$hr:00 AM") },
-                                        onClick = {
-                                            viewModel.settings.setMorningReminderHour(hr)
-                                            showHourMenu = false
-                                        }
-                                    )
-                                }
-                            }
-                        }
-
-                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Text("Alerts", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                            val allowed = bgState.notificationPermissionLabel == "Allowed"
-                            WarmStatChip(
-                                text = if (allowed) "Allowed" else "Off",
-                                tint = if (allowed) PhotoHubMint else PhotoHubAmber
-                            )
-                        }
-
-                        if (bgState.stagedItems.isNotEmpty()) {
-                            val sz = Formatter.formatFileSize(context, bgState.stagedSavedBytes)
-                            WarmStatChip(
-                                text = "${bgState.stagedItems.size} ready · ~$sz",
-                                tint = PhotoHubOrange,
-                                icon = Icons.Rounded.DeleteOutline
-                            )
-                        }
-                    }
-
-                    if (bgState.lastRunSummary.isNotBlank()) {
-                        Text(
-                            bgState.lastRunSummary,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            }
-
-            // 4. Proxy Card
-            item {
-                SectionBlock(title = "Proxy", icon = Icons.Rounded.AutoAwesome) {
-                    SwitchRow("Auto Scan", settingsState.autoCompressOnOpen) {
-                        viewModel.settings.setAutoCompressOnOpen(it)
-                    }
-                    if (!settingsState.isBackupOnlyMode) {
-                        SwitchRow("Keep Proxy", settingsState.keepLocalProxyInPhotos) {
-                            viewModel.settings.setKeepLocalProxyInPhotos(it)
-                        }
-                    }
-
-                    Box {
-                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Text("Format", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                            TextButton(onClick = { showFormatMenu = true }) {
-                                Text(settingsState.proxyFormat.displayName, fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-                        DropdownMenu(expanded = showFormatMenu, onDismissRequest = { showFormatMenu = false }) {
-                            ProxyFormat.entries.forEach { fmt ->
-                                DropdownMenuItem(
-                                    text = { Text(fmt.displayName) },
-                                    onClick = {
-                                        viewModel.settings.setProxyFormat(fmt)
-                                        showFormatMenu = false
-                                    }
-                                )
+                        label = "Upload Progress Notifications",
+                        checked = settingsState.notifyWhenBackgroundUploadFinishes
+                    ) { enabled ->
+                        viewModel.settings.setNotifyWhenBackgroundUploadFinishes(enabled)
+                        if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            val granted = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.POST_NOTIFICATIONS
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (!granted) {
+                                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                             }
                         }
                     }
 
-                    val resPreset = ProxyResolutionPreset.fromStoredPixels(settingsState.proxyMaxPixelSize)
-                    val detailPreset = ProxyDetailPreset.fromStoredQuality(settingsState.proxyQuality)
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
-                    Box {
-                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Text("Size", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                            TextButton(onClick = { showResMenu = true }) {
-                                Text(resPreset.title, fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-                        DropdownMenu(expanded = showResMenu, onDismissRequest = { showResMenu = false }) {
-                            ProxyResolutionPreset.entries.forEach { preset ->
-                                DropdownMenuItem(
-                                    text = { Text(preset.title) },
-                                    onClick = {
-                                        viewModel.settings.setProxyMaxPixelSize(preset.maxPixelSize)
-                                        showResMenu = false
-                                    }
-                                )
-                            }
-                        }
-                    }
-
-                    Box {
-                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Text("Quality", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                            TextButton(onClick = { showDetailMenu = true }) {
-                                Text(detailPreset.title, fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-                        DropdownMenu(expanded = showDetailMenu, onDismissRequest = { showDetailMenu = false }) {
-                            ProxyDetailPreset.entries.forEach { detail ->
-                                DropdownMenuItem(
-                                    text = { Text(detail.title) },
-                                    onClick = {
-                                        viewModel.settings.setProxyQuality(detail.qualityValue)
-                                        showDetailMenu = false
-                                    }
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 5. Restore Originals Card
-            item {
-                SectionBlock(title = "Restore Originals", icon = Icons.Rounded.CloudDownload) {
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("Status", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                        when {
-                            uiState.isLoadingRestoreSummary && !uiState.hasLoadedRestoreSummary -> {
-                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                            }
-                            uiState.restoreLibraryTotalCount > 0 && uiState.restoreLibraryUnrestoredCount > 0 -> {
-                                val sizeStr = Formatter.formatFileSize(context, uiState.restoreLibraryUnrestoredBytes)
-                                WarmStatChip(
-                                    text = "${uiState.restoreLibraryUnrestoredCount} · ~$sizeStr",
-                                    tint = PhotoHubOrange
-                                )
-                            }
-                            uiState.restoreLibraryTotalCount > 0 -> {
-                                WarmStatChip(
-                                    text = "All ${uiState.restoreLibraryTotalCount}",
-                                    tint = PhotoHubMint,
-                                    icon = Icons.Rounded.Verified
-                                )
-                            }
-                            else -> {
-                                Text("0 items", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        }
-                    }
-
-                    uiState.deviceAvailableBytes?.let { phoneFree ->
-                        val lowSpace = uiState.restoreLibraryUnrestoredBytes > 0L &&
-                            phoneFree < uiState.restoreLibraryUnrestoredBytes + com.photohub.compressor.viewmodel.DeviceStorageHelper.MINIMUM_HEADROOM_BYTES
-                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Text("Phone Free", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                            WarmStatChip(
-                                text = Formatter.formatFileSize(context, phoneFree),
-                                tint = if (lowSpace) PhotoHubRed else PhotoHubMint,
-                                icon = if (lowSpace) Icons.Rounded.Warning else Icons.Rounded.PhoneAndroid
-                            )
-                        }
-                    }
-
-                    if (uiState.isBatchRestoringOriginals) {
-                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            SunnyMascot(mood = MascotMood.UPLOADING, size = 44.dp)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    "${uiState.restoreOriginalsCompleted}/${uiState.restoreOriginalsTotal}",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = PhotoHubOrange
-                                )
-                                if (uiState.restoreOriginalsCurrentName.isNotBlank()) {
-                                    Text(
-                                        uiState.restoreOriginalsCurrentName,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-                            TextButton(onClick = { viewModel.stopRestoreOriginals() }) {
-                                Text("Stop", color = PhotoHubRed, fontWeight = FontWeight.Bold)
-                            }
-                        }
-                    } else {
-                        GradientPrimaryButton(
-                            text = "Restore All to Gallery",
-                            icon = Icons.Rounded.CloudDownload,
-                            enabled = settingsState.normalizedBaseUrl != null && settingsState.isSignedIn,
-                            loading = uiState.isLoadingRestoreSummary,
-                            onClick = { viewModel.requestRestoreAllOriginals() },
-                            modifier = Modifier.fillMaxWidth()
-                        )
-
-                        uiState.restoreOriginalsMessage?.let { msg ->
-                            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Text(msg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
-                                IconButton(onClick = { viewModel.dismissRestoreOriginalsMessage() }, modifier = Modifier.size(24.dp)) {
-                                    Icon(Icons.Rounded.Close, null, modifier = Modifier.size(14.dp))
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 6. Local Cache Card
-            item {
-                SectionBlock(title = "Local Cache", icon = Icons.Rounded.FolderCopy) {
-                    SwitchRow("Save to Gallery", settingsState.autoSaveProxiesToPhotosApp) {
-                        viewModel.settings.setAutoSaveProxiesToPhotosApp(it)
-                    }
-                    SwitchRow("App Cache", settingsState.autoDownloadLocalProxies) {
-                        viewModel.settings.setAutoDownloadLocalProxies(it)
-                    }
-                    SwitchRow(
-                        label = "Cache Videos",
-                        checked = settingsState.autoDownloadLocalVideos,
-                        enabled = settingsState.autoDownloadLocalProxies || settingsState.autoSaveProxiesToPhotosApp
-                    ) {
-                        viewModel.settings.setAutoDownloadLocalVideos(it)
-                    }
-
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("Cache Size", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                        Text(
-                            Formatter.formatFileSize(context, uiState.localProxyCacheBytes),
-                            style = MaterialTheme.typography.titleSmall,
-                            color = PhotoHubOrange,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-
-                    if (syncState.isSyncing) {
-                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                "${syncState.completedCount}/${syncState.totalCount}",
-                                style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier.weight(1f)
-                            )
-                            TextButton(onClick = { viewModel.syncManager.cancel() }) {
-                                Text("Stop", color = PhotoHubRed)
-                            }
-                        }
-                    } else {
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                            SoftOrangeButton(
-                                text = "Sync Proxies",
-                                icon = Icons.Rounded.Download,
-                                enabled = settingsState.normalizedBaseUrl != null,
-                                onClick = { viewModel.downloadAllMissingToPhotos() },
-                                modifier = Modifier.weight(1f)
-                            )
-                            Surface(
-                                onClick = { viewModel.clearLocalProxyCache() },
-                                enabled = uiState.localProxyCacheBytes > 0L,
-                                shape = CircleShape,
-                                color = PhotoHubRed.copy(alpha = if (uiState.localProxyCacheBytes > 0L) 0.12f else 0.05f),
-                                modifier = Modifier.height(46.dp)
-                            ) {
-                                Box(modifier = Modifier.padding(horizontal = 18.dp), contentAlignment = Alignment.Center) {
-                                    Text(
-                                        "Clear",
-                                        color = if (uiState.localProxyCacheBytes > 0L) PhotoHubRed else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        fontWeight = FontWeight.Bold,
-                                        style = MaterialTheme.typography.labelLarge
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 7. Photos Access & Collapsible Advanced Diagnostics Card
-            item {
-                SectionBlock(title = "Photos Access", icon = Icons.Rounded.PhotoLibrary) {
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("Permission", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                        WarmStatChip(
-                            text = uiState.mediaPermissionLabel,
-                            tint = if (uiState.mediaPermissionLabel == "Full Access") PhotoHubMint else PhotoHubAmber
-                        )
-                    }
-
-                    SoftOrangeButton(
-                        text = "App Settings",
-                        icon = Icons.Rounded.Settings,
-                        onClick = {
-                            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                data = Uri.fromParts("package", context.packageName, null)
-                                flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                            }
-                            context.startActivity(intent)
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            }
-
-            item {
-                SectionBlock(title = "Advanced & Diagnostics", icon = Icons.Rounded.Build) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            "Diagnostic Tools",
-                            modifier = Modifier.weight(1f),
+                            text = "Advanced Compression",
                             style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f)
                         )
-                        TextButton(onClick = { showDiagnostics = !showDiagnostics }) {
-                            Text(if (showDiagnostics) "Hide" else "Show")
+                        TextButton(onClick = { showAdvancedCompression = !showAdvancedCompression }) {
+                            Text(if (showAdvancedCompression) "Hide" else "Show")
                             Spacer(modifier = Modifier.width(4.dp))
                             Icon(
-                                imageVector = if (showDiagnostics) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                imageVector = if (showAdvancedCompression) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
                                 contentDescription = null,
                                 modifier = Modifier.size(18.dp)
                             )
                         }
                     }
 
-                    if (showDiagnostics) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                            SoftOrangeButton(
-                                text = "Test Alert (5s)",
-                                icon = Icons.Rounded.NotificationsActive,
-                                onClick = { viewModel.bgManager.sendTestMorningAlert() },
-                                modifier = Modifier.weight(1f)
+                    AnimatedVisibility(visible = showAdvancedCompression) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Box {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("Format", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                                    TextButton(onClick = { showFormatMenu = true }) {
+                                        Text(settingsState.proxyFormat.displayName, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                                DropdownMenu(expanded = showFormatMenu, onDismissRequest = { showFormatMenu = false }) {
+                                    ProxyFormat.entries.forEach { fmt ->
+                                        DropdownMenuItem(
+                                            text = { Text(fmt.displayName) },
+                                            onClick = {
+                                                viewModel.settings.setProxyFormat(fmt)
+                                                showFormatMenu = false
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+
+                            val resPreset = ProxyResolutionPreset.fromStoredPixels(settingsState.proxyMaxPixelSize)
+                            val detailPreset = ProxyDetailPreset.fromStoredQuality(settingsState.proxyQuality)
+
+                            Box {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("Resolution", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                                    TextButton(onClick = { showResMenu = true }) {
+                                        Text(resPreset.title, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                                DropdownMenu(expanded = showResMenu, onDismissRequest = { showResMenu = false }) {
+                                    ProxyResolutionPreset.entries.forEach { preset ->
+                                        DropdownMenuItem(
+                                            text = { Text(preset.title) },
+                                            onClick = {
+                                                viewModel.settings.setProxyMaxPixelSize(preset.maxPixelSize)
+                                                showResMenu = false
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+
+                            Box {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("Quality", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                                    TextButton(onClick = { showDetailMenu = true }) {
+                                        Text(detailPreset.title, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                                DropdownMenu(expanded = showDetailMenu, onDismissRequest = { showDetailMenu = false }) {
+                                    ProxyDetailPreset.entries.forEach { detail ->
+                                        DropdownMenuItem(
+                                            text = { Text(detail.title) },
+                                            onClick = {
+                                                viewModel.settings.setProxyQuality(detail.qualityValue)
+                                                showDetailMenu = false
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. App Storage & About
+            item {
+                SectionBlock(title = "App Storage & About", icon = Icons.Rounded.FolderCopy) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "App Cache",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold
                             )
-                            SoftOrangeButton(
-                                text = if (uiState.isTestingDelete) "Testing…" else "Test Trash",
-                                enabled = !uiState.isTestingDelete,
-                                onClick = { viewModel.runDeleteDiagnostic() },
-                                modifier = Modifier.weight(1f)
+                            Text(
+                                text = "Auto-managed temporary preview & video cache",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
+                        Text(
+                            text = Formatter.formatFileSize(context, uiState.localProxyCacheBytes),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = PhotoHubOrange,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
 
-                        uiState.deleteDiagResult?.let { msg ->
-                            Text(msg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Surface(
+                        onClick = { showClearCacheConfirm = true },
+                        enabled = uiState.localProxyCacheBytes > 0L,
+                        shape = CircleShape,
+                        color = PhotoHubRed.copy(alpha = if (uiState.localProxyCacheBytes > 0L) 0.12f else 0.05f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(44.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = "Clear Cache",
+                                color = if (uiState.localProxyCacheBytes > 0L) PhotoHubRed else MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Version", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    settingsState.gatewayUrl?.trimEnd('/')?.takeIf { it.isNotBlank() }?.let { gw ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            TextButton(
+                                onClick = {
+                                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("$gw/privacy"))) }
+                                }
+                            ) {
+                                Text("Privacy Policy", style = MaterialTheme.typography.labelSmall)
+                            }
+                            TextButton(
+                                onClick = {
+                                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("$gw/terms"))) }
+                                }
+                            ) {
+                                Text("Terms of Service", style = MaterialTheme.typography.labelSmall)
+                            }
                         }
                     }
                 }
@@ -930,26 +723,4 @@ private fun SwitchRow(
         )
         Switch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
     }
-}
-
-private fun openAllFilesAccessSettings(context: android.content.Context) {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        val pkgIntent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
-            data = Uri.fromParts("package", context.packageName, null)
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK
-        }
-        val openedPkg = runCatching { context.startActivity(pkgIntent) }.isSuccess
-        if (openedPkg) return
-
-        val allIntent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK
-        }
-        val openedAll = runCatching { context.startActivity(allIntent) }.isSuccess
-        if (openedAll) return
-    }
-    val detailsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-        data = Uri.fromParts("package", context.packageName, null)
-        flags = Intent.FLAG_ACTIVITY_NEW_TASK
-    }
-    runCatching { context.startActivity(detailsIntent) }
 }

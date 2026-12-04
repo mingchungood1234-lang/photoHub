@@ -9,14 +9,14 @@ enum BackupStorageMode: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .optimizeStorage: return "Optimize Phone Storage"
+        case .optimizeStorage: return "Free Up Phone Space"
         case .backupOnly: return "Backup Only"
         }
     }
 
     var shortTitle: String {
         switch self {
-        case .optimizeStorage: return "Optimize Storage"
+        case .optimizeStorage: return "Free Up Space"
         case .backupOnly: return "Backup Only"
         }
     }
@@ -24,9 +24,9 @@ enum BackupStorageMode: String, CaseIterable, Identifiable, Sendable {
     var subtitle: String {
         switch self {
         case .optimizeStorage:
-            return "Back up full-res originals & keep lightweight previews on phone to save up to 90% space."
+            return "Saves a tiny compressed proxy to Apple Photos so originals can be deleted to free space."
         case .backupOnly:
-            return "Back up full-res photos & videos safely to cloud without deleting or modifying phone media."
+            return "Backs up originals to your server and keeps them untouched in Apple Photos."
         }
     }
 }
@@ -220,22 +220,15 @@ final class AppSettings: ObservableObject {
 
     @AppStorage("backupStorageMode") var backupStorageModeRaw: String = BackupStorageMode.optimizeStorage.rawValue
     @AppStorage("hasCompletedOnboarding") var hasCompletedOnboarding: Bool = false
-    @AppStorage("uploadMode") var uploadModeRaw: String = UploadMode.directVPS.rawValue
     @AppStorage("serverS3Enabled") var serverS3Enabled: Bool = false
+    @AppStorage("userPlan") var userPlan: String = "free"
     @AppStorage("proxyFormat") var proxyFormatRaw: String = ProxyFormat.heic.rawValue
     @AppStorage("proxyMaxPixelSize") var proxyMaxPixelSize: Int = 0 // 0 = Auto for all resolutions
     @AppStorage("proxyQuality") var proxyQuality: Double = 0.72
-    @AppStorage("minimumOriginalSizeKB") var minimumOriginalSizeKB: Int = 500
     @AppStorage("keepLocalProxyInPhotos") var keepLocalProxyInPhotos: Bool = true
-    @AppStorage("autoCompressOnOpen") var autoCompressOnOpen: Bool = false
-    @AppStorage("autoDownloadLocalProxies") var autoDownloadLocalProxies: Bool = false
-    @AppStorage("autoDownloadLocalVideos") var autoDownloadLocalVideos: Bool = false
-    @AppStorage("autoSaveProxiesToPhotosApp") var autoSaveProxiesToPhotosApp: Bool = false
     @AppStorage("nightlyAutoBackupEnabled") var nightlyAutoBackupEnabled: Bool = true
-    @AppStorage("nightlyRequiresCharging") var nightlyRequiresCharging: Bool = false
     @AppStorage("wifiOnlyBackup") var wifiOnlyBackup: Bool = false
     @AppStorage("notifyWhenBackgroundUploadFinishes") var notifyWhenBackgroundUploadFinishes: Bool = true
-    @AppStorage("morningReminderHour") var morningReminderHour: Int = 8
     @AppStorage("candidateSortMode") var candidateSortModeRaw: String = CandidateSortMode.largestVideosFirst.rawValue
     @AppStorage("cachedServerProxiedCount") var cachedServerProxiedCount: Int = 0
 
@@ -287,6 +280,7 @@ final class AppSettings: ObservableObject {
     @MainActor
     func applyBackupStorageMode(_ mode: BackupStorageMode) {
         backupStorageMode = mode
+        keepLocalProxyInPhotos = (mode == .optimizeStorage)
         if mode == .backupOnly {
             BackgroundBackupManager.shared.clearAllStagedItems()
         }
@@ -295,22 +289,11 @@ final class AppSettings: ObservableObject {
     @MainActor
     func completeOnboarding(with mode: BackupStorageMode) {
         applyBackupStorageMode(mode)
-        if mode == .optimizeStorage {
-            keepLocalProxyInPhotos = true
-        }
         hasCompletedOnboarding = true
     }
 
-    var allowSelfSignedHTTPS: Bool {
-        false
-    }
-
     var uploadMode: UploadMode {
-        get { serverS3Enabled ? .s3Presigned : .directVPS }
-        set {
-            serverS3Enabled = (newValue == .s3Presigned)
-            uploadModeRaw = newValue.rawValue
-        }
+        serverS3Enabled ? .s3Presigned : .directVPS
     }
 
     var effectiveSpaceSavedBytes: Int64 {
@@ -339,13 +322,26 @@ final class AppSettings: ObservableObject {
     }
 
     @MainActor
-    func applyServerCapabilities(storage: ServerStorageInfo?, s3Enabled: Bool?) {
+    func applyServerCapabilities(storage: ServerStorageInfo?, s3Enabled: Bool?, plan: String? = nil) {
         if let storage {
             applyServerStorage(storage)
         }
         if let s3Enabled {
             serverS3Enabled = s3Enabled
-            uploadModeRaw = (s3Enabled ? UploadMode.s3Presigned : UploadMode.directVPS).rawValue
+        }
+        if let plan, !plan.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            userPlan = plan.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+    }
+
+    var planDisplayName: String {
+        switch userPlan.lowercased() {
+        case "plus": return "Plus"
+        case "pro": return "Pro"
+        case "ultra": return "Ultra"
+        case "payg": return "Pay-As-You-Go"
+        case "custom", "unlimited": return "Custom"
+        default: return "Free"
         }
     }
 
@@ -465,6 +461,7 @@ final class AppSettings: ObservableObject {
         userName = ""
         userFolder = ""
         serverStorage = nil
+        userPlan = "free"
         cachedServerSpaceSavedBytes = 0
         cachedServerProxiedCount = 0
     }

@@ -3,6 +3,7 @@ package com.photohub.compressor.sync
 import android.content.Context
 import com.photohub.compressor.data.AppSettings
 import com.photohub.compressor.data.ServerPhoto
+import com.photohub.compressor.data.ServerStorageInfo
 import com.photohub.compressor.media.MediaLibraryService
 import com.photohub.compressor.media.OrderedCommitGate
 import com.photohub.compressor.media.PhotoBackupPipeline
@@ -48,6 +49,35 @@ class LocalProxySyncManager private constructor(context: Context) {
     val serverSyncCompleted: SharedFlow<Unit> = _serverSyncCompleted.asSharedFlow()
 
     private var activeJob: Job? = null
+    private val _needsCloudRefresh = MutableStateFlow(false)
+    val needsCloudRefresh: StateFlow<Boolean> = _needsCloudRefresh.asStateFlow()
+
+    /**
+     * Optimistically upserts a confirmed uploaded photo into the local Cloud cache
+     * without firing a per-file `GET /api/photos` request, and marks `needsCloudRefresh = true`
+     * so opening the Cloud tab reconciles once silently.
+     */
+    fun ingestConfirmedUpload(
+        photo: ServerPhoto,
+        storage: ServerStorageInfo? = null,
+        baseUrl: String? = null,
+        scopeKey: String? = null
+    ) {
+        val cur = settings.current
+        store.upsertPhoto(
+            photo = photo,
+            baseUrl = baseUrl ?: cur.normalizedBaseUrl,
+            scopeKey = scopeKey ?: cur.apiKeyCacheScope
+        )
+        if (storage != null) {
+            settings.updateServerStorage(storage)
+        }
+        _needsCloudRefresh.value = true
+    }
+
+    fun clearNeedsCloudRefresh() {
+        _needsCloudRefresh.value = false
+    }
 
     fun cancel() {
         activeJob?.cancel()
@@ -57,10 +87,7 @@ class LocalProxySyncManager private constructor(context: Context) {
 
     fun syncFromServerOnLaunch() {
         val cur = settings.current
-        if (!cur.isSignedIn ||
-            (!cur.autoDownloadLocalProxies && !cur.autoSaveProxiesToPhotosApp) ||
-            cur.normalizedBaseUrl == null
-        ) {
+        if (!cur.isSignedIn || cur.normalizedBaseUrl == null) {
             return
         }
 
@@ -79,11 +106,12 @@ class LocalProxySyncManager private constructor(context: Context) {
                 prefetchMissingProxies(
                     photos = fetched,
                     client = client,
-                    cachePreviewsLocally = cur.autoDownloadLocalProxies,
-                    cacheVideosLocally = cur.autoDownloadLocalProxies && cur.autoDownloadLocalVideos,
-                    saveToPhotosApp = cur.autoSaveProxiesToPhotosApp,
+                    cachePreviewsLocally = false,
+                    cacheVideosLocally = false,
+                    saveToPhotosApp = false,
                     forceAllMissingInPhotos = false
                 )
+                repairMisdatedLocalProxies(fetched)
             } catch (_: Exception) {
                 // Silent on launch; errors surface on Server tab
             }
@@ -91,23 +119,59 @@ class LocalProxySyncManager private constructor(context: Context) {
     }
 
     fun startPrefetchIfNeeded(photos: List<ServerPhoto>) {
-        val cur = settings.current
-        if (!cur.autoDownloadLocalProxies && !cur.autoSaveProxiesToPhotosApp) {
-            cancel()
+        cancel()
+    }
+
+    /**
+     * One-time idempotent repair pass that updates `MediaStore.MediaColumns.DATE_TAKEN` on
+     * app-owned local proxy URIs whose capture timestamp differs from the server's authoritative
+     * `createdAt` by more than 60 seconds.
+     */
+    private fun repairMisdatedLocalProxies(serverPhotos: List<ServerPhoto>) {
+        val prefs = appContext.getSharedPreferences("photohub_app_settings", Context.MODE_PRIVATE)
+        val repairKey = "photohub_proxy_date_repair_v1"
+        if (prefs.getBoolean(repairKey, false) || serverPhotos.isEmpty()) return
+
+        val serverMsByHash = HashMap<String, Long>(serverPhotos.size)
+        for (p in serverPhotos) {
+            val ms = p.parsedCreationDateMs ?: continue
+            if (ms > 0L) serverMsByHash[p.hash.lowercase()] = ms
+        }
+        if (serverMsByHash.isEmpty()) return
+
+        val trackedProxies = tracker.allTrackedProxyAssetToMaster()
+        if (trackedProxies.isEmpty()) {
+            prefs.edit().putBoolean(repairKey, true).apply()
             return
         }
-        activeJob?.cancel()
-        activeJob = scope.launch {
-            val client = PhotoHubApiClient(appContext, settings)
-            prefetchMissingProxies(
-                photos = photos,
-                client = client,
-                cachePreviewsLocally = cur.autoDownloadLocalProxies,
-                cacheVideosLocally = cur.autoDownloadLocalProxies && cur.autoDownloadLocalVideos,
-                saveToPhotosApp = cur.autoSaveProxiesToPhotosApp,
-                forceAllMissingInPhotos = false
-            )
+
+        val resolver = appContext.contentResolver
+        for ((uriStr, masterHash) in trackedProxies) {
+            val targetMs = serverMsByHash[masterHash.lowercase()] ?: continue
+            val uri = runCatching { android.net.Uri.parse(uriStr) }.getOrNull() ?: continue
+            runCatching {
+                var currentTaken = 0L
+                resolver.query(
+                    uri,
+                    arrayOf(android.provider.MediaStore.MediaColumns.DATE_TAKEN),
+                    null,
+                    null,
+                    null
+                )?.use { c ->
+                    if (c.moveToFirst()) {
+                        currentTaken = c.getLong(0)
+                    }
+                }
+                if (currentTaken <= 0L || kotlin.math.abs(currentTaken - targetMs) > 60_000L) {
+                    val cv = android.content.ContentValues().apply {
+                        put(android.provider.MediaStore.MediaColumns.DATE_TAKEN, targetMs)
+                        put(android.provider.MediaStore.MediaColumns.DATE_MODIFIED, targetMs / 1000L)
+                    }
+                    resolver.update(uri, cv, null, null)
+                }
+            }
         }
+        prefs.edit().putBoolean(repairKey, true).apply()
     }
 
     fun downloadAllMissingToPhotos(knownPhotos: List<ServerPhoto> = emptyList()) {
@@ -144,8 +208,8 @@ class LocalProxySyncManager private constructor(context: Context) {
             prefetchMissingProxies(
                 photos = targetPhotos,
                 client = client,
-                cachePreviewsLocally = cur.autoDownloadLocalProxies,
-                cacheVideosLocally = cur.autoDownloadLocalProxies && cur.autoDownloadLocalVideos,
+                cachePreviewsLocally = false,
+                cacheVideosLocally = false,
                 saveToPhotosApp = true,
                 forceAllMissingInPhotos = true
             )

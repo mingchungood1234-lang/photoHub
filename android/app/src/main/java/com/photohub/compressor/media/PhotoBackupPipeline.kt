@@ -402,8 +402,8 @@ object PhotoBackupPipeline {
                     } ?: nowIso
                     val posterBytes = previewFileForServer?.takeIf { it.exists() }?.length()
 
-                    store.upsertPhoto(
-                        ServerPhoto(
+                    com.photohub.compressor.sync.LocalProxySyncManager.getInstance(context).ingestConfirmedUpload(
+                        photo = ServerPhoto(
                             hash = master.sha256,
                             originalName = master.filename,
                             size = master.sizeBytes,

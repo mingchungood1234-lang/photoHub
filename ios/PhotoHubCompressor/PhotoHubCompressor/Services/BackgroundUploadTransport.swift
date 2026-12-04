@@ -23,6 +23,7 @@ struct PendingBackgroundUploadJob: Codable, Sendable {
     let creationDate: Date?
     let stagedFilePath: String
     let isVideo: Bool
+    let isFavorite: Bool
     let proxyFormatRaw: String
     let proxyMaxPixelSize: Int
     let proxyQuality: Double
@@ -43,6 +44,7 @@ struct PendingBackgroundUploadJob: Codable, Sendable {
         creationDate: Date?,
         stagedFilePath: String,
         isVideo: Bool,
+        isFavorite: Bool = false,
         proxyFormatRaw: String,
         proxyMaxPixelSize: Int,
         proxyQuality: Double,
@@ -62,6 +64,7 @@ struct PendingBackgroundUploadJob: Codable, Sendable {
         self.creationDate = creationDate
         self.stagedFilePath = stagedFilePath
         self.isVideo = isVideo
+        self.isFavorite = isFavorite
         self.proxyFormatRaw = proxyFormatRaw
         self.proxyMaxPixelSize = proxyMaxPixelSize
         self.proxyQuality = proxyQuality
@@ -84,6 +87,7 @@ struct PendingBackgroundUploadJob: Codable, Sendable {
         creationDate = try c.decodeIfPresent(Date.self, forKey: .creationDate)
         stagedFilePath = try c.decode(String.self, forKey: .stagedFilePath)
         isVideo = try c.decode(Bool.self, forKey: .isVideo)
+        isFavorite = try c.decodeIfPresent(Bool.self, forKey: .isFavorite) ?? false
         proxyFormatRaw = try c.decode(String.self, forKey: .proxyFormatRaw)
         proxyMaxPixelSize = try c.decode(Int.self, forKey: .proxyMaxPixelSize)
         proxyQuality = try c.decode(Double.self, forKey: .proxyQuality)
@@ -125,7 +129,7 @@ struct BackgroundUploadConfig: Sendable {
         self.backupOnly = isBackupOnly
         self.cacheScopeKey = settings.apiKey
         self.notifyOnComplete = settings.notifyWhenBackgroundUploadFinishes
-        self.morningHour = settings.morningReminderHour
+        self.morningHour = 8
         self.wifiOnlyBackup = settings.wifiOnlyBackup
     }
 }
@@ -376,6 +380,7 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
                 creationDate: candidate.creationDate,
                 stagedFilePath: master.fileURL.path,
                 isVideo: candidate.mediaType == .video,
+                isFavorite: candidate.isFavorite,
                 proxyFormatRaw: config.proxyFormatRaw,
                 proxyMaxPixelSize: config.proxyMaxPixelSize,
                 proxyQuality: config.proxyQuality,
@@ -446,6 +451,13 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
             request.setValue("strict", forHTTPHeaderField: "X-Verify-Checksum")
             if let creationDate = candidate.creationDate {
                 request.setValue(isoFormatter.string(from: creationDate), forHTTPHeaderField: "X-Photo-Date")
+                let utcFmt = ISO8601DateFormatter()
+                utcFmt.timeZone = TimeZone(secondsFromGMT: 0)
+                utcFmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+                request.setValue(utcFmt.string(from: creationDate), forHTTPHeaderField: "X-Photo-Created-At")
+            }
+            if candidate.isFavorite {
+                request.setValue("1", forHTTPHeaderField: "X-Photo-Favorite")
             }
 
             let persistedJob = PendingBackgroundUploadJob(
@@ -458,6 +470,7 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
                 creationDate: job.creationDate,
                 stagedFilePath: stagedURL.path,
                 isVideo: job.isVideo,
+                isFavorite: job.isFavorite,
                 proxyFormatRaw: job.proxyFormatRaw,
                 proxyMaxPixelSize: job.proxyMaxPixelSize,
                 proxyQuality: job.proxyQuality,
@@ -726,6 +739,32 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
 
         // Upload is already SHA-256 verified on the server; record immediately even if proxy work fails/times out.
         tracker.markUploadedOriginal(assetId: job.assetId, masterHash: job.masterSha256)
+        tracker.recordSyncedAppleFavorite(masterHash: job.masterSha256, isFavorite: job.isFavorite)
+        let bgIso = ISO8601DateFormatter()
+        let bgNow = bgIso.string(from: Date())
+        let bgPhotoDate = job.creationDate.map { bgIso.string(from: $0) } ?? bgNow
+        LocalProxySyncManager.shared.ingestConfirmedUpload(
+            photo: ServerPhoto(
+                hash: job.masterSha256,
+                originalName: job.filename,
+                size: job.masterBytes,
+                photoDate: bgPhotoDate,
+                takenAt: bgPhotoDate,
+                uploadedAt: bgNow,
+                savedPath: job.filename,
+                hasProxy: false,
+                hasPreview: false,
+                proxyHash: nil,
+                proxySize: nil,
+                hasVideoProxy: false,
+                videoProxySize: nil,
+                keepOriginalOnDevice: isBackupOnlyMode,
+                isFavorite: job.isFavorite
+            ),
+            settings: settings,
+            baseURL: URL(string: job.serverBaseURLString),
+            apiKey: job.cacheScopeKey
+        )
 
         var proxyBytes: Int64 = 0
         var generatedProxy: GeneratedProxy?

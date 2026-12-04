@@ -86,6 +86,7 @@ final class BackgroundBackupManager: NSObject, ObservableObject, UNUserNotificat
     private var activeRestorePauseCount: Int = 0
     private var recentFailureCooldownUntil: [String: Date] = [:]
     private var debouncedSilentTask: Task<Void, Never>?
+    private var debouncedFavoriteSyncTask: Task<Void, Never>?
     private var pathMonitor: NWPathMonitor?
     private var lastNetworkSatisfied: Bool = true
     private var lastNetworkIsWifi: Bool = true
@@ -232,6 +233,26 @@ final class BackgroundBackupManager: NSObject, ObservableObject, UNUserNotificat
         Task { @MainActor [weak self] in
             guard let self, !self.isPausedForRestore else { return }
             self.scheduleDebouncedSilentCheck(delayNanoseconds: 2_500_000_000)
+            self.scheduleDebouncedFavoriteSync(delayNanoseconds: 2_000_000_000)
+        }
+    }
+
+    private func scheduleDebouncedFavoriteSync(delayNanoseconds: UInt64) {
+        guard !isPausedForRestore,
+              let settings = settingsRef,
+              settings.isSignedIn,
+              settings.normalizedBaseURL != nil else {
+            return
+        }
+        debouncedFavoriteSyncTask?.cancel()
+        debouncedFavoriteSyncTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delayNanoseconds)
+            guard !Task.isCancelled,
+                  let self,
+                  let currentSettings = self.settingsRef else {
+                return
+            }
+            LocalProxySyncManager.shared.syncAppleFavoritesToServer(settings: currentSettings)
         }
     }
 
@@ -312,7 +333,7 @@ final class BackgroundBackupManager: NSObject, ObservableObject, UNUserNotificat
 
         let processingReq = BGProcessingTaskRequest(identifier: Self.taskIdentifier)
         processingReq.requiresNetworkConnectivity = true
-        processingReq.requiresExternalPower = settings.nightlyRequiresCharging
+        processingReq.requiresExternalPower = false
         processingReq.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
 
         let refreshReq = BGAppRefreshTaskRequest(identifier: Self.refreshTaskIdentifier)
@@ -597,7 +618,7 @@ final class BackgroundBackupManager: NSObject, ObservableObject, UNUserNotificat
         let backupOnly = settings.isBackupOnlyMode
         let keepLocal = !backupOnly && settings.keepLocalProxyInPhotos
         let cacheScope = settings.apiKey
-        let morningHour = settings.morningReminderHour
+        let morningHour = 8
         let notifyOnFinish = settings.notifyWhenBackgroundUploadFinishes
         let existingStagedIds = Set(stagedItems.map { $0.id })
         let now = Date()
@@ -869,7 +890,7 @@ final class BackgroundBackupManager: NSObject, ObservableObject, UNUserNotificat
         let backupOnly = settings.isBackupOnlyMode
         let keepLocal = !backupOnly && settings.keepLocalProxyInPhotos
         let cacheScope = settings.apiKey
-        let morningHour = settings.morningReminderHour
+        let morningHour = 8
         let notifyImmediate = settings.notifyWhenBackgroundUploadFinishes
         let existingStagedIds = Set(stagedItems.map { $0.id })
         let activeBgIds = BackgroundUploadTransport.shared.activeAssetIds()

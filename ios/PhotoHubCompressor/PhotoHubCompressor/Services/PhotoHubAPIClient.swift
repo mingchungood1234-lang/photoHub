@@ -66,6 +66,7 @@ struct WhoAmIResponse: Decodable {
     let nodeId: String?
     let indexedPhotos: Int
     let s3Enabled: Bool?
+    let plan: String?
     let storage: ServerStorageInfo?
 }
 
@@ -91,6 +92,10 @@ struct ServerPhoto: Codable, Identifiable, Hashable, Sendable {
     var gpsLat: Double? = nil
     var gpsLng: Double? = nil
     var locationLabel: String? = nil
+    var albumIds: [String]? = nil
+    var hasOriginal: Bool? = nil
+    var isProxiedOnDevice: Bool? = nil
+    var createdAt: String? = nil
 
     var id: String { hash }
 
@@ -141,16 +146,16 @@ struct ServerPhoto: Codable, Identifiable, Hashable, Sendable {
         return Self.parseLocalNoonDate(fromYmd: key)
     }
 
-    /// Timestamp used for intra-day chronological sorting (`takenAt` -> `uploadedAt` -> `canonicalLocalDayDate`).
+    /// Timestamp used for intra-day chronological sorting (`createdAt` -> `takenAt` -> `uploadedAt` -> `canonicalLocalDayDate`).
     var intraDaySortDate: Date? {
-        Self.parseDate(takenAt) ?? Self.parseDate(uploadedAt) ?? canonicalLocalDayDate
+        Self.parseDate(createdAt) ?? Self.parseDate(takenAt) ?? Self.parseDate(uploadedAt) ?? canonicalLocalDayDate
     }
 
-    /// Safe detail display date: returns exact `takenAt` when its local day agrees with `photoDate`
-    /// (or when `photoDate` is absent); returns `nil` when a legacy pre-fix `takenAt` disagrees by a TZ shift
+    /// Safe detail display date: returns exact `createdAt`/`takenAt` when its local day agrees with `photoDate`
+    /// (or when `photoDate` is absent); returns `nil` when a legacy pre-fix timestamp disagrees by a TZ shift
     /// so the UI displays `photoDate` cleanly instead of tomorrow's date.
     var safeDetailDisplayDate: Date? {
-        guard let exact = Self.parseDate(takenAt) else {
+        guard let exact = Self.parseDate(createdAt) ?? Self.parseDate(takenAt) else {
             return Self.parseDate(uploadedAt) ?? canonicalLocalDayDate
         }
         if let dayKey = canonicalDayKey {
@@ -166,7 +171,11 @@ struct ServerPhoto: Codable, Identifiable, Hashable, Sendable {
     }
 
     var parsedCreationDate: Date? {
-        canonicalLocalDayDate
+        if let exact = safeDetailDisplayDate {
+            return exact
+        }
+        return canonicalLocalDayDate
+            ?? Self.parseDate(createdAt)
             ?? Self.parseDate(takenAt)
             ?? Self.parseDate(uploadedAt)
     }
@@ -655,7 +664,7 @@ final class PhotoHubAPIClient {
     }
 
     private var pooledSession: URLSession {
-        settings.allowSelfSignedHTTPS ? Self.sharedSelfSignedSession : Self.sharedStandardSession
+        Self.sharedStandardSession
     }
 
     /// Pre-establishes TCP/TLS socket cleanly before original fetches start.
@@ -939,14 +948,6 @@ final class PhotoHubAPIClient {
                !previewData.isEmpty {
                 _ = LocalProxyStore.shared.cacheDownloadedPreviewData(previewData, forHash: serverUpdated.hash)
             }
-            if settings.autoDownloadLocalVideos,
-               serverUpdated.isVideo,
-               serverUpdated.hasVideoProxy == true,
-               LocalProxyStore.shared.videoProxyURLIfExists(forHash: serverUpdated.hash) == nil,
-               let tempVideo = try? await downloadVideoProxyToTempFile(hash: serverUpdated.hash) {
-                _ = LocalProxyStore.shared.copyVideoProxy(from: tempVideo, forHash: serverUpdated.hash)
-                cleanupTempShareURL(tempVideo)
-            }
             LocalProxyStore.shared.updatePhoto(
                 serverUpdated,
                 baseURL: settings.normalizedBaseURL,
@@ -1008,9 +1009,6 @@ final class PhotoHubAPIClient {
         if !LocalProxyTracker.shared.hasAnyLiveGalleryAsset(forMasterHash: photo.hash) {
             if let previewURL {
                 LocalProxyStore.shared.copyPreviewFile(from: previewURL, forHash: photo.hash)
-            }
-            if photo.isVideo && settings.autoDownloadLocalVideos {
-                LocalProxyStore.shared.copyVideoProxy(from: proxy.fileURL, forHash: photo.hash)
             }
         }
 
@@ -2596,15 +2594,45 @@ final class PhotoHubAPIClient {
         let coverHash: String?
         let photoCount: Int
         let hashes: [String]?
+        let createdAt: String?
+        let updatedAt: String?
+
+        enum CodingKeys: String, CodingKey {
+            case id, name, category, description, coverHash, photoCount, itemCount, hashes, photoHashes, createdAt, updatedAt
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.id = (try? c.decode(String.self, forKey: .id)) ?? UUID().uuidString
+            self.name = (try? c.decode(String.self, forKey: .name)) ?? "Untitled Album"
+            self.category = (try? c.decode(String.self, forKey: .category)) ?? "General"
+            self.description = try? c.decodeIfPresent(String.self, forKey: .description)
+            self.coverHash = try? c.decodeIfPresent(String.self, forKey: .coverHash)
+            let decodedHashes = (try? c.decodeIfPresent([String].self, forKey: .hashes))
+                ?? (try? c.decodeIfPresent([String].self, forKey: .photoHashes))
+            self.hashes = decodedHashes
+            let count = (try? c.decodeIfPresent(Int.self, forKey: .photoCount))
+                ?? (try? c.decodeIfPresent(Int.self, forKey: .itemCount))
+                ?? (decodedHashes?.count ?? 0)
+            self.photoCount = count
+            self.createdAt = try? c.decodeIfPresent(String.self, forKey: .createdAt)
+            self.updatedAt = try? c.decodeIfPresent(String.self, forKey: .updatedAt)
+        }
     }
 
     struct ServerAlbumsResponse: Decodable {
-        let success: Bool
+        let success: Bool?
         let albums: [ServerAlbum]?
     }
 
+    struct ServerAlbumDetailResponse: Decodable {
+        let success: Bool?
+        let album: ServerAlbum?
+        let photos: [ServerPhoto]?
+    }
+
     struct ServerAlbumMutationResponse: Decodable {
-        let success: Bool
+        let success: Bool?
         let album: ServerAlbum?
     }
 
@@ -2667,8 +2695,27 @@ final class PhotoHubAPIClient {
         applyAuth(to: &request)
         let (data, response) = try await pooledSession.data(for: request)
         try validateHTTP(response: response, data: data)
+        if let wrapped = try? JSONDecoder().decode(ServerAlbumsResponse.self, from: data),
+           let list = wrapped.albums {
+            return list
+        }
+        if let bare = try? JSONDecoder().decode([ServerAlbum].self, from: data) {
+            return bare
+        }
         let decoded = try JSONDecoder().decode(ServerAlbumsResponse.self, from: data)
         return decoded.albums ?? []
+    }
+
+    func fetchAlbumDetail(albumId: String) async throws -> (album: ServerAlbum?, photos: [ServerPhoto]) {
+        let encodedId = albumId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? albumId
+        let url = try makeURL("/api/albums/\(encodedId)")
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        applyAuth(to: &request)
+        let (data, response) = try await pooledSession.data(for: request)
+        try validateHTTP(response: response, data: data)
+        let decoded = try JSONDecoder().decode(ServerAlbumDetailResponse.self, from: data)
+        return (decoded.album, decoded.photos ?? [])
     }
 
     func createAlbum(name: String, category: String = "General", hashes: [String] = []) async throws -> ServerAlbum {
@@ -2843,12 +2890,13 @@ final class PhotoHubAPIClient {
         mimeType: String,
         createdAt: Date?,
         expectedSha256: String,
+        isFavorite: Bool = false,
         onProgress: @escaping (Double) -> Void
     ) async throws -> UploadConfirmResponse {
         let fileSize = Int64((try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
         if fileSize >= Self.chunkedUploadThresholdBytes {
             do {
-                return try await uploadMasterChunked(
+                let chunkedRes = try await uploadMasterChunked(
                     fileURL: fileURL,
                     fileSize: fileSize,
                     filename: filename,
@@ -2857,6 +2905,11 @@ final class PhotoHubAPIClient {
                     expectedSha256: expectedSha256,
                     onProgress: onProgress
                 )
+                if isFavorite {
+                    let targetHash = (chunkedRes.serverSha256 ?? chunkedRes.hash ?? expectedSha256).lowercased()
+                    _ = try? await batchSetFavorite(updates: [(masterHash: targetHash, isFavorite: true)])
+                }
+                return chunkedRes
             } catch let apiErr as APIClientError {
                 // Gracefully fall back to single-stream POST /api/upload only if an older server lacks chunked endpoints
                 if case .httpError(let code, _) = apiErr, code == 404 || code == 501 {
@@ -2882,10 +2935,17 @@ final class PhotoHubAPIClient {
         request.setValue("strict", forHTTPHeaderField: "X-Verify-Checksum")
         if let createdAt {
             request.setValue(isoFormatter.string(from: createdAt), forHTTPHeaderField: "X-Photo-Date")
+            let utcFmt = ISO8601DateFormatter()
+            utcFmt.timeZone = TimeZone(secondsFromGMT: 0)
+            utcFmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            request.setValue(utcFmt.string(from: createdAt), forHTTPHeaderField: "X-Photo-Created-At")
+        }
+        if isFavorite {
+            request.setValue("1", forHTTPHeaderField: "X-Photo-Favorite")
         }
 
         let progressDelegate = TaskUploadProgressDelegate(
-            allowSelfSignedHTTPS: settings.allowSelfSignedHTTPS,
+            allowSelfSignedHTTPS: false,
             onProgress: onProgress
         )
         let (data, response) = try await pooledSession.upload(for: request, fromFile: fileURL, delegate: progressDelegate)
@@ -3091,6 +3151,7 @@ final class PhotoHubAPIClient {
         mimeType: String,
         createdAt: Date?,
         expectedSha256: String,
+        isFavorite: Bool = false,
         onProgress: @escaping (Double) -> Void
     ) async throws -> UploadConfirmResponse {
         // 1. Request pre-signed PUT URL
@@ -3108,6 +3169,7 @@ final class PhotoHubAPIClient {
             "createdAt": dateStr,
             "expectedHash": expectedSha256,
             "fileSize": fileSize,
+            "isFavorite": isFavorite,
         ])
 
         let (presignData, presignResp) = try await pooledSession.data(for: presignReq)
@@ -3141,7 +3203,7 @@ final class PhotoHubAPIClient {
         putReq.timeoutInterval = 300
 
         let progressDelegate = TaskUploadProgressDelegate(
-            allowSelfSignedHTTPS: settings.allowSelfSignedHTTPS,
+            allowSelfSignedHTTPS: false,
             onProgress: onProgress
         )
         let (putData, putResp) = try await pooledSession.upload(for: putReq, fromFile: fileURL, delegate: progressDelegate)
@@ -3158,6 +3220,7 @@ final class PhotoHubAPIClient {
             "expectedHash": expectedSha256,
             "fileName": filename,
             "createdAt": dateStr,
+            "isFavorite": isFavorite,
         ])
 
         let (confirmData, confirmResp) = try await pooledSession.data(for: confirmReq)
@@ -3165,6 +3228,33 @@ final class PhotoHubAPIClient {
         let confirmed = try JSONDecoder().decode(UploadConfirmResponse.self, from: confirmData)
         try ensureChecksumConfirmed(confirmed, expectedSha256: expectedSha256)
         return confirmed
+    }
+
+    private struct BatchFavoriteResponse: Decodable {
+        let success: Bool?
+        let updatedCount: Int?
+    }
+
+    /// Batch-syncs Apple Photos favorite states (`PHAsset.isFavorite`) to the backend without re-uploading bytes.
+    @discardableResult
+    func batchSetFavorite(updates: [(masterHash: String, isFavorite: Bool)]) async throws -> Int {
+        guard !updates.isEmpty else { return 0 }
+        let url = try makeURL("/api/photos/favorite")
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 30
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        applyAuth(to: &request)
+
+        let payloadUpdates: [[String: Any]] = updates.map { item in
+            ["hash": item.masterHash.lowercased(), "isFavorite": item.isFavorite]
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["updates": payloadUpdates])
+
+        let (data, response) = try await pooledSession.data(for: request)
+        try validateHTTP(response: response, data: data)
+        let decoded = try? JSONDecoder().decode(BatchFavoriteResponse.self, from: data)
+        return decoded?.updatedCount ?? updates.count
     }
 
     private struct RegisterProxyResponse: Decodable {

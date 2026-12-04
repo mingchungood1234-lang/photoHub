@@ -1112,6 +1112,9 @@ data class ServerGalleryUiState(
     val deleteBannerMessage: String? = null,
     val deleteConfirmTargets: List<ServerPhoto>? = null,
     val deleteConfirmIsPermanent: Boolean = false,
+    val isRestoringBeforeEmptyTrash: Boolean = false,
+    val activeAlbumFilter: ServerAlbum? = null,
+    val activeAlbumHashes: Set<String> = emptySet(),
     val isResolvingPick: Boolean = false,
     val pickStatusText: String = "Preparing original…",
     val pickerErrorMessage: String? = null,
@@ -1124,7 +1127,12 @@ data class ServerGalleryUiState(
     val mapStyle: String = "street"
 ) {
     val isViewingTrash: Boolean get() = mediaTypeFilter == ServerMediaTypeFilter.TRASH
-    val activeSourcePhotos: List<ServerPhoto> get() = if (isViewingTrash) trashPhotos else photos
+    val activeSourcePhotos: List<ServerPhoto>
+        get() = when {
+            isViewingTrash -> trashPhotos
+            activeAlbumFilter != null -> photos.filter { it.hash.lowercase(Locale.ROOT) in activeAlbumHashes }
+            else -> photos
+        }
     val unproxiedCount: Int get() = photos.count { it.needsProxy }
     val videoCount: Int get() = photos.count { it.isVideo }
     val photoCount: Int get() = (photos.size - videoCount).coerceAtLeast(0)
@@ -1134,6 +1142,7 @@ data class ServerGalleryUiState(
     val hasActiveFilter: Boolean
         get() = filterMode != ServerGalleryFilter.ALL ||
             mediaTypeFilter != ServerMediaTypeFilter.ALL ||
+            activeAlbumFilter != null ||
             searchQuery.trim().isNotEmpty()
     val visiblePhotos: List<ServerPhoto> get() = timeline.sections.flatMap { it.photos }
     fun isRestoredOrProtected(photo: ServerPhoto): Boolean =
@@ -1307,9 +1316,172 @@ class ServerGalleryViewModel(application: Application) : AndroidViewModel(applic
         loadPhotos()
     }
 
-    fun loadPhotos() {
+    fun reconcileCloudIfDirty() {
+        if (syncManager.needsCloudRefresh.value) {
+            syncManager.clearNeedsCloudRefresh()
+            loadPhotos(silent = true)
+        }
+    }
+
+    fun selectAlbum(album: ServerAlbum) {
+        val initialHashes = album.hashes.map { it.lowercase(Locale.ROOT) }.toSet()
+        _uiState.update { prev ->
+            val filtered = prev.photos.filter { it.hash.lowercase(Locale.ROOT) in initialHashes }
+            val rebuilt = rebuildTimelineData(
+                filtered,
+                prev.filterMode,
+                ServerMediaTypeFilter.ALL,
+                prev.timelineGrouping,
+                prev.selectedYearAnchor,
+                prev.searchQuery,
+                prev.locallyProtectedHashes
+            )
+            prev.copy(
+                mediaTypeFilter = ServerMediaTypeFilter.ALL,
+                activeAlbumFilter = album,
+                activeAlbumHashes = initialHashes,
+                timeline = rebuilt.first,
+                selectedYearAnchor = rebuilt.second
+            )
+        }
+        viewModelScope.launch {
+            runCatching { PhotoHubApiClient(context, settings).fetchAlbumDetail(album.id) }.getOrNull()?.let { (_, detailPhotos) ->
+                val detailHashes = detailPhotos.map { it.hash.lowercase(Locale.ROOT) }.toSet()
+                if (detailHashes.isNotEmpty() || initialHashes.isEmpty()) {
+                    _uiState.update { prev ->
+                        if (prev.activeAlbumFilter?.id != album.id) return@update prev
+                        val filtered = prev.photos.filter { it.hash.lowercase(Locale.ROOT) in detailHashes }
+                        val rebuilt = rebuildTimelineData(
+                            filtered,
+                            prev.filterMode,
+                            prev.mediaTypeFilter,
+                            prev.timelineGrouping,
+                            prev.selectedYearAnchor,
+                            prev.searchQuery,
+                            prev.locallyProtectedHashes
+                        )
+                        prev.copy(
+                            activeAlbumHashes = detailHashes,
+                            timeline = rebuilt.first,
+                            selectedYearAnchor = rebuilt.second
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun clearAlbumFilter() {
+        _uiState.update { prev ->
+            val rebuilt = rebuildTimelineData(
+                if (prev.isViewingTrash) prev.trashPhotos else prev.photos,
+                prev.filterMode,
+                prev.mediaTypeFilter,
+                prev.timelineGrouping,
+                prev.selectedYearAnchor,
+                prev.searchQuery,
+                prev.locallyProtectedHashes
+            )
+            prev.copy(
+                activeAlbumFilter = null,
+                activeAlbumHashes = emptySet(),
+                timeline = rebuilt.first,
+                selectedYearAnchor = rebuilt.second
+            )
+        }
+    }
+
+    fun notifyAddedToAlbum(albumName: String, addedCount: Int) {
+        exitSelectionMode()
+        _uiState.update { it.copy(deleteBannerMessage = "Added $addedCount item(s) to \"$albumName\".") }
+    }
+
+    fun countProxiedOnDevice(targets: List<ServerPhoto>): Int {
+        return targets.count { photo ->
+            if (photo.isProtectedOriginal || tracker.liveRestoredAssetId(photo.hash) != null) {
+                false
+            } else {
+                photo.isProxiedOnDevice != false
+            }
+        }
+    }
+
+    fun restoreOriginalsBeforeEmptyingTrash(targets: List<ServerPhoto>) {
+        if (_uiState.value.isRestoringBeforeEmptyTrash || targets.isEmpty()) return
+        _uiState.update {
+            it.copy(
+                deleteConfirmTargets = null,
+                deleteConfirmIsPermanent = false,
+                isRestoringBeforeEmptyTrash = true,
+                deleteBannerMessage = "Restoring 0 of ${targets.size} originals…"
+            )
+        }
+        viewModelScope.launch {
+            if (!mediaService.canWriteGallery()) {
+                _uiState.update {
+                    it.copy(
+                        isRestoringBeforeEmptyTrash = false,
+                        deleteBannerMessage = "Allow Gallery permission in Android Settings to restore originals. Trash was NOT emptied."
+                    )
+                }
+                return@launch
+            }
+            val api = PhotoHubApiClient(context, settings)
+            val restoredHashes = mutableListOf<String>()
+            for ((idx, photo) in targets.withIndex()) {
+                _uiState.update {
+                    it.copy(deleteBannerMessage = "Restoring ${idx + 1} of ${targets.size} originals…")
+                }
+                val ok = runCatching {
+                    val tempFile = api.downloadMasterToTempFile(photo.hash, photo.originalName)
+                    try {
+                        val savedId = mediaService.saveRestoredOriginalToGallery(
+                            file = tempFile,
+                            isVideo = photo.isVideo,
+                            originalFilename = photo.originalName,
+                            creationDateMs = photo.parsedCreationDateMs
+                        )
+                        tracker.markRestoredOriginal(savedId, photo.hash)
+                        restoredHashes.add(photo.hash)
+                    } finally {
+                        tempFile.delete()
+                    }
+                }
+                if (ok.isFailure) {
+                    val errMsg = ok.exceptionOrNull()?.localizedMessage ?: "Download failed"
+                    _uiState.update {
+                        it.copy(
+                            isRestoringBeforeEmptyTrash = false,
+                            deleteBannerMessage = "Stopped: could not restore \"${photo.originalName}\" ($errMsg). Trash was NOT emptied."
+                        )
+                    }
+                    return@launch
+                }
+            }
+            if (restoredHashes.isNotEmpty()) {
+                runCatching {
+                    api.setOriginalsProtectedBatch(
+                        masterHashes = restoredHashes,
+                        protected = true,
+                        notifyStore = false
+                    )
+                }
+            }
+            _uiState.update {
+                it.copy(
+                    isRestoringBeforeEmptyTrash = false,
+                    deleteBannerMessage = "Restored all ${restoredHashes.size} original(s) to Gallery. You can now safely empty Trash."
+                )
+            }
+            loadTrashPhotos()
+        }
+    }
+
+    fun loadPhotos(silent: Boolean = false) {
         if (_uiState.value.isLoading) return
-        _uiState.update { it.copy(isLoading = true) }
+        if (!silent) {
+            _uiState.update { it.copy(isLoading = true) }
+        }
 
         viewModelScope.launch {
             val client = PhotoHubApiClient(context, settings)

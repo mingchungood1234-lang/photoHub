@@ -60,6 +60,7 @@ final class LocalProxyTracker {
     private let masterSizeBytesKey = "photohub_proxy_master_size_bytes"
     private let proxySizeBytesKey = "photohub_proxy_local_size_bytes"
     private let reconciledSavedBytesKey = "photohub_reconciled_space_saved_bytes"
+    private let syncedAppleFavoriteKey = "photohub_synced_apple_favorites"
 
     private var assetIds: Set<String>
     private var proxyHashes: Set<String>
@@ -78,6 +79,7 @@ final class LocalProxyTracker {
     private var masterSizeBytesByHash: [String: Int64]
     private var proxySizeBytesByAsset: [String: Int64]
     private var cachedReconciledSpaceSavedBytes: Int64
+    private var syncedAppleFavoriteByMasterHash: [String: Bool]
 
     var reconciledSpaceSavedBytes: Int64 {
         lock.lock()
@@ -110,6 +112,7 @@ final class LocalProxyTracker {
         self.masterSizeBytesByHash = Self.loadInt64Map(defaults: defaults, key: masterSizeBytesKey)
         self.proxySizeBytesByAsset = Self.loadInt64Map(defaults: defaults, key: proxySizeBytesKey)
         self.cachedReconciledSpaceSavedBytes = Int64(defaults.object(forKey: reconciledSavedBytesKey) as? NSNumber ?? 0)
+        self.syncedAppleFavoriteByMasterHash = defaults.dictionary(forKey: syncedAppleFavoriteKey) as? [String: Bool] ?? [:]
     }
 
     private static func loadInt64Map(defaults: UserDefaults, key: String) -> [String: Int64] {
@@ -909,6 +912,77 @@ final class LocalProxyTracker {
         return total
     }
 
+    // MARK: - Apple Photos Native Favorites Sync State
+
+    func syncedAppleFavoriteState(forMasterHash masterHash: String) -> Bool? {
+        let norm = masterHash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !norm.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return syncedAppleFavoriteByMasterHash[norm]
+    }
+
+    func recordSyncedAppleFavorite(masterHash: String, isFavorite: Bool) {
+        let norm = masterHash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !norm.isEmpty else { return }
+        lock.lock()
+        if syncedAppleFavoriteByMasterHash[norm] != isFavorite {
+            syncedAppleFavoriteByMasterHash[norm] = isFavorite
+            defaults.set(syncedAppleFavoriteByMasterHash, forKey: syncedAppleFavoriteKey)
+        }
+        lock.unlock()
+    }
+
+    func recordSyncedAppleFavorites(_ updates: [(masterHash: String, isFavorite: Bool)]) {
+        guard !updates.isEmpty else { return }
+        lock.lock()
+        var dirty = false
+        for (masterHash, isFavorite) in updates {
+            let norm = masterHash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !norm.isEmpty else { continue }
+            if syncedAppleFavoriteByMasterHash[norm] != isFavorite {
+                syncedAppleFavoriteByMasterHash[norm] = isFavorite
+                dirty = true
+            }
+        }
+        if dirty {
+            defaults.set(syncedAppleFavoriteByMasterHash, forKey: syncedAppleFavoriteKey)
+        }
+        lock.unlock()
+    }
+
+    /// Returns all tracked master hashes mapped to their known Apple Photos `PHAsset.localIdentifier`s
+    /// (covering compressed proxies, uploaded originals, and restored originals).
+    func allTrackedMasterToAssetIds() -> [String: [String]] {
+        lock.lock()
+        defer { lock.unlock() }
+        var out: [String: [String]] = [:]
+        func append(_ id: String, for master: String) {
+            let normMaster = master.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !normMaster.isEmpty, !id.isEmpty else { return }
+            var list = out[normMaster] ?? []
+            if !list.contains(id) {
+                list.append(id)
+                out[normMaster] = list
+            }
+        }
+        for (master, assetId) in masterToAssetId {
+            append(assetId, for: master)
+        }
+        for (assetId, master) in assetToMaster {
+            append(assetId, for: master)
+        }
+        for (master, assetId) in uploadedOriginalMasterToAsset {
+            append(assetId, for: master)
+        }
+        for (master, ids) in restoredMasterToAssetIds {
+            for id in ids {
+                append(id, for: master)
+            }
+        }
+        return out
+    }
+
     func clearAll() {
         lock.lock()
         defer { lock.unlock() }
@@ -929,6 +1003,7 @@ final class LocalProxyTracker {
         masterSizeBytesByHash.removeAll()
         proxySizeBytesByAsset.removeAll()
         cachedReconciledSpaceSavedBytes = 0
+        syncedAppleFavoriteByMasterHash.removeAll()
         defaults.removeObject(forKey: assetIdsKey)
         defaults.removeObject(forKey: proxyHashesKey)
         defaults.removeObject(forKey: assetToMasterKey)
@@ -944,5 +1019,6 @@ final class LocalProxyTracker {
         defaults.removeObject(forKey: masterSizeBytesKey)
         defaults.removeObject(forKey: proxySizeBytesKey)
         defaults.removeObject(forKey: reconciledSavedBytesKey)
+        defaults.removeObject(forKey: syncedAppleFavoriteKey)
     }
 }

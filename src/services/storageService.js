@@ -489,10 +489,14 @@ async function checkProxyAndDuplicate({
   headBuf,
   tailBuf,
   hashIndex,
+  isFavorite = false,
 }) {
   // 1. Proxy guard: never store a known proxy hash or PhotoHub-tagged compressed proxy as a new master original
   const proxyCheck = await hashIndex.lookup(actualHash, { allowStatFastPath: true });
   if (proxyCheck.status === 'proxy' && proxyCheck.record) {
+    if (isFavorite && !proxyCheck.record.isFavorite && typeof hashIndex.setFavorite === 'function') {
+      await hashIndex.setFavorite(proxyCheck.masterHash, true);
+    }
     return {
       success: true,
       backedUp: true,
@@ -554,6 +558,10 @@ async function checkProxyAndDuplicate({
     if (cleanClientHash && cleanClientHash !== existingRecord.hash) {
       await hashIndex.set(cleanClientHash, existingRecord);
     }
+    if (isFavorite && !existingRecord.isFavorite && typeof hashIndex.setFavorite === 'function') {
+      await hashIndex.setFavorite(existingRecord.hash || actualHash, true);
+      existingRecord.isFavorite = true;
+    }
     const isProtectedOriginal = Boolean(existingRecord.keepOriginalOnDevice);
     return {
       success: true,
@@ -562,7 +570,9 @@ async function checkProxyAndDuplicate({
       canReplaceWithProxy: !isProtectedOriginal,
       isProtectedOriginal,
       keepOriginalOnDevice: isProtectedOriginal,
+      isFavorite: Boolean(existingRecord.isFavorite),
       checksumVerified: true,
+      deduplicated: true,
       isDuplicate: true,
       status: 'duplicate_verified',
       message: 'Photo already exists on server and passed disk verification.',
@@ -600,6 +610,7 @@ function buildUploadResult(record, { actualHash, storageType = null }) {
     locationLabel: record.locationLabel || null,
     gpsLat: record.gpsLat,
     gpsLng: record.gpsLng,
+    isFavorite: Boolean(record.isFavorite),
   };
   if (isS3) {
     result.storageType = 's3';
@@ -622,6 +633,7 @@ async function storeToS3AndIndex({
   totalBytes,
   hashIndex,
   uploadToS3,
+  isFavorite = false,
 }) {
   const objectKey = buildS3ObjectKey({
     folderName,
@@ -657,6 +669,8 @@ async function storeToS3AndIndex({
     locationLabel: geo.locationLabel,
     _exifScanned: true,
     _exifVersion: EXIF_SCHEMA_VERSION,
+    isFavorite: Boolean(isFavorite),
+    favoritedAt: isFavorite ? new Date().toISOString() : null,
     uploadedAt: new Date().toISOString(),
   };
 
@@ -682,6 +696,7 @@ async function verifyDiskAndIndex({
   totalBytes,
   hashIndex,
   commitToDisk,
+  isFavorite = false,
 }) {
   const targetDir = await ensureTargetDateDir(storageDir, year, dateFolder);
   const { finalFileName, targetPath } = await resolveUniqueTargetPath(targetDir, safeName, actualHash);
@@ -726,6 +741,8 @@ async function verifyDiskAndIndex({
     locationLabel: geo.locationLabel,
     _exifScanned: true,
     _exifVersion: EXIF_SCHEMA_VERSION,
+    isFavorite: Boolean(isFavorite),
+    favoritedAt: isFavorite ? new Date().toISOString() : null,
     uploadedAt: new Date().toISOString(),
   };
 
@@ -755,6 +772,7 @@ async function storeAndVerifyPhoto({
   gpsLat = null,
   gpsLng = null,
   locationLabel = null,
+  isFavorite = false,
   s3Config = null,
   folderName = null,
   quotaReservationService = null,
@@ -783,6 +801,7 @@ async function storeAndVerifyPhoto({
       headBuf,
       tailBuf,
       hashIndex,
+      isFavorite,
     });
     if (earlyResult) return earlyResult;
 
@@ -833,6 +852,7 @@ async function storeAndVerifyPhoto({
           cleanClientHash,
           totalBytes: buffer.length,
           hashIndex,
+          isFavorite,
           uploadToS3: (objectKey, contentType) =>
             putS3Buffer({ s3Config, objectKey, buffer, contentType }),
         });
@@ -851,6 +871,7 @@ async function storeAndVerifyPhoto({
         cleanClientHash,
         totalBytes: buffer.length,
         hashIndex,
+        isFavorite,
         commitToDisk: (targetDir, targetPath, finalFileName) =>
           writePhotoFile(targetDir, targetPath, finalFileName, buffer),
       });
@@ -883,6 +904,7 @@ async function finalizeStagedUpload({
   gpsLat = null,
   gpsLng = null,
   locationLabel = null,
+  isFavorite = false,
   s3Config = null,
   folderName = null,
   quotaReservationService = null,
@@ -900,6 +922,7 @@ async function finalizeStagedUpload({
       headBuf: head,
       tailBuf: tail,
       hashIndex,
+      isFavorite,
     });
     if (earlyResult) {
       await fsp.unlink(stagingPath).catch(() => {});
@@ -943,6 +966,7 @@ async function finalizeStagedUpload({
         cleanClientHash,
         totalBytes,
         hashIndex,
+        isFavorite,
         uploadToS3: async (objectKey, contentType) => {
           try {
             await uploadFileToS3({ s3Config, objectKey, filePath: stagingPath, contentType });
@@ -966,6 +990,7 @@ async function finalizeStagedUpload({
       cleanClientHash,
       totalBytes,
       hashIndex,
+      isFavorite,
       commitToDisk: async (_targetDir, targetPath) => {
         try {
           await renameWithRetry(stagingPath, targetPath);
@@ -998,6 +1023,7 @@ async function storeAndVerifyStream({
   gpsLat = null,
   gpsLng = null,
   locationLabel = null,
+  isFavorite = false,
   s3Config = null,
   folderName = null,
   quotaReservationService = null,
@@ -1151,6 +1177,7 @@ async function storeAndVerifyStream({
       gpsLat,
       gpsLng,
       locationLabel,
+      isFavorite,
       s3Config,
       folderName,
       quotaReservationService,
