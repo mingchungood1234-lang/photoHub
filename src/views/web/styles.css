@@ -4412,3 +4412,14 @@ body.is-gallery-view .user-chip {
     justify-content: center;
   }
 }
+
+
+/* Prevent accidental internal image/video drags from triggering drop uploads */
+.photo-tile img,
+.album-card img,
+.map-cluster-grid img,
+.lb-img,
+.lb-video {
+  -webkit-user-drag: none;
+  user-select: none;
+}

@@ -385,8 +385,8 @@ async function assertMinimumFreeDisk(storageDir, minFreeDiskBytes, incomingBytes
   }
 }
 
-const PROXY_FILENAME_PREFIX_RE = /^PHOTOHUB_PROXY_([a-f0-9]{8,64})/i;
-const PROXY_MARKER_RE = /PhotoHubProxy:([a-f0-9]{16,64})/i;
+const PROXY_FILENAME_PREFIX_RE = /(?:^|_)PHOTOHUB_PROXY_([a-f0-9]{8,64})/i;
+const PROXY_MARKER_RE = /(?:PhotoHubProxy|PHOTOHUB_PROXY):([a-f0-9]{8,64})/i;
 const inFlightUploadLocks = new Map();
 
 /**
@@ -499,10 +499,12 @@ async function checkProxyAndDuplicate({
       canDelete: false,
       canReplaceWithProxy: false,
       checksumVerified: false,
+      deduplicated: true,
       isDuplicate: true,
       isProxy: true,
+      skipped: true,
       status: 'existing_proxy',
-      message: 'Uploaded bytes match an existing compressed proxy; master is already stored.',
+      message: 'Proxy media skipped; original already stored.',
       hash: actualHash,
       masterHash: proxyCheck.masterHash,
       serverSha256: proxyCheck.masterHash,
@@ -525,10 +527,12 @@ async function checkProxyAndDuplicate({
       canDelete: false,
       canReplaceWithProxy: false,
       checksumVerified: false,
+      deduplicated: true,
       isDuplicate: true,
       isProxy: true,
+      skipped: true,
       status: 'existing_proxy',
-      message: 'Uploaded file is a PhotoHub compressed proxy; full original is already stored.',
+      message: 'Proxy media skipped; original already stored.',
       hash: actualHash,
       masterHash: taggedProxyMaster.masterHash,
       serverSha256: taggedProxyMaster.masterHash,
@@ -1167,6 +1171,7 @@ module.exports = {
   assertWithinQuota,
   assertMinimumFreeDisk,
   sanitizeFilename,
+  extractProxyHintHex,
   parseDateFolder,
   resolveCaptureDate,
 };

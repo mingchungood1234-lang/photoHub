@@ -2896,12 +2896,12 @@
         const cachedThumbUrl = thumbUrlCache.get(photo.hash) || null;
         if (cachedThumbUrl) {
           tile.dataset.thumbLoaded = '1';
-          tile.innerHTML = `<img alt="" decoding="async" class="is-loaded" />`;
+          tile.innerHTML = `<img alt="" decoding="async" draggable="false" class="is-loaded" />`;
           const imgEl = tile.querySelector('img');
           imgEl.alt = photo.originalName || '';
           imgEl.src = cachedThumbUrl;
         } else {
-          tile.innerHTML = `<div class="photo-tile-shimmer"></div><img alt="" loading="lazy" decoding="async" />`;
+          tile.innerHTML = `<div class="photo-tile-shimmer"></div><img alt="" loading="lazy" decoding="async" draggable="false" />`;
           tile.querySelector('img').alt = photo.originalName || '';
         }
 
@@ -7147,6 +7147,43 @@
     }
   }
 
+  const PROXY_FILENAME_RE = /(?:^|_)PHOTOHUB_PROXY_([0-9a-f]{8,64})/i;
+  const PROXY_EMBEDDED_TAG_RE = /(?:PHOTOHUB_PROXY|PhotoHubProxy):([0-9a-f]{8,64})/i;
+
+  /**
+   * Client-side PhotoHub proxy detector (zero full-file RAM):
+   *   1. Filename pattern (`PHOTOHUB_PROXY_<hex>` or `*_PHOTOHUB_PROXY_<hex>`)
+   *   2. First 64 KB & last 64 KB ASCII/UTF-8 scan for `PHOTOHUB_PROXY:<hex>` / `PhotoHubProxy:<hex>`
+   */
+  async function detectPhotoHubProxyFile(file) {
+    if (!file) return null;
+    const nameMatch = String(file.name || '').trim().match(PROXY_FILENAME_RE);
+    if (nameMatch && nameMatch[1]) {
+      return { reason: 'filename', masterPrefix: nameMatch[1].toLowerCase() };
+    }
+    const size = Number(file.size) || 0;
+    if (size <= 0 || typeof file.slice !== 'function') return null;
+    const SLICE_BYTES = 65536;
+    const decoder = new TextDecoder('latin1');
+    const slices = [file.slice(0, Math.min(size, SLICE_BYTES))];
+    if (size > SLICE_BYTES) {
+      slices.push(file.slice(Math.max(0, size - SLICE_BYTES), size));
+    }
+    for (const blob of slices) {
+      try {
+        const buf = await blob.arrayBuffer();
+        const text = decoder.decode(buf);
+        const tagMatch = text.match(PROXY_EMBEDDED_TAG_RE);
+        if (tagMatch && tagMatch[1]) {
+          return { reason: 'metadata', masterPrefix: tagMatch[1].toLowerCase() };
+        }
+      } catch {
+        // ignore unreadable slice
+      }
+    }
+    return null;
+  }
+
   async function processOneDroppedFile(file) {
     if (uploadState.cancelled || uploadState.quotaExceeded) return;
     uploadState.currentFilename = file.name;
@@ -7154,9 +7191,10 @@
     renderUploadTray();
 
     try {
-      // Never re-upload a PhotoHub compressed proxy as a brand-new original
-      if (/^PHOTOHUB_PROXY_[a-f0-9]{8,}/i.test(String(file.name || '').trim())) {
-        uploadState.duplicateCount++;
+      // 1. Never re-upload a PhotoHub compressed proxy as a brand-new original (filename + head/tail 64 KB metadata)
+      const proxyHint = await detectPhotoHubProxyFile(file);
+      if (proxyHint) {
+        uploadState.skippedProxyCount = (uploadState.skippedProxyCount || 0) + 1;
         return;
       }
 
@@ -7173,7 +7211,7 @@
         uploadState.seenHashes.add(sha256);
       }
 
-      // Fast pre-upload duplicate & proxy check so already-backed-up files finish instantly with zero upload bandwidth
+      // 2. Fast pre-upload duplicate & proxy check so already-backed-up files and proxies skip with zero upload bytes
       if (sha256) {
         try {
           const checkRes = await apiFetchUploadWithBackoff(
@@ -7183,7 +7221,11 @@
           );
           if (checkRes && checkRes.ok) {
             const checkData = await checkRes.json().catch(() => ({}));
-            if (checkData.exists && (checkData.isMaster || checkData.isProxy)) {
+            if (checkData.isProxy) {
+              uploadState.skippedProxyCount = (uploadState.skippedProxyCount || 0) + 1;
+              return;
+            }
+            if (checkData.exists && checkData.isMaster) {
               uploadState.duplicateCount++;
               return;
             }
@@ -7233,7 +7275,9 @@
         return;
       }
 
-      if (res.data.isDuplicate || res.data.status === 'duplicate_verified') {
+      if (res.data.isProxy || res.data.skipped) {
+        uploadState.skippedProxyCount = (uploadState.skippedProxyCount || 0) + 1;
+      } else if (res.data.isDuplicate || res.data.deduplicated || res.data.status === 'duplicate_verified') {
         uploadState.duplicateCount++;
       } else {
         uploadState.uploadedCount++;
@@ -7276,6 +7320,11 @@
     const parts = [];
     if (uploadState.uploadedCount > 0) parts.push(`${uploadState.uploadedCount} uploaded`);
     if (uploadState.duplicateCount > 0) parts.push(`${uploadState.duplicateCount} already backed up`);
+    if ((uploadState.skippedProxyCount || 0) > 0) {
+      parts.push(
+        `Skipped ${uploadState.skippedProxyCount} proxy file${uploadState.skippedProxyCount === 1 ? '' : 's'} — original is already backed up`
+      );
+    }
     if (uploadState.failedCount > 0) parts.push(`${uploadState.failedCount} failed`);
 
     if (uploadState.cancelled) {
@@ -7341,6 +7390,7 @@
       uploadState.completedCount = 0;
       uploadState.uploadedCount = 0;
       uploadState.duplicateCount = 0;
+      uploadState.skippedProxyCount = 0;
       uploadState.failedCount = 0;
       uploadState.failedFiles = [];
       uploadState.startedAtMs = Date.now();
@@ -7415,14 +7465,17 @@
     if (!overlay) return;
 
     let dragDepth = 0;
+    let isInternalDrag = false;
 
     const isFileDrag = (e) => {
+      if (isInternalDrag) return false;
       const dt = e.dataTransfer;
       if (!dt || !dt.types) return false;
       return Array.from(dt.types).includes('Files');
     };
 
     const showOverlay = () => {
+      if (isInternalDrag) return;
       if (state.session) {
         $('dropOverlayTitle').textContent = 'Drop photos & videos to back up';
         $('dropOverlaySub').textContent = 'Saved in full quality · Folders supported';
@@ -7438,15 +7491,39 @@
       overlay.classList.add('hidden');
     };
 
+    // Track drags originating inside this webpage (e.g., accidentally dragging a thumbnail or link)
+    document.addEventListener(
+      'dragstart',
+      () => {
+        isInternalDrag = true;
+        hideOverlay();
+      },
+      true
+    );
+    document.addEventListener(
+      'dragend',
+      () => {
+        isInternalDrag = false;
+        hideOverlay();
+      },
+      true
+    );
+
     window.addEventListener('dragenter', (e) => {
-      if (!isFileDrag(e)) return;
+      if (isInternalDrag || !isFileDrag(e)) {
+        hideOverlay();
+        return;
+      }
       e.preventDefault();
       dragDepth++;
       showOverlay();
     });
 
     window.addEventListener('dragover', (e) => {
-      if (!isFileDrag(e)) return;
+      if (isInternalDrag || !isFileDrag(e)) {
+        hideOverlay();
+        return;
+      }
       e.preventDefault();
       if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
       if (overlay.classList.contains('hidden')) {
@@ -7462,11 +7539,26 @@
       }
     });
 
-    window.addEventListener('dragend', hideOverlay);
-    window.addEventListener('blur', hideOverlay);
+    window.addEventListener('dragend', () => {
+      isInternalDrag = false;
+      hideOverlay();
+    });
+    window.addEventListener('blur', () => {
+      isInternalDrag = false;
+      hideOverlay();
+    });
 
     window.addEventListener('drop', async (e) => {
-      if (!isFileDrag(e)) return;
+      const wasInternal = isInternalDrag;
+      isInternalDrag = false;
+      if (wasInternal || !isFileDrag(e)) {
+        hideOverlay();
+        return;
+      }
+      if (!e.dataTransfer || (e.dataTransfer.files.length === 0 && (!e.dataTransfer.items || e.dataTransfer.items.length === 0))) {
+        hideOverlay();
+        return;
+      }
       e.preventDefault();
       hideOverlay();
 

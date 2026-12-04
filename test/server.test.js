@@ -7994,3 +7994,97 @@ test('69) Stealth Admin Lockdown: unauth & non-admin get 404 on /admin & /api/ad
   });
   assert.equal(adminTokenRes.status, 200);
 });
+
+
+test('70) Proxy re-upload guard: registered proxy SHA-256, PHOTOHUB_PROXY_<prefix> upload & presign, and embedded PHOTOHUB_PROXY: tag skip cleanly without duplicating masters', async (t) => {
+  const ctx = await startTestServer({
+    apiKey: 'proxy-guard-key-70',
+    requireAuth: true,
+    s3Endpoint: 'http://127.0.0.1:9',
+    s3Region: 'g',
+    s3Bucket: 'photohub-70',
+    s3AccessKeyId: 'ak-70',
+    s3SecretAccessKey: 'sk-70',
+    s3ForcePathStyle: true,
+    rateLimitEnabled: false,
+  });
+  t.after(() => ctx.cleanup());
+
+  const headers = { Authorization: 'Bearer proxy-guard-key-70' };
+
+  // 1. Upload original master photo
+  const masterBuf = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.alloc(400, 0x31)]);
+  const masterHash = crypto.createHash('sha256').update(masterBuf).digest('hex');
+  const upMaster = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'image/jpeg', 'X-File-Name': 'FAMILY_ORIG.JPG' },
+    body: masterBuf,
+  });
+  assert.equal(upMaster.status, 200);
+
+  // 2. Register a proxy SHA-256 for this master
+  const proxyBuf = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.alloc(120, 0x44)]);
+  const proxyHash = crypto.createHash('sha256').update(proxyBuf).digest('hex');
+  const regRes = await ctx.request('/api/proxy/register', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      masterHash,
+      proxyHash,
+      deviceProxySize: proxyBuf.length,
+    }),
+  });
+  assert.equal(regRes.status, 200);
+
+  // 3. Re-uploading the registered proxy bytes must return { deduplicated: true, isProxy: true, skipped: true } without adding a new master
+  const reupProxy = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'image/jpeg', 'X-File-Name': 'RENAMED_COPY.JPG' },
+    body: proxyBuf,
+  });
+  assert.equal(reupProxy.status, 200);
+  const reupProxyJson = await reupProxy.json();
+  assert.equal(reupProxyJson.deduplicated, true);
+  assert.equal(reupProxyJson.isProxy, true);
+  assert.equal(reupProxyJson.skipped, true);
+  assert.equal(reupProxyJson.masterHash, masterHash);
+
+  // 4. Uploading a new-bytes file named PHOTOHUB_PROXY_<masterPrefix16>_photo.jpg skips cleanly
+  const reencodedProxyBuf = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.alloc(140, 0x55)]);
+  const reencodedHash = crypto.createHash('sha256').update(reencodedProxyBuf).digest('hex');
+  const namedProxyName = `PHOTOHUB_PROXY_${masterHash.slice(0, 16)}_photo.jpg`;
+  const reupNamed = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'image/jpeg', 'X-File-Name': namedProxyName },
+    body: reencodedProxyBuf,
+  });
+  assert.equal(reupNamed.status, 200);
+  const reupNamedJson = await reupNamed.json();
+  assert.equal(reupNamedJson.deduplicated, true);
+  assert.equal(reupNamedJson.isProxy, true);
+  assert.equal(reupNamedJson.skipped, true);
+  assert.equal(reupNamedJson.masterHash, masterHash);
+
+  // 5. Presigning a file named PHOTOHUB_PROXY_<masterPrefix16>_photo.jpg skips cleanly with zero uploadUrl / zero reservation
+  const presignNamed = await ctx.request('/api/upload/presign', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      expectedHash: reencodedHash,
+      fileName: namedProxyName,
+      fileSize: reencodedProxyBuf.length,
+    }),
+  });
+  assert.equal(presignNamed.status, 200);
+  const presignNamedJson = await presignNamed.json();
+  assert.equal(presignNamedJson.deduplicated, true);
+  assert.equal(presignNamedJson.isProxy, true);
+  assert.equal(presignNamedJson.skipped, true);
+  assert.equal(presignNamedJson.masterHash, masterHash);
+  assert.equal(presignNamedJson.uploadUrl, undefined);
+
+  // 6. Confirm only 1 master exists in /api/photos (zero duplicate proxy masters created)
+  const listJson = await (await ctx.request('/api/photos', { headers })).json();
+  assert.equal(listJson.total, 1);
+  assert.equal(listJson.photos[0].hash, masterHash);
+});

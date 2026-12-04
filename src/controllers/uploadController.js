@@ -16,6 +16,7 @@ const {
   assertWithinQuota,
   sanitizeFilename,
   resolveCaptureDate,
+  extractProxyHintHex,
 } = require('../services/storageService');
 const {
   isS3Configured,
@@ -322,7 +323,9 @@ function createUploadController({
           return res.json({
             success: true,
             alreadyExists: true,
+            deduplicated: true,
             isProxy,
+            skipped: isProxy,
             isProtectedOriginal: keepOriginalOnDevice,
             keepOriginalOnDevice,
             checksumVerified: !isProxy,
@@ -331,7 +334,30 @@ function createUploadController({
             masterHash: lookupResult.masterHash,
             serverSha256: existing.diskHash || existing.hash,
             savedPath: existing.relativePath,
+            ...(isProxy ? { message: 'Proxy media skipped; original already stored.' } : {}),
           });
+        }
+
+        // Proxy filename prefix guard on presign (`PHOTOHUB_PROXY_<masterPrefix>_...`)
+        const proxyPrefix = extractProxyHintHex(fileName, null, null);
+        if (proxyPrefix && typeof hashIndex.findByMasterHashPrefix === 'function') {
+          const matchedMaster = hashIndex.findByMasterHashPrefix(proxyPrefix);
+          if (matchedMaster && matchedMaster.record) {
+            return res.json({
+              success: true,
+              alreadyExists: true,
+              deduplicated: true,
+              isProxy: true,
+              skipped: true,
+              checksumVerified: false,
+              canDelete: false,
+              canReplaceWithProxy: false,
+              masterHash: matchedMaster.masterHash,
+              serverSha256: matchedMaster.masterHash,
+              savedPath: matchedMaster.record.relativePath,
+              message: 'Proxy media skipped; original already stored.',
+            });
+          }
         }
 
         const quotaBytes = contextService.getQuotaBytesForContext(req.userContext);
