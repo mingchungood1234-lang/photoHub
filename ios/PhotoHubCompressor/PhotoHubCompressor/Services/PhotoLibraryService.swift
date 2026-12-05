@@ -960,7 +960,7 @@ final class PhotoLibraryService {
         for i in 0..<assets.count {
             let asset = assets.object(at: i)
             for res in PHAssetResource.assetResources(for: asset) {
-                if let foundPrefix = ProxyGenerator.extractMasterHashPrefix(fromFilename: res.originalFilename),
+                if let foundPrefix = ProxyGenerator.extractMasterHashPrefix(fromProxyFilename: res.originalFilename),
                    foundPrefix == prefix {
                     return asset.localIdentifier
                 }
