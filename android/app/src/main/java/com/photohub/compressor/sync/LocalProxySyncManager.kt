@@ -111,7 +111,10 @@ class LocalProxySyncManager private constructor(context: Context) {
                     saveToPhotosApp = false,
                     forceAllMissingInPhotos = false
                 )
-                repairMisdatedLocalProxies(fetched)
+                scope.launch(Dispatchers.IO) {
+                    kotlinx.coroutines.delay(10_000L)
+                    runCatching { repairMisdatedLocalProxies(fetched) }
+                }
             } catch (_: Exception) {
                 // Silent on launch; errors surface on Server tab
             }

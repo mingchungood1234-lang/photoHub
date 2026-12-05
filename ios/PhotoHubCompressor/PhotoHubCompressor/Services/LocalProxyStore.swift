@@ -162,12 +162,16 @@ final class LocalProxyStore {
         if let cached = indexMemoryCache[key] {
             return cached
         }
-        guard let data = try? Data(contentsOf: url),
-              let decoded = try? JSONDecoder().decode([ServerPhoto].self, from: data) else {
+        guard let data = try? Data(contentsOf: url) else {
             return []
         }
-        indexMemoryCache[key] = decoded
-        return decoded
+        if let decoded = try? JSONDecoder().decode(LossyDecodableArray<ServerPhoto>.self, from: data) {
+            indexMemoryCache[key] = decoded.elements
+            return decoded.elements
+        }
+        // Corrupted/stale cache file: remove it so future launches stay clean.
+        try? fm.removeItem(at: url)
+        return []
     }
 
     private func scheduleIndexFlushLocked(url: URL, immediate: Bool = false) {

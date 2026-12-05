@@ -24,6 +24,7 @@ final class LocalProxySyncManager: ObservableObject {
     private let lock = NSLock()
     private var activeTask: Task<Void, Never>?
     private var favoritesSyncTask: Task<Void, Never>?
+    private var dateRepairTask: Task<Void, Never>?
 
     private init() {}
 
@@ -105,12 +106,27 @@ final class LocalProxySyncManager: ObservableObject {
                 await MainActor.run {
                     self.syncAppleFavoritesToServer(settings: settings)
                 }
-                await self.repairMisdatedLocalProxies(serverPhotos: fetched)
+                self.scheduleDeferredProxyDateRepair(serverPhotos: fetched)
             } catch {
                 // Silent on launch; errors surface interactively on the Server tab.
             }
         }
         activeTask = task
+        lock.unlock()
+    }
+
+    /// Schedules the one-time proxy date repair pass strictly off the launch critical path
+    /// (10s delay, `.background` priority) so launch UI and initial sync never compete with PhotoKit writes.
+    private func scheduleDeferredProxyDateRepair(serverPhotos: [ServerPhoto]) {
+        let repairKey = "photohub_proxy_date_repair_v1"
+        guard !UserDefaults.standard.bool(forKey: repairKey), !serverPhotos.isEmpty else { return }
+        lock.lock()
+        dateRepairTask?.cancel()
+        dateRepairTask = Task.detached(priority: .background) { [weak self] in
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            await self.repairMisdatedLocalProxies(serverPhotos: serverPhotos)
+        }
         lock.unlock()
     }
 
@@ -161,6 +177,9 @@ final class LocalProxySyncManager: ObservableObject {
             return
         }
 
+        await MainActor.run {
+            BackgroundBackupManager.shared.beginRestorePause()
+        }
         let succeeded: Bool = await withCheckedContinuation { continuation in
             PHPhotoLibrary.shared().performChanges({
                 for item in updates {
@@ -170,6 +189,9 @@ final class LocalProxySyncManager: ObservableObject {
             }, completionHandler: { ok, _ in
                 continuation.resume(returning: ok)
             })
+        }
+        await MainActor.run {
+            BackgroundBackupManager.shared.endRestorePause()
         }
         if succeeded {
             UserDefaults.standard.set(true, forKey: repairKey)

@@ -56,7 +56,7 @@ private struct DeleteConfirmPrompt {
     let proxiedCount: Int
 }
 
-private struct CloudGalleryStats {
+private struct CloudGalleryStats: Sendable {
     var unproxiedPhotos: [ServerPhoto] = []
     var favoriteCount: Int = 0
     var protectedCount: Int = 0
@@ -119,6 +119,8 @@ struct ServerGalleryView: View {
     @State private var visibleFlatPhotos: [ServerPhoto] = []
     @State private var visibleIndexByHash: [String: Int] = [:]
     @State private var reconcileTask: Task<Void, Never>?
+    @State private var timelineBuildTask: Task<Void, Never>?
+    @State private var localStoreDebounceTask: Task<Void, Never>?
     @State private var lastServerSyncDate: Date = .distantPast
     @State private var filterMode: ServerGalleryFilter = .all
     @State private var mediaTypeFilter: ServerMediaTypeFilter = .all
@@ -710,10 +712,17 @@ struct ServerGalleryView: View {
                 batchTask?.cancel()
                 restoreTask?.cancel()
                 reconcileTask?.cancel()
+                timelineBuildTask?.cancel()
+                localStoreDebounceTask?.cancel()
                 PhotoLibraryService.stopPreheatingNativeGalleryThumbnails()
             }
             .onReceive(NotificationCenter.default.publisher(for: .localProxyStoreDidChange)) { _ in
-                loadFromLocalStore()
+                localStoreDebounceTask?.cancel()
+                localStoreDebounceTask = Task {
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    guard !Task.isCancelled else { return }
+                    loadFromLocalStore()
+                }
             }
             .sheet(item: $selectedPhoto) { photo in
                 let galleryList: [ServerPhoto] = {
@@ -2193,48 +2202,69 @@ struct ServerGalleryView: View {
         .padding(.trailing, 2)
     }
 
+    private static func photoListFingerprint(_ list: [ServerPhoto]) -> Int {
+        var hasher = Hasher()
+        hasher.combine(list.count)
+        for p in list {
+            hasher.combine(p.hash)
+            hasher.combine(p.photoDate)
+            hasher.combine(p.takenAt)
+            hasher.combine(p.createdAt)
+            hasher.combine(p.isFavorite)
+            hasher.combine(p.hasProxy)
+            hasher.combine(p.hasPreview)
+            hasher.combine(p.keepOriginalOnDevice)
+            hasher.combine(p.deletedAt)
+        }
+        return hasher.finalize()
+    }
+
     private func rebuildTimeline() {
-        stats = CloudGalleryStats.compute(photos: photos, locallyProtectedHashes: locallyProtectedHashes)
-        let built = ServerTimelineBuilder.build(
-            photos: activeSourcePhotos,
-            filterMode: filterMode,
-            mediaTypeFilter: mediaTypeFilter,
-            grouping: timelineGrouping,
-            searchQuery: searchQuery,
-            locallyProtectedHashes: locallyProtectedHashes
-        )
-        let orderedSections: [ServerTimelineSection] = sortOldestFirst
-            ? built.sections.reversed().map { sec in
-                ServerTimelineSection(
-                    id: sec.id,
-                    anchorId: sec.anchorId,
-                    year: sec.year,
-                    yearLabel: sec.yearLabel,
-                    startsNewYear: sec.startsNewYear,
-                    title: sec.title,
-                    scrubLabel: sec.scrubLabel,
-                    subtitle: sec.subtitle,
-                    photos: sec.photos.reversed()
-                )
+        let allPhotos = photos
+        let sourcePhotos = activeSourcePhotos
+        let currentFilterMode = filterMode
+        let currentMediaTypeFilter = mediaTypeFilter
+        let currentGrouping = timelineGrouping
+        let currentSearchQuery = searchQuery
+        let currentProtected = locallyProtectedHashes
+        let oldestFirst = sortOldestFirst
+
+        timelineBuildTask?.cancel()
+        timelineBuildTask = Task.detached(priority: .userInitiated) {
+            let computedStats = CloudGalleryStats.compute(
+                photos: allPhotos,
+                locallyProtectedHashes: currentProtected
+            )
+            if Task.isCancelled { return }
+            let built = ServerTimelineBuilder.build(
+                photos: sourcePhotos,
+                filterMode: currentFilterMode,
+                mediaTypeFilter: currentMediaTypeFilter,
+                grouping: currentGrouping,
+                searchQuery: currentSearchQuery,
+                locallyProtectedHashes: currentProtected,
+                sortOldestFirst: oldestFirst
+            )
+            if Task.isCancelled { return }
+            let flat = built.sections.flatMap(\.photos)
+            var idxMap: [String: Int] = [:]
+            idxMap.reserveCapacity(flat.count)
+            for (i, p) in flat.enumerated() {
+                idxMap[p.hash.lowercased()] = i
             }
-            : built.sections
-        timelineData = ServerTimelineData(
-            sections: orderedSections,
-            years: sortOldestFirst ? built.years.reversed() : built.years
-        )
-        let flat = orderedSections.flatMap(\.photos)
-        visibleFlatPhotos = flat
-        var idxMap: [String: Int] = [:]
-        idxMap.reserveCapacity(flat.count)
-        for (i, p) in flat.enumerated() {
-            idxMap[p.hash.lowercased()] = i
+            if Task.isCancelled { return }
+            await MainActor.run {
+                stats = computedStats
+                timelineData = built
+                visibleFlatPhotos = flat
+                visibleIndexByHash = idxMap
+                if let selectedYearAnchor,
+                   built.years.contains(where: { $0.anchorId == selectedYearAnchor }) {
+                    return
+                }
+                selectedYearAnchor = built.years.first?.anchorId
+            }
         }
-        visibleIndexByHash = idxMap
-        if let selectedYearAnchor,
-           built.years.contains(where: { $0.anchorId == selectedYearAnchor }) {
-            return
-        }
-        selectedYearAnchor = built.years.first?.anchorId
     }
 
     private func preheatUpcomingThumbnails(aroundHash normHash: String) {
@@ -2305,11 +2335,16 @@ struct ServerGalleryView: View {
             apiKey: settings.apiKey
         )
         if !cached.isEmpty || photos.isEmpty {
-            let changed = cached.count != photos.count || cached.first?.hash != photos.first?.hash
+            let oldFingerprint = Self.photoListFingerprint(photos)
+            let newFingerprint = Self.photoListFingerprint(cached)
+            guard oldFingerprint != newFingerprint || (timelineData.sections.isEmpty && !cached.isEmpty) else {
+                return
+            }
+            let headChanged = cached.count != photos.count || cached.first?.hash != photos.first?.hash
             photos = cached
             refreshLocallyProtectedHashes()
             rebuildTimeline()
-            if changed && !cached.isEmpty {
+            if headChanged && !cached.isEmpty {
                 primeAndReconcileNativeGalleryAsync(for: cached, forceReconcile: false)
             }
         }
@@ -2338,7 +2373,7 @@ struct ServerGalleryView: View {
             let fetched = try await client.fetchAllServerPhotos(sync: true) { partial, tc in
                 Task { @MainActor in
                     trashCount = tc
-                    if partial.count >= 300 {
+                    if photos.isEmpty && !partial.isEmpty {
                         photos = partial
                         if !isViewingTrash { rebuildTimeline() }
                     }
@@ -2383,7 +2418,7 @@ struct ServerGalleryView: View {
     }
 }
 
-private struct ServerTimelineYearSummary: Identifiable, Equatable {
+private struct ServerTimelineYearSummary: Identifiable, Equatable, Sendable {
     let year: Int?
     let label: String
     let anchorId: String
@@ -2393,7 +2428,7 @@ private struct ServerTimelineYearSummary: Identifiable, Equatable {
     var id: String { anchorId }
 }
 
-private struct ServerTimelineSection: Identifiable {
+private struct ServerTimelineSection: Identifiable, Sendable {
     let id: String
     let anchorId: String
     let year: Int?
@@ -2405,54 +2440,39 @@ private struct ServerTimelineSection: Identifiable {
     let photos: [ServerPhoto]
 }
 
-private struct ServerTimelineData {
+private struct ServerTimelineData: Sendable {
     let sections: [ServerTimelineSection]
     let years: [ServerTimelineYearSummary]
 
     static let empty = ServerTimelineData(sections: [], years: [])
 }
 
-@MainActor
 private enum ServerTimelineBuilder {
-    private static let sameYearDayFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.setLocalizedDateFormatFromTemplate("EEEMMMd")
-        return f
-    }()
-
-    private static let otherYearDayFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.setLocalizedDateFormatFromTemplate("yMMMd")
-        return f
-    }()
-
-    private static let monthYearFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.setLocalizedDateFormatFromTemplate("yMMMM")
-        return f
-    }()
-
-    private static let scrubMonthYearFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.setLocalizedDateFormatFromTemplate("yMMM")
-        return f
-    }()
-
-    private static let monthFullSearchFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "MMMM MMM yyyy"
-        return f
-    }()
-
     static func build(
         photos: [ServerPhoto],
         filterMode: ServerGalleryFilter,
         mediaTypeFilter: ServerMediaTypeFilter,
         grouping: ServerTimelineGrouping,
         searchQuery: String = "",
-        locallyProtectedHashes: Set<String> = []
+        locallyProtectedHashes: Set<String> = [],
+        sortOldestFirst: Bool = false
     ) -> ServerTimelineData {
+        let sameYearDayFormatter = DateFormatter()
+        sameYearDayFormatter.setLocalizedDateFormatFromTemplate("EEEMMMd")
+
+        let otherYearDayFormatter = DateFormatter()
+        otherYearDayFormatter.setLocalizedDateFormatFromTemplate("yMMMd")
+
+        let monthYearFormatter = DateFormatter()
+        monthYearFormatter.setLocalizedDateFormatFromTemplate("yMMMM")
+
+        let scrubMonthYearFormatter = DateFormatter()
+        scrubMonthYearFormatter.setLocalizedDateFormatFromTemplate("yMMM")
+
+        let monthFullSearchFormatter = DateFormatter()
+        monthFullSearchFormatter.locale = Locale(identifier: "en_US_POSIX")
+        monthFullSearchFormatter.dateFormat = "MMMM MMM yyyy"
+
         let tokens = searchQuery
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
@@ -2504,13 +2524,18 @@ private enum ServerTimelineBuilder {
         let yestComps = calendar.dateComponents([.year, .month, .day], from: yesterdayDate)
         let yesterdayKey = String(format: "%04d-%02d-%02d", yestComps.year ?? currentYear, yestComps.month ?? 1, yestComps.day ?? 1)
 
+        struct SortableEntry {
+            let photo: ServerPhoto
+            let sortTimestamp: TimeInterval
+        }
+
         struct TempBucket {
             let key: String
             let year: Int?
             let yearLabel: String
             let title: String
             let scrubLabel: String
-            var photos: [ServerPhoto]
+            var entries: [SortableEntry]
         }
 
         var bucketByKey: [String: TempBucket] = [:]
@@ -2518,6 +2543,7 @@ private enum ServerTimelineBuilder {
         for photo in filtered {
             let dayKey = photo.canonicalDayKey
             let localDate = photo.canonicalLocalDayDate
+            let entry = SortableEntry(photo: photo, sortTimestamp: photo.sortTimestamp)
 
             let key: String
             let year: Int?
@@ -2563,7 +2589,7 @@ private enum ServerTimelineBuilder {
             }
 
             if var existing = bucketByKey[key] {
-                existing.photos.append(photo)
+                existing.entries.append(entry)
                 bucketByKey[key] = existing
             } else {
                 bucketByKey[key] = TempBucket(
@@ -2572,7 +2598,7 @@ private enum ServerTimelineBuilder {
                     yearLabel: yearLabel,
                     title: title,
                     scrubLabel: scrubLabel,
-                    photos: [photo]
+                    entries: [entry]
                 )
             }
         }
@@ -2582,25 +2608,24 @@ private enum ServerTimelineBuilder {
                 if lhs.key == "undated" && rhs.key == "undated" { return false }
                 if lhs.key == "undated" { return false }
                 if rhs.key == "undated" { return true }
-                return lhs.key > rhs.key
+                return sortOldestFirst ? (lhs.key < rhs.key) : (lhs.key > rhs.key)
             }
             .map { bucket in
                 var sortedBucket = bucket
-                sortedBucket.photos.sort { lhs, rhs in
-                    switch (lhs.intraDaySortDate, rhs.intraDaySortDate) {
-                    case let (ld?, rd?):
-                        if ld != rd { return ld > rd }
-                    case (.some, .none):
-                        return true
-                    case (.none, .some):
-                        return false
-                    case (.none, .none):
-                        break
+                sortedBucket.entries.sort { lhs, rhs in
+                    if lhs.sortTimestamp != rhs.sortTimestamp {
+                        return sortOldestFirst
+                            ? (lhs.sortTimestamp < rhs.sortTimestamp)
+                            : (lhs.sortTimestamp > rhs.sortTimestamp)
                     }
-                    if lhs.originalName != rhs.originalName {
-                        return lhs.originalName > rhs.originalName
+                    if lhs.photo.originalName != rhs.photo.originalName {
+                        return sortOldestFirst
+                            ? (lhs.photo.originalName < rhs.photo.originalName)
+                            : (lhs.photo.originalName > rhs.photo.originalName)
                     }
-                    return lhs.hash > rhs.hash
+                    return sortOldestFirst
+                        ? (lhs.photo.hash < rhs.photo.hash)
+                        : (lhs.photo.hash > rhs.photo.hash)
                 }
                 return sortedBucket
             }
@@ -2616,8 +2641,9 @@ private enum ServerTimelineBuilder {
             let startsNewYear = (bucket.yearLabel != prevYearLabel)
             prevYearLabel = bucket.yearLabel
 
-            let totalCount = bucket.photos.count
-            let videoCount = bucket.photos.reduce(into: 0) { count, item in
+            let orderedPhotos = bucket.entries.map(\.photo)
+            let totalCount = orderedPhotos.count
+            let videoCount = orderedPhotos.reduce(into: 0) { count, item in
                 if item.isVideo { count += 1 }
             }
             let photoCount = max(0, totalCount - videoCount)
@@ -2641,7 +2667,7 @@ private enum ServerTimelineBuilder {
                     title: bucket.title,
                     scrubLabel: bucket.scrubLabel,
                     subtitle: subtitle,
-                    photos: bucket.photos
+                    photos: orderedPhotos
                 )
             )
 

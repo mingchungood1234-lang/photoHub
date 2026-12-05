@@ -290,7 +290,7 @@ data class ServerPhoto(
             for (i in 0 until arr.length()) {
                 val item = arr.optJSONObject(i) ?: continue
                 if (item.optString("hash").isNotBlank()) {
-                    out.add(fromJson(item))
+                    runCatching { fromJson(item) }.getOrNull()?.let { out.add(it) }
                 }
             }
             return out

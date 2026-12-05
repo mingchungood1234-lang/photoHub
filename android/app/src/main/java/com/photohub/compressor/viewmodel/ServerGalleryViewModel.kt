@@ -258,13 +258,18 @@ object ServerTimelineBuilder {
         val monthYearFmt = SimpleDateFormat("MMMM yyyy", Locale.getDefault())
         val scrubMonthFmt = SimpleDateFormat("MMM yyyy", Locale.getDefault())
 
+        data class SortableEntry(
+            val photo: ServerPhoto,
+            val sortMs: Long?
+        )
+
         data class Bucket(
             val key: String,
             val year: Int?,
             val yearLabel: String,
             val title: String,
             val scrubLabel: String,
-            val photos: MutableList<ServerPhoto> = mutableListOf()
+            val entries: MutableList<SortableEntry> = mutableListOf()
         )
 
         val bucketByKey = HashMap<String, Bucket>()
@@ -272,6 +277,7 @@ object ServerTimelineBuilder {
         for (photo in filtered) {
             val dayKey = photo.canonicalDayKey
             val localDayMs = photo.canonicalLocalDayMs
+            val entry = SortableEntry(photo, photo.intraDaySortMs)
             val key: String
             val year: Int?
             val yearLabel: String
@@ -318,9 +324,9 @@ object ServerTimelineBuilder {
 
             val existing = bucketByKey[key]
             if (existing != null) {
-                existing.photos.add(photo)
+                existing.entries.add(entry)
             } else {
-                bucketByKey[key] = Bucket(key, year, yearLabel, title, scrubLabel, mutableListOf(photo))
+                bucketByKey[key] = Bucket(key, year, yearLabel, title, scrubLabel, mutableListOf(entry))
             }
         }
 
@@ -333,15 +339,16 @@ object ServerTimelineBuilder {
             }
         }
         for (b in buckets) {
-            b.photos.sortWith { lhs, rhs ->
-                val ld = lhs.intraDaySortMs
-                val rd = rhs.intraDaySortMs
+            b.entries.sortWith { lhs, rhs ->
+                val ld = lhs.sortMs
+                val rd = rhs.sortMs
                 when {
                     ld != null && rd != null && ld != rd -> rd.compareTo(ld)
                     ld != null && rd == null -> -1
                     ld == null && rd != null -> 1
-                    lhs.originalName != rhs.originalName -> rhs.originalName.compareTo(lhs.originalName)
-                    else -> rhs.hash.compareTo(lhs.hash)
+                    lhs.photo.originalName != rhs.photo.originalName ->
+                        rhs.photo.originalName.compareTo(lhs.photo.originalName)
+                    else -> rhs.photo.hash.compareTo(lhs.photo.hash)
                 }
             }
         }
@@ -354,8 +361,9 @@ object ServerTimelineBuilder {
         for (b in buckets) {
             val startsNewYear = (b.yearLabel != prevYearLabel)
             prevYearLabel = b.yearLabel
-            val totalCount = b.photos.size
-            val videoCount = b.photos.count { it.isVideo }
+            val sortedPhotos = b.entries.map { it.photo }
+            val totalCount = sortedPhotos.size
+            val videoCount = sortedPhotos.count { it.isVideo }
             val photoCount = (totalCount - videoCount).coerceAtLeast(0)
             val subtitle = when {
                 photoCount > 0 && videoCount > 0 ->
@@ -374,7 +382,7 @@ object ServerTimelineBuilder {
                     title = b.title,
                     scrubLabel = b.scrubLabel,
                     subtitle = subtitle,
-                    photos = b.photos
+                    photos = sortedPhotos
                 )
             )
 

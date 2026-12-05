@@ -97,6 +97,109 @@ struct ServerPhoto: Codable, Identifiable, Hashable, Sendable {
     var isProxiedOnDevice: Bool? = nil
     var createdAt: String? = nil
 
+    private enum CodingKeys: String, CodingKey {
+        case hash, originalName, size, photoDate, takenAt, uploadedAt, savedPath
+        case hasProxy, hasPreview, proxyHash, proxySize, hasVideoProxy, videoProxySize
+        case keepOriginalOnDevice, isFavorite, deletedAt, daysRemaining
+        case cameraModel, gpsLat, gpsLng, locationLabel, albumIds
+        case hasOriginal, isProxiedOnDevice, createdAt
+    }
+
+    init(
+        hash: String,
+        originalName: String,
+        size: Int64,
+        photoDate: String,
+        takenAt: String?,
+        uploadedAt: String,
+        savedPath: String,
+        hasProxy: Bool?,
+        hasPreview: Bool?,
+        proxyHash: String?,
+        proxySize: Int64?,
+        hasVideoProxy: Bool?,
+        videoProxySize: Int64?,
+        keepOriginalOnDevice: Bool?,
+        isFavorite: Bool? = nil,
+        deletedAt: String? = nil,
+        daysRemaining: Int? = nil,
+        cameraModel: String? = nil,
+        gpsLat: Double? = nil,
+        gpsLng: Double? = nil,
+        locationLabel: String? = nil,
+        albumIds: [String]? = nil,
+        hasOriginal: Bool? = nil,
+        isProxiedOnDevice: Bool? = nil,
+        createdAt: String? = nil
+    ) {
+        self.hash = hash
+        self.originalName = originalName
+        self.size = size
+        self.photoDate = photoDate
+        self.takenAt = takenAt
+        self.uploadedAt = uploadedAt
+        self.savedPath = savedPath
+        self.hasProxy = hasProxy
+        self.hasPreview = hasPreview
+        self.proxyHash = proxyHash
+        self.proxySize = proxySize
+        self.hasVideoProxy = hasVideoProxy
+        self.videoProxySize = videoProxySize
+        self.keepOriginalOnDevice = keepOriginalOnDevice
+        self.isFavorite = isFavorite
+        self.deletedAt = deletedAt
+        self.daysRemaining = daysRemaining
+        self.cameraModel = cameraModel
+        self.gpsLat = gpsLat
+        self.gpsLng = gpsLng
+        self.locationLabel = locationLabel
+        self.albumIds = albumIds
+        self.hasOriginal = hasOriginal
+        self.isProxiedOnDevice = isProxiedOnDevice
+        self.createdAt = createdAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawHash = (try? c.decodeIfPresent(String.self, forKey: .hash))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !rawHash.isEmpty else {
+            throw DecodingError.dataCorruptedError(forKey: .hash, in: c, debugDescription: "Missing or empty ServerPhoto.hash")
+        }
+        self.hash = rawHash
+        self.originalName = (try? c.decodeIfPresent(String.self, forKey: .originalName)) ?? ""
+        if let v = try? c.decodeIfPresent(Int64.self, forKey: .size) {
+            self.size = v
+        } else if let v = try? c.decodeIfPresent(Double.self, forKey: .size) {
+            self.size = Int64(v)
+        } else if let s = try? c.decodeIfPresent(String.self, forKey: .size), let v = Int64(s) {
+            self.size = v
+        } else {
+            self.size = 0
+        }
+        self.photoDate = (try? c.decodeIfPresent(String.self, forKey: .photoDate)) ?? ""
+        self.takenAt = try? c.decodeIfPresent(String.self, forKey: .takenAt)
+        self.uploadedAt = (try? c.decodeIfPresent(String.self, forKey: .uploadedAt)) ?? ""
+        self.savedPath = (try? c.decodeIfPresent(String.self, forKey: .savedPath)) ?? ""
+        self.hasProxy = try? c.decodeIfPresent(Bool.self, forKey: .hasProxy)
+        self.hasPreview = try? c.decodeIfPresent(Bool.self, forKey: .hasPreview)
+        self.proxyHash = try? c.decodeIfPresent(String.self, forKey: .proxyHash)
+        self.proxySize = try? c.decodeIfPresent(Int64.self, forKey: .proxySize)
+        self.hasVideoProxy = try? c.decodeIfPresent(Bool.self, forKey: .hasVideoProxy)
+        self.videoProxySize = try? c.decodeIfPresent(Int64.self, forKey: .videoProxySize)
+        self.keepOriginalOnDevice = try? c.decodeIfPresent(Bool.self, forKey: .keepOriginalOnDevice)
+        self.isFavorite = try? c.decodeIfPresent(Bool.self, forKey: .isFavorite)
+        self.deletedAt = try? c.decodeIfPresent(String.self, forKey: .deletedAt)
+        self.daysRemaining = try? c.decodeIfPresent(Int.self, forKey: .daysRemaining)
+        self.cameraModel = try? c.decodeIfPresent(String.self, forKey: .cameraModel)
+        self.gpsLat = try? c.decodeIfPresent(Double.self, forKey: .gpsLat)
+        self.gpsLng = try? c.decodeIfPresent(Double.self, forKey: .gpsLng)
+        self.locationLabel = try? c.decodeIfPresent(String.self, forKey: .locationLabel)
+        self.albumIds = try? c.decodeIfPresent([String].self, forKey: .albumIds)
+        self.hasOriginal = try? c.decodeIfPresent(Bool.self, forKey: .hasOriginal)
+        self.isProxiedOnDevice = try? c.decodeIfPresent(Bool.self, forKey: .isProxiedOnDevice)
+        self.createdAt = try? c.decodeIfPresent(String.self, forKey: .createdAt)
+    }
+
     var id: String { hash }
 
     var isProtectedOriginal: Bool {
@@ -151,6 +254,14 @@ struct ServerPhoto: Codable, Identifiable, Hashable, Sendable {
         Self.parseDate(createdAt) ?? Self.parseDate(takenAt) ?? Self.parseDate(uploadedAt) ?? canonicalLocalDayDate
     }
 
+    /// Lock-free numeric sort key (`timeIntervalSince1970`) for O(N) precomputation before timeline sorting.
+    var sortTimestamp: TimeInterval {
+        if let d = intraDaySortDate {
+            return d.timeIntervalSince1970
+        }
+        return -.greatestFiniteMagnitude
+    }
+
     /// Safe detail display date: returns exact `takenAt` / `createdAt` when its local day agrees with `photoDate`
     /// (or when `photoDate` is absent). Returns `nil` if no exact capture timestamp exists (never falls back to
     /// `uploadedAt` or noon `canonicalLocalDayDate`) so undated photos never display fake upload or 12:00 PM times.
@@ -170,6 +281,7 @@ struct ServerPhoto: Codable, Identifiable, Hashable, Sendable {
         return exact
     }
 
+    private static let detailFormatterLock = NSLock()
     private static let detailDateTimeFormatter: DateFormatter = {
         let f = DateFormatter()
         f.timeZone = TimeZone.current
@@ -188,14 +300,19 @@ struct ServerPhoto: Codable, Identifiable, Hashable, Sendable {
 
     /// Human-readable detail timestamp in `TimeZone.current`:
     /// shows date + time when an exact capture timestamp exists, or date-only (never fake 12:00 PM / upload time).
+    /// NOTE: Always compute dates BEFORE acquiring `detailFormatterLock` so locks can never nest.
     var formattedDetailTimestamp: String {
-        Self.dateParserLock.lock()
-        defer { Self.dateParserLock.unlock() }
         if let exact = safeDetailDisplayDate {
-            return Self.detailDateTimeFormatter.string(from: exact)
+            Self.detailFormatterLock.lock()
+            let formatted = Self.detailDateTimeFormatter.string(from: exact)
+            Self.detailFormatterLock.unlock()
+            return formatted
         }
         if let dayDate = canonicalLocalDayDate {
-            return Self.detailDateOnlyFormatter.string(from: dayDate)
+            Self.detailFormatterLock.lock()
+            let formatted = Self.detailDateOnlyFormatter.string(from: dayDate)
+            Self.detailFormatterLock.unlock()
+            return formatted
         }
         return photoDate.isEmpty ? "Undated" : photoDate
     }
@@ -210,35 +327,16 @@ struct ServerPhoto: Codable, Identifiable, Hashable, Sendable {
             ?? Self.parseDate(uploadedAt)
     }
 
-    private static let dateParserLock = NSLock()
     private static let pathDayRegex = try? NSRegularExpression(
         pattern: #"(?:^|/)(\d{4})[-_/](\d{2})[-_/](\d{2})(?:/|$)"#
     )
-    private static let isoWithFractionFormatter: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f
-    }()
-    private static let isoPlainFormatter: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime]
-        return f
-    }()
-    private static let dayOnlyFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.timeZone = TimeZone.current
-        f.dateFormat = "yyyy-MM-dd"
-        return f
-    }()
 
     private static func isValidYmdString(_ str: String) -> Bool {
-        guard str.count == 10 else { return false }
-        let parts = str.split(separator: "-")
-        guard parts.count == 3,
-              let y = Int(parts[0]),
-              let m = Int(parts[1]),
-              let d = Int(parts[2]),
+        let bytes = Array(str.utf8)
+        guard bytes.count == 10, bytes[4] == 45, bytes[7] == 45 else { return false }
+        guard let y = parseAsciiInt(bytes, start: 0, count: 4),
+              let m = parseAsciiInt(bytes, start: 5, count: 2),
+              let d = parseAsciiInt(bytes, start: 8, count: 2),
               (1970...2100).contains(y),
               (1...12).contains(m),
               (1...31).contains(d) else {
@@ -247,12 +345,23 @@ struct ServerPhoto: Codable, Identifiable, Hashable, Sendable {
         return true
     }
 
+    private static func parseAsciiInt(_ bytes: [UInt8], start: Int, count: Int) -> Int? {
+        guard start >= 0, start + count <= bytes.count else { return nil }
+        var value = 0
+        for i in start..<(start + count) {
+            let b = bytes[i]
+            guard b >= 48 && b <= 57 else { return nil }
+            value = value * 10 + Int(b - 48)
+        }
+        return value
+    }
+
     private static func parseLocalNoonDate(fromYmd ymd: String) -> Date? {
-        let parts = ymd.split(separator: "-")
-        guard parts.count == 3,
-              let y = Int(parts[0]),
-              let m = Int(parts[1]),
-              let d = Int(parts[2]) else {
+        let bytes = Array(ymd.utf8)
+        guard bytes.count == 10, bytes[4] == 45, bytes[7] == 45,
+              let y = parseAsciiInt(bytes, start: 0, count: 4),
+              let m = parseAsciiInt(bytes, start: 5, count: 2),
+              let d = parseAsciiInt(bytes, start: 8, count: 2) else {
             return nil
         }
         var comps = DateComponents()
@@ -280,19 +389,122 @@ struct ServerPhoto: Codable, Identifiable, Hashable, Sendable {
         return isValidYmdString(candidate) ? candidate : nil
     }
 
+    /// Lock-free, zero-allocation ISO-8601 and `YYYY-MM-DD` parser using POSIX `timegm`.
+    /// Supports `YYYY-MM-DDTHH:MM:SS(.frac)?(Z|±HH:MM|±HHMM)` and `YYYY-MM-DD`.
     private static func parseDate(_ raw: String?) -> Date? {
         guard let raw else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        dateParserLock.lock()
-        defer { dateParserLock.unlock() }
-        if let d = isoWithFractionFormatter.date(from: trimmed) ?? isoPlainFormatter.date(from: trimmed) {
-            return d
+        let bytes = Array(trimmed.utf8)
+        let n = bytes.count
+
+        // Fast path: `YYYY-MM-DD` (local calendar noon)
+        if n == 10 {
+            return parseLocalNoonDate(fromYmd: trimmed)
         }
-        if let day = dayOnlyFormatter.date(from: trimmed) {
-            return day.addingTimeInterval(12 * 3600)
+
+        // Fast path: ISO-8601 `YYYY-MM-DD[T| ]HH:MM:SS...`
+        guard n >= 19,
+              bytes[4] == 45, bytes[7] == 45,
+              (bytes[10] == 84 || bytes[10] == 116 || bytes[10] == 32), // 'T', 't', or ' '
+              bytes[13] == 58, bytes[16] == 58,
+              let y = parseAsciiInt(bytes, start: 0, count: 4),
+              let mo = parseAsciiInt(bytes, start: 5, count: 2),
+              let d = parseAsciiInt(bytes, start: 8, count: 2),
+              let hh = parseAsciiInt(bytes, start: 11, count: 2),
+              let mm = parseAsciiInt(bytes, start: 14, count: 2),
+              let ss = parseAsciiInt(bytes, start: 17, count: 2),
+              (1970...2100).contains(y), (1...12).contains(mo), (1...31).contains(d),
+              (0...23).contains(hh), (0...59).contains(mm), (0...60).contains(ss) else {
+            return nil
         }
-        return nil
+
+        var idx = 19
+        var fractionalSeconds: Double = 0
+        if idx < n && (bytes[idx] == 46 || bytes[idx] == 44) { // '.' or ','
+            idx += 1
+            var scale = 0.1
+            while idx < n && bytes[idx] >= 48 && bytes[idx] <= 57 {
+                fractionalSeconds += Double(bytes[idx] - 48) * scale
+                scale *= 0.1
+                idx += 1
+            }
+        }
+
+        var tzOffsetSeconds: Int = 0
+        var hasTimezone = false
+        if idx < n {
+            let c = bytes[idx]
+            if c == 90 || c == 122 { // 'Z' or 'z'
+                hasTimezone = true
+            } else if c == 43 || c == 45 { // '+' or '-'
+                let sign = (c == 43) ? 1 : -1
+                idx += 1
+                if idx + 5 <= n && bytes[idx + 2] == 58,
+                   let tzH = parseAsciiInt(bytes, start: idx, count: 2),
+                   let tzM = parseAsciiInt(bytes, start: idx + 3, count: 2) {
+                    tzOffsetSeconds = sign * (tzH * 3600 + tzM * 60)
+                    hasTimezone = true
+                } else if idx + 4 <= n,
+                          let tzH = parseAsciiInt(bytes, start: idx, count: 2),
+                          let tzM = parseAsciiInt(bytes, start: idx + 2, count: 2) {
+                    tzOffsetSeconds = sign * (tzH * 3600 + tzM * 60)
+                    hasTimezone = true
+                } else if idx + 2 <= n,
+                          let tzH = parseAsciiInt(bytes, start: idx, count: 2) {
+                    tzOffsetSeconds = sign * (tzH * 3600)
+                    hasTimezone = true
+                }
+            }
+        }
+
+        if hasTimezone {
+            var t = tm()
+            t.tm_year = Int32(y - 1900)
+            t.tm_mon = Int32(mo - 1)
+            t.tm_mday = Int32(d)
+            t.tm_hour = Int32(hh)
+            t.tm_min = Int32(mm)
+            t.tm_sec = Int32(ss)
+            let epoch = timegm(&t)
+            return Date(timeIntervalSince1970: Double(epoch) - Double(tzOffsetSeconds) + fractionalSeconds)
+        } else {
+            var comps = DateComponents()
+            comps.year = y
+            comps.month = mo
+            comps.day = d
+            comps.hour = hh
+            comps.minute = mm
+            comps.second = ss
+            guard let base = Calendar.current.date(from: comps) else { return nil }
+            return fractionalSeconds > 0 ? base.addingTimeInterval(fractionalSeconds) : base
+        }
+    }
+}
+
+/// Decodes a JSON array lossily: malformed individual elements are skipped and logged
+/// instead of failing the entire page decode.
+struct LossyDecodableArray<Element: Decodable>: Decodable {
+    let elements: [Element]
+
+    private struct AnyDecodable: Decodable {}
+
+    init(from decoder: Decoder) throws {
+        var container = try decoder.unkeyedContainer()
+        var decoded: [Element] = []
+        if let count = container.count {
+            decoded.reserveCapacity(count)
+        }
+        while !container.isAtEnd {
+            do {
+                let element = try container.decode(Element.self)
+                decoded.append(element)
+            } catch {
+                print("[PhotoHubAPI] Skipping malformed \(Element.self) entry: \(error)")
+                _ = try? container.decode(AnyDecodable.self)
+            }
+        }
+        self.elements = decoded
     }
 }
 
@@ -304,6 +516,22 @@ private struct ServerPhotosResponse: Decodable {
     let protectedCount: Int?
     let favoriteCount: Int?
     let photos: [ServerPhoto]
+
+    private enum CodingKeys: String, CodingKey {
+        case success, total, hasMore, trashCount, protectedCount, favoriteCount, photos
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.success = (try? c.decodeIfPresent(Bool.self, forKey: .success)) ?? true
+        let lossy = (try? c.decodeIfPresent(LossyDecodableArray<ServerPhoto>.self, forKey: .photos))
+        self.photos = lossy?.elements ?? []
+        self.total = (try? c.decodeIfPresent(Int.self, forKey: .total)) ?? self.photos.count
+        self.hasMore = try? c.decodeIfPresent(Bool.self, forKey: .hasMore)
+        self.trashCount = try? c.decodeIfPresent(Int.self, forKey: .trashCount)
+        self.protectedCount = try? c.decodeIfPresent(Int.self, forKey: .protectedCount)
+        self.favoriteCount = try? c.decodeIfPresent(Int.self, forKey: .favoriteCount)
+    }
 }
 
 struct TrashListResult: Sendable {
@@ -375,6 +603,18 @@ private struct TrashListResponse: Decodable {
     let total: Int?
     let trashBytes: Int64?
     let photos: [ServerPhoto]?
+
+    private enum CodingKeys: String, CodingKey {
+        case success, total, trashBytes, photos
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.success = (try? c.decodeIfPresent(Bool.self, forKey: .success)) ?? true
+        self.total = try? c.decodeIfPresent(Int.self, forKey: .total)
+        self.trashBytes = try? c.decodeIfPresent(Int64.self, forKey: .trashBytes)
+        self.photos = (try? c.decodeIfPresent(LossyDecodableArray<ServerPhoto>.self, forKey: .photos))?.elements
+    }
 }
 
 private struct TrashRestoreResponse: Decodable {
