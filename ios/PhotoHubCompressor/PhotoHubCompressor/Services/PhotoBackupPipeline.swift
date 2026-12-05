@@ -171,7 +171,6 @@ enum PhotoBackupPipeline {
         let needsUpload = !(checkResult.exists && checkResult.isMaster == true && checkResult.canReplaceWithProxy == true)
         let serverHasProxy = (checkResult.hasProxy == true)
         let localProxyAlreadyExists = tracker.liveProxyAssetId(forMasterHash: resolvedMasterHash) != nil
-            || tracker.isMasterHandledForPhotos(resolvedMasterHash)
 
         // If original + server proxy (and local proxy if needed) are already completed,
         // skip both uploading and re-compressing/saving duplicate proxies to Apple Photos.
@@ -278,7 +277,7 @@ enum PhotoBackupPipeline {
                 throw error
             }
             previewFileForServer = proxy.fileURL
-            previewFormatForServer = format.rawValue
+            previewFormatForServer = proxy.fileURL.pathExtension.lowercased() == "heic" ? "heic" : "jpeg"
             videoProxyFileForServer = nil
         }
 
@@ -352,11 +351,18 @@ enum PhotoBackupPipeline {
                 throw CancellationError()
             }
             await photosSaveSemaphore.acquire()
-            let existingProxyPrefix = ProxyGenerator.proxyPrefixTag(forMasterHash: master.sha256)
-            let alreadyHasProxyInPhotos = tracker.liveProxyAssetId(forMasterHash: master.sha256) != nil
-                || PhotoLibraryService.scanExistingProxyPrefixesInPhotos()[existingProxyPrefix] != nil
-            if alreadyHasProxyInPhotos {
-                tracker.markMasterHandledForPhotos(master.sha256)
+            if let existingProxyId = PhotoLibraryService.findExistingProxyAssetId(
+                forMasterHash: master.sha256,
+                nearCreationDate: candidate.creationDate
+            ) {
+                tracker.markAsProxy(
+                    assetId: existingProxyId,
+                    proxySha256: proxy.sha256,
+                    masterHash: master.sha256,
+                    originalName: master.filename,
+                    masterSizeBytes: master.sizeBytes,
+                    localProxySizeBytes: proxy.sizeBytes
+                )
                 savedInApplePhotos = true
                 await photosSaveSemaphore.release()
                 await releaseCommitTurnIfNeeded()

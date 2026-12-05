@@ -232,7 +232,7 @@ final class BackgroundBackupManager: NSObject, ObservableObject, UNUserNotificat
     nonisolated func photoLibraryDidChange(_ changeInstance: PHChange) {
         Task { @MainActor [weak self] in
             guard let self, !self.isPausedForRestore else { return }
-            self.scheduleDebouncedSilentCheck(delayNanoseconds: 2_500_000_000)
+            self.scheduleDebouncedSilentCheck(delayNanoseconds: 5_500_000_000)
             self.scheduleDebouncedFavoriteSync(delayNanoseconds: 2_000_000_000)
         }
     }

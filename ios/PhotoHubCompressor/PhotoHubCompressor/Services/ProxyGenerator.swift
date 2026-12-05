@@ -405,15 +405,18 @@ enum ProxyGenerator {
         let masterSize = (masterAttrs?[.size] as? NSNumber)?.int64Value ?? Int64.max
 
         // First pass with requested format/quality
-        if let proxy = try? encodeThumbnail(
+        if let firstProxy = try? encodeThumbnail(
             source: source,
             metadata: metadata,
             format: format,
             maxPixelSize: targetMaxPixelSize,
             quality: quality,
             masterHash: masterHash
-        ), proxy.sizeBytes < masterSize {
-            return proxy
+        ) {
+            if firstProxy.sizeBytes < masterSize {
+                return firstProxy
+            }
+            cleanupTempFile(firstProxy.fileURL)
         }
 
         // Fallback pass: stronger compression in JPEG to guarantee a smaller proxy for any photo/screenshot

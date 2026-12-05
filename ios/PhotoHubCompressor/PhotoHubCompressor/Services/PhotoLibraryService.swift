@@ -940,6 +940,35 @@ final class PhotoLibraryService {
         }
     }
 
+    /// Fast narrow precheck for an already-saved proxy matching `masterHash`:
+    /// O(1) tracked identifier lookup + optional ±120s creation-date windowed PhotoKit query
+    /// (never scans the full library on the per-asset hot path).
+    static func findExistingProxyAssetId(forMasterHash masterHash: String, nearCreationDate creationDate: Date?) -> String? {
+        if let trackedId = LocalProxyTracker.shared.liveProxyAssetId(forMasterHash: masterHash) {
+            return trackedId
+        }
+        guard let targetDate = creationDate else { return nil }
+        let prefix = ProxyGenerator.proxyPrefixTag(forMasterHash: masterHash)
+        guard !prefix.isEmpty else { return nil }
+        let opts = PHFetchOptions()
+        opts.predicate = NSPredicate(
+            format: "creationDate >= %@ AND creationDate <= %@",
+            targetDate.addingTimeInterval(-120) as NSDate,
+            targetDate.addingTimeInterval(120) as NSDate
+        )
+        let assets = PHAsset.fetchAssets(with: opts)
+        for i in 0..<assets.count {
+            let asset = assets.object(at: i)
+            for res in PHAssetResource.assetResources(for: asset) {
+                if let foundPrefix = ProxyGenerator.extractMasterHashPrefix(fromFilename: res.originalFilename),
+                   foundPrefix == prefix {
+                    return asset.localIdentifier
+                }
+            }
+        }
+        return nil
+    }
+
     /// Step 1: Saves the compressed proxy into the native iOS Photos library (proven working on device).
     func saveCompressedProxyToPhotos(
         originalAsset: PHAsset,
@@ -953,6 +982,7 @@ final class PhotoLibraryService {
         let originalFavorite = originalAsset.isFavorite
 
         var createdLocalIdentifier: String?
+        var createRequestWasNil = false
 
         PHPhotoLibrary.shared().performChanges({
             let createRequest: PHAssetChangeRequest?
@@ -966,18 +996,29 @@ final class PhotoLibraryService {
                 createRequest = nil
             }
 
-            createRequest?.creationDate = originalDate
-            createRequest?.location = originalLocation
-            createRequest?.isFavorite = originalFavorite
-            createdLocalIdentifier = createRequest?.placeholderForCreatedAsset?.localIdentifier
+            if let createRequest {
+                createRequest.creationDate = originalDate
+                createRequest.location = originalLocation
+                createRequest.isFavorite = originalFavorite
+                createdLocalIdentifier = createRequest.placeholderForCreatedAsset?.localIdentifier
+            } else {
+                createRequestWasNil = true
+            }
         }, completionHandler: { saveSuccess, saveError in
             DispatchQueue.main.async {
-                if saveSuccess {
-                    completion(.success(createdLocalIdentifier ?? originalId))
+                let validId = createdLocalIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if saveSuccess, !createRequestWasNil, !validId.isEmpty, validId != originalId {
+                    completion(.success(validId))
                 } else {
                     let nsErr = saveError as NSError?
-                    let detail = nsErr.map { "Could not save proxy: \($0.localizedDescription) [\($0.domain):\($0.code)]" }
-                        ?? "Could not save compressed proxy to Photos."
+                    let detail: String
+                    if let nsErr {
+                        detail = "Could not save proxy: \(nsErr.localizedDescription) [\(nsErr.domain):\(nsErr.code)]"
+                    } else if createRequestWasNil {
+                        detail = "Could not create PHAssetChangeRequest for compressed proxy file (\(proxyFileURL.lastPathComponent))."
+                    } else {
+                        detail = "Could not obtain created localIdentifier for compressed proxy in Photos."
+                    }
                     completion(.failure(PhotoLibraryError.proxyReplacementFailed(detail)))
                 }
             }
@@ -993,16 +1034,12 @@ final class PhotoLibraryService {
         await Self.galleryWriteSemaphore.acquire()
         do {
             if let masterHash, !masterHash.isEmpty {
-                let tracker = LocalProxyTracker.shared
-                if let existingId = tracker.liveProxyAssetId(forMasterHash: masterHash) {
+                if let existingId = Self.findExistingProxyAssetId(
+                    forMasterHash: masterHash,
+                    nearCreationDate: originalAsset.creationDate
+                ) {
                     await Self.galleryWriteSemaphore.release()
                     return existingId
-                }
-                let prefix = ProxyGenerator.proxyPrefixTag(forMasterHash: masterHash)
-                if !prefix.isEmpty, let existingPrefixId = Self.scanExistingProxyPrefixesInPhotos()[prefix] {
-                    tracker.markMasterHandledForPhotos(masterHash)
-                    await Self.galleryWriteSemaphore.release()
-                    return existingPrefixId
                 }
             }
             let createdId: String = try await withCheckedThrowingContinuation { continuation in

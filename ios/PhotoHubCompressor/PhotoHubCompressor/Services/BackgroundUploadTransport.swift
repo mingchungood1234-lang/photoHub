@@ -398,7 +398,6 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
                 tracker.markUploadedOriginal(assetId: assetId, masterHash: resolvedMasterHash)
                 let serverHasProxy = (check.hasProxy == true)
                 let localProxyPresent = tracker.liveProxyAssetId(forMasterHash: resolvedMasterHash) != nil
-                    || tracker.isMasterHandledForPhotos(resolvedMasterHash)
                 if serverHasProxy && (config.backupOnly || !config.keepLocalProxyInPhotos || localProxyPresent) {
                     try? FileManager.default.removeItem(at: master.fileURL)
                     if config.backupOnly {
@@ -788,6 +787,8 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
                     )
                 }
             } catch {
+                let nsErr = error as NSError
+                print("[BackgroundUploadTransport] Proxy generation failed for \(job.filename) [\(nsErr.domain):\(nsErr.code)]: \(nsErr.localizedDescription)")
                 generatedProxy = nil
             }
         }
@@ -797,10 +798,15 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
             ProxyGenerator.cleanupTempFile(generatedProxy?.posterFileURL)
         }
 
+        var savedInApplePhotos = PhotoLibraryService.findExistingProxyAssetId(
+            forMasterHash: job.masterSha256,
+            nearCreationDate: job.creationDate
+        ) != nil
+
         if let proxy = generatedProxy, !bgTaskGuard.isExpired {
             proxyBytes = proxy.sizeBytes
             let previewURL = job.isVideo ? proxy.posterFileURL : proxy.fileURL
-            let previewFmt = job.isVideo ? "jpeg" : format.rawValue
+            let previewFmt = job.isVideo ? "jpeg" : (proxy.fileURL.pathExtension.lowercased() == "heic" ? "heic" : "jpeg")
             let videoURL = job.isVideo ? proxy.fileURL : nil
 
             let updatedStorage = try? await apiClient.registerProxy(
@@ -819,33 +825,37 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
                 }
             }
 
-            let existingProxyPrefix = ProxyGenerator.proxyPrefixTag(forMasterHash: job.masterSha256)
-            var savedInApplePhotos = tracker.liveProxyAssetId(forMasterHash: job.masterSha256) != nil
-                || PhotoLibraryService.scanExistingProxyPrefixesInPhotos()[existingProxyPrefix] != nil
-
             // Step 1: Save compressed proxy to Apple Photos FIRST whenever Optimize Storage + Keep Proxy is enabled.
             if !isBackupOnlyMode,
                job.keepLocalProxyInPhotos,
                !savedInApplePhotos,
                !bgTaskGuard.isExpired,
                let liveAsset = PhotoLibraryService.fetchLiveAssets(forLocalIdentifiers: [job.assetId]).first {
-                if let newAssetId = try? await photoService.saveCompressedProxyToPhotosAsync(
-                    originalAsset: liveAsset,
-                    mediaType: job.isVideo ? .video : .image,
-                    proxyFileURL: proxy.fileURL,
-                    masterHash: job.masterSha256
-                ), newAssetId != job.assetId {
-                    tracker.markAsProxy(
-                        assetId: newAssetId,
-                        proxySha256: proxy.sha256,
-                        masterHash: job.masterSha256,
-                        originalName: job.filename,
-                        masterSizeBytes: job.masterBytes,
-                        localProxySizeBytes: proxy.sizeBytes
+                do {
+                    let newAssetId = try await photoService.saveCompressedProxyToPhotosAsync(
+                        originalAsset: liveAsset,
+                        mediaType: job.isVideo ? .video : .image,
+                        proxyFileURL: proxy.fileURL,
+                        masterHash: job.masterSha256
                     )
-                    savedInApplePhotos = true
+                    if newAssetId != job.assetId {
+                        tracker.markAsProxy(
+                            assetId: newAssetId,
+                            proxySha256: proxy.sha256,
+                            masterHash: job.masterSha256,
+                            originalName: job.filename,
+                            masterSizeBytes: job.masterBytes,
+                            localProxySizeBytes: proxy.sizeBytes
+                        )
+                        savedInApplePhotos = true
+                    }
+                } catch {
+                    let nsErr = error as NSError
+                    print("[BackgroundUploadTransport] saveCompressedProxyToPhotosAsync failed for \(job.filename) [\(nsErr.domain):\(nsErr.code)]: \(nsErr.localizedDescription)")
                 }
-            } else {
+            }
+
+            if isBackupOnlyMode || !job.keepLocalProxyInPhotos || savedInApplePhotos {
                 tracker.markMasterHandledForPhotos(job.masterSha256)
             }
 
@@ -859,9 +869,10 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
             }
         }
 
-        // Always stage cleanup item (or update Backup-Only summary) and strictly AWAIT notification delivery
-        // before releasing the background URLSession completion handler or triggering follow-up work.
+        // Only stage cleanup item (and send Delete Originals notification) when Backup-Only is off AND
+        // either keepLocalProxyInPhotos is off OR the compressed proxy was verified saved in Apple Photos.
         if isBackupOnlyMode {
+            tracker.markMasterHandledForPhotos(job.masterSha256)
             await MainActor.run {
                 BackgroundBackupManager.shared.updateSummary("Backed up · Originals kept on phone")
             }
@@ -872,7 +883,7 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
                     morningHour: job.morningHour
                 )
             }
-        } else {
+        } else if !job.keepLocalProxyInPhotos || savedInApplePhotos {
             let savedBytes = job.keepLocalProxyInPhotos ? max(0, job.masterBytes - proxyBytes) : job.masterBytes
             let item = StagedCleanupItem(
                 id: job.assetId,
@@ -897,6 +908,8 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
                     morningHour: job.morningHour
                 )
             }
+        } else {
+            print("[BackgroundUploadTransport] Proxy not yet saved in Apple Photos for \(job.filename); leaving original unstaged for automatic retry.")
         }
 
         // Clean up staged master file and trigger any remaining uploads only AFTER notification scheduling completes.
