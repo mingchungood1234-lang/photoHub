@@ -958,11 +958,50 @@ final class PhotoHubAPIClient {
         _ = try? await pooledSession.data(for: req)
     }
 
-    private func makeURL(_ path: String) throws -> URL {
+    private func makeURL(_ path: String, queryItems: [URLQueryItem] = []) throws -> URL {
         guard let base = settings.normalizedBaseURL else {
             throw APIClientError.invalidServerURL
         }
-        return base.appendingPathComponent(path.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
+        let pathOnly: String
+        let inlineQuery: String?
+        if let qIdx = path.firstIndex(of: "?") {
+            pathOnly = String(path[..<qIdx])
+            let afterQ = String(path[path.index(after: qIdx)...])
+            inlineQuery = afterQ.isEmpty ? nil : afterQ
+        } else {
+            pathOnly = path
+            inlineQuery = nil
+        }
+
+        let trimmedPath = pathOnly.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let baseWithPath = trimmedPath.isEmpty ? base : base.appendingPathComponent(trimmedPath)
+        guard var components = URLComponents(url: baseWithPath, resolvingAgainstBaseURL: false) else {
+            throw APIClientError.invalidServerURL
+        }
+
+        var mergedQueryItems: [URLQueryItem] = components.queryItems ?? []
+        if let inlineQuery {
+            if let parsed = URLComponents(string: "?\(inlineQuery)")?.queryItems {
+                mergedQueryItems.append(contentsOf: parsed)
+            } else {
+                var fallback = URLComponents()
+                fallback.query = inlineQuery
+                if let parsed = fallback.queryItems {
+                    mergedQueryItems.append(contentsOf: parsed)
+                }
+            }
+        }
+        if !queryItems.isEmpty {
+            mergedQueryItems.append(contentsOf: queryItems)
+        }
+        if !mergedQueryItems.isEmpty {
+            components.queryItems = mergedQueryItems
+        }
+
+        guard let resolved = components.url else {
+            throw APIClientError.invalidServerURL
+        }
+        return resolved
     }
 
     private func applyAuth(to request: inout URLRequest) {
@@ -1344,8 +1383,8 @@ final class PhotoHubAPIClient {
     }
 
     func downloadPhotoPreviewData(hash: String, size: String? = nil) async throws -> Data {
-        let query = (size == "thumb") ? "?size=thumb" : ""
-        let url = try makeURL("/api/photo/\(hash)/preview\(query)")
+        let queryItems: [URLQueryItem] = (size == "thumb") ? [URLQueryItem(name: "size", value: "thumb")] : []
+        let url = try makeURL("/api/photo/\(hash)/preview", queryItems: queryItems)
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         if size == "thumb" {
@@ -3025,7 +3064,10 @@ final class PhotoHubAPIClient {
     }
 
     func fetchCleanupSuggestions(scan: Bool = true) async throws -> CleanupSuggestionsResponse {
-        let url = try makeURL("/api/photos/cleanup-suggestions?scan=\(scan ? "1" : "0")")
+        let url = try makeURL(
+            "/api/photos/cleanup-suggestions",
+            queryItems: [URLQueryItem(name: "scan", value: scan ? "1" : "0")]
+        )
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         applyAuth(to: &request)
@@ -3643,8 +3685,10 @@ final class PhotoHubAPIClient {
     }
 
     func fetchPhotoMap(rescan: Bool = false) async throws -> PhotoMapResponse {
-        let path = rescan ? "/api/photos/map?rescan=1" : "/api/photos/map"
-        let url = try makeURL(path)
+        let url = try makeURL(
+            "/api/photos/map",
+            queryItems: rescan ? [URLQueryItem(name: "rescan", value: "1")] : []
+        )
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.timeoutInterval = rescan ? 60 : 25
