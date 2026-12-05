@@ -6,7 +6,7 @@ plugins {
 val gatewayUrlProp = (project.findProperty("photohub.gatewayUrl") as? String)?.trim()
     ?.ifEmpty { null }
     ?: System.getenv("PHOTOHUB_GATEWAY_URL")?.trim()?.ifEmpty { null }
-    ?: "https://photohub.mingchun.us.ci"
+    ?: "https://page.mingchun.us.ci"
 
 val pinnedHashesProp = (project.findProperty("photohub.pinnedCertSha256") as? String)?.trim()
     ?: System.getenv("PHOTOHUB_PINNED_CERT_SHA256")?.trim()
