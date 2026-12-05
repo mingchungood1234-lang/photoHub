@@ -57,6 +57,9 @@
     trashLoadSeq: 0,
     isMutatingProtection: false,
     lastAutoSyncMs: 0,
+    lastSyncedAtMs: 0,
+    isManualSyncing: false,
+    syncResetTimer: null,
     years: [],
     totalPhotos: 0,
     hasMore: false,
@@ -1715,8 +1718,95 @@
     }
   }
 
+  function formatRelativeSyncTime(tsMs) {
+    if (!tsMs || tsMs <= 0) return 'Check cloud for new files';
+    const elapsedSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
+    if (elapsedSec < 45) return 'Last synced just now';
+    const elapsedMin = Math.floor(elapsedSec / 60);
+    if (elapsedMin < 60) return `Last synced ${elapsedMin}m ago`;
+    const elapsedHr = Math.floor(elapsedMin / 60);
+    if (elapsedHr < 24) return `Last synced ${elapsedHr}h ago`;
+    const elapsedDay = Math.floor(elapsedHr / 24);
+    return `Last synced ${elapsedDay}d ago`;
+  }
+
+  function refreshSyncNowSubLabel() {
+    const btn = $('refreshGalleryBtn');
+    const sub = $('syncNowSub');
+    if (!btn || !sub || state.isManualSyncing || btn.classList.contains('is-synced')) return;
+    sub.textContent = formatRelativeSyncTime(state.lastSyncedAtMs);
+  }
+
+  function setSyncNowButtonState(mode, errorSub) {
+    const btn = $('refreshGalleryBtn');
+    const title = $('syncNowTitle');
+    const sub = $('syncNowSub');
+    const refreshIcon = btn?.querySelector('.sync-svg-refresh');
+    const checkIcon = btn?.querySelector('.sync-svg-check');
+    if (!btn) return;
+
+    if (state.syncResetTimer) {
+      clearTimeout(state.syncResetTimer);
+      state.syncResetTimer = null;
+    }
+
+    if (mode === 'syncing') {
+      btn.disabled = true;
+      btn.setAttribute('aria-busy', 'true');
+      btn.setAttribute('aria-label', 'Syncing cloud library');
+      btn.classList.add('is-syncing');
+      btn.classList.remove('is-synced');
+      if (refreshIcon) {
+        refreshIcon.classList.remove('hidden');
+        refreshIcon.classList.add('is-spinning');
+      }
+      if (checkIcon) checkIcon.classList.add('hidden');
+      if (title) title.textContent = 'Syncing…';
+      if (sub) sub.textContent = 'Checking cloud for new files…';
+    } else if (mode === 'synced') {
+      btn.disabled = false;
+      btn.setAttribute('aria-busy', 'false');
+      btn.setAttribute('aria-label', 'Library synced');
+      btn.classList.remove('is-syncing');
+      btn.classList.add('is-synced');
+      if (refreshIcon) {
+        refreshIcon.classList.remove('is-spinning');
+        refreshIcon.classList.add('hidden');
+      }
+      if (checkIcon) checkIcon.classList.remove('hidden');
+      if (title) title.textContent = 'Synced';
+      if (sub) sub.textContent = 'Last synced just now';
+      state.syncResetTimer = setTimeout(() => {
+        state.syncResetTimer = null;
+        setSyncNowButtonState('idle');
+      }, 1800);
+    } else if (mode === 'error') {
+      btn.disabled = false;
+      btn.setAttribute('aria-busy', 'false');
+      btn.setAttribute('aria-label', 'Sync Now — retry syncing cloud library');
+      btn.classList.remove('is-syncing', 'is-synced');
+      if (refreshIcon) {
+        refreshIcon.classList.remove('is-spinning', 'hidden');
+      }
+      if (checkIcon) checkIcon.classList.add('hidden');
+      if (title) title.textContent = 'Sync Now';
+      if (sub) sub.textContent = errorSub || 'Sync failed — tap to retry';
+    } else {
+      btn.disabled = false;
+      btn.setAttribute('aria-busy', 'false');
+      btn.setAttribute('aria-label', 'Sync Now — check cloud for new files');
+      btn.classList.remove('is-syncing', 'is-synced');
+      if (refreshIcon) {
+        refreshIcon.classList.remove('is-spinning', 'hidden');
+      }
+      if (checkIcon) checkIcon.classList.add('hidden');
+      if (title) title.textContent = 'Sync Now';
+      if (sub) sub.textContent = formatRelativeSyncTime(state.lastSyncedAtMs);
+    }
+  }
+
   // ==================== GALLERY DATA & TIMELINE ====================
-  async function loadGallery(forceSync = false, { silent = false } = {}) {
+  async function loadGallery(forceSync = false, { silent = false, throwOnError = false } = {}) {
     if (!state.session || state.isLoadingPhotos) return false;
     if (forceSync) {
       await refreshAssignedStorageNode();
@@ -1741,9 +1831,12 @@
       if (state.selectedYear) query.set('year', String(state.selectedYear));
 
       const res = await apiFetch(`/api/photos?${query.toString()}`, { headers });
-      state.lastAutoSyncMs = Date.now();
+      const syncNowMs = Date.now();
+      state.lastAutoSyncMs = syncNowMs;
+      state.lastSyncedAtMs = syncNowMs;
       if (res.status === 304) {
         if (!silent) renderGallery();
+        refreshSyncNowSubLabel();
         return false;
       }
       if (!res.ok) throw new Error(`Server returned HTTP ${res.status}`);
@@ -1793,8 +1886,10 @@
       if (!silent) {
         verifySession();
       }
+      refreshSyncNowSubLabel();
       return true;
     } catch (err) {
+      if (throwOnError) throw err;
       if (silent) return false;
       if (state.photos.length === 0) {
         $('galleryEmptyState').classList.remove('hidden');
@@ -1808,7 +1903,7 @@
     } finally {
       state.isLoadingPhotos = false;
       $('gallerySkeleton').classList.add('hidden');
-      if (refreshSvg) refreshSvg.classList.remove('is-spinning');
+      if (refreshSvg && !state.isManualSyncing) refreshSvg.classList.remove('is-spinning');
     }
   }
 
@@ -7940,6 +8035,7 @@
       if (wasHidden) {
         menu.classList.remove('hidden');
         if (triggerId && $(triggerId)) $(triggerId).setAttribute('aria-expanded', 'true');
+        if (menuId === 'galleryMoreMenu') refreshSyncNowSubLabel();
       }
     }
 
@@ -8176,25 +8272,38 @@
         );
       }
     });
-    const refreshCurrentGalleryView = () => {
-      if (state.filterMedia === 'trash') {
-        loadTrash();
-        loadGallery(false, { silent: true });
-      } else if (state.filterMedia === 'protected') {
-        loadProtectedPhotos();
-        loadGallery(false, { silent: true });
-      } else if (state.filterMedia === 'favorite') {
-        loadFavoritePhotos();
-        loadGallery(false, { silent: true });
-      } else if (state.filterMedia === 'albums') {
-        loadAlbums();
-        if (state.activeAlbum) openAlbumDetail(state.activeAlbum.id);
-        loadGallery(false, { silent: true });
-      } else if (state.filterMedia === 'map') {
-        loadPhotoMap();
-        loadGallery(false, { silent: true });
-      } else {
-        loadGallery(true);
+    const refreshCurrentGalleryView = async () => {
+      if (state.isManualSyncing || state.isLoadingPhotos) return;
+      state.isManualSyncing = true;
+      setSyncNowButtonState('syncing');
+      try {
+        if (state.filterMedia === 'trash') {
+          await Promise.all([loadTrash(), loadGallery(false, { silent: true })]);
+        } else if (state.filterMedia === 'protected') {
+          await Promise.all([loadProtectedPhotos(), loadGallery(false, { silent: true })]);
+        } else if (state.filterMedia === 'favorite') {
+          await Promise.all([loadFavoritePhotos(), loadGallery(false, { silent: true })]);
+        } else if (state.filterMedia === 'albums') {
+          const tasks = [loadAlbums(), loadGallery(false, { silent: true })];
+          if (state.activeAlbum) tasks.push(openAlbumDetail(state.activeAlbum.id));
+          await Promise.all(tasks);
+        } else if (state.filterMedia === 'map') {
+          await Promise.all([loadPhotoMap(), loadGallery(false, { silent: true })]);
+        } else {
+          await loadGallery(true, { throwOnError: true });
+        }
+        state.lastSyncedAtMs = Date.now();
+        setSyncNowButtonState('synced');
+        showToast('Library synced', 'mint');
+        setTimeout(() => {
+          const menu = $('galleryMoreMenu');
+          if (menu && !menu.classList.contains('hidden')) closeAllPopovers();
+        }, 900);
+      } catch (err) {
+        setSyncNowButtonState('error', 'Sync failed — tap to retry');
+        showToast(err?.message || 'Sync failed', 'rose');
+      } finally {
+        state.isManualSyncing = false;
       }
     };
     $('refreshGalleryBtn').addEventListener('click', refreshCurrentGalleryView);

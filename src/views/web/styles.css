@@ -4190,7 +4190,8 @@ body.is-gallery-view .user-chip {
   top: calc(100% + 8px);
   right: 0;
   z-index: 210;
-  min-width: 240px;
+  min-width: 252px;
+  max-width: calc(100vw - 24px);
   padding: 8px;
   border-radius: 16px;
   background: var(--card);
@@ -4267,7 +4268,7 @@ body.is-gallery-view .user-chip {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 8px 10px;
+  padding: 9px 12px;
   border: none;
   border-radius: 10px;
   background: transparent;
@@ -4278,16 +4279,97 @@ body.is-gallery-view .user-chip {
   text-align: left;
   text-decoration: none;
   cursor: pointer;
-  transition: background 0.14s ease;
+  transition: background 150ms ease, color 150ms ease, transform 150ms ease;
 }
 
 .popover-item:hover:not(:disabled) {
   background: var(--soft-peach);
 }
 
+.popover-item:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.popover-item:focus-visible {
+  outline: 2px solid var(--orange);
+  outline-offset: -2px;
+  background: var(--soft-peach);
+}
+
 .popover-item:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+
+.popover-item--sync {
+  justify-content: flex-start;
+  min-height: 44px;
+  padding: 10px 12px;
+}
+
+.popover-item--sync.is-syncing {
+  opacity: 0.88;
+  cursor: progress;
+}
+
+.sync-item-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(249, 115, 22, 0.12);
+  color: var(--orange);
+  transition: background 150ms ease, color 150ms ease;
+}
+
+.popover-item--sync:hover:not(:disabled) .sync-item-icon {
+  background: rgba(249, 115, 22, 0.2);
+}
+
+.popover-item--sync.is-synced .sync-item-icon {
+  background: rgba(16, 185, 129, 0.16);
+  color: var(--mint);
+}
+
+.sync-item-copy {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.sync-item-title {
+  font-size: 0.86rem;
+  font-weight: 800;
+  line-height: 1.2;
+  color: var(--ink);
+  transition: color 150ms ease;
+}
+
+.popover-item--sync.is-synced .sync-item-title {
+  color: var(--mint);
+}
+
+.sync-item-sub {
+  font-size: 0.72rem;
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .refresh-svg.is-spinning {
+    animation-duration: 2.4s;
+  }
 }
 
 .popover-item--danger {
