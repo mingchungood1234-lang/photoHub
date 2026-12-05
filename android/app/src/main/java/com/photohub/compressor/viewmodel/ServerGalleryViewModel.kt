@@ -1543,9 +1543,12 @@ class ServerGalleryViewModel(application: Application) : AndroidViewModel(applic
                     )
                 }
                 whoamiDeferred.await()?.let { who ->
-                    settings.updateServerCapabilities(who.storage, who.s3Enabled)
+                    who.gatewayUrl?.takeIf { it.isNotBlank() }?.let { gw ->
+                        settings.updateGatewayUrl(gw, resetNodeIfChanged = false)
+                    }
+                    settings.updateServerCapabilities(who.storage, who.s3Enabled, who.plan)
                     settings.updateResolvedNode(
-                        serverUrl = "",
+                        serverUrl = who.serverUrl.orEmpty(),
                         nodeId = who.nodeId,
                         folderName = who.userFolder,
                         email = who.email,
@@ -1579,6 +1582,16 @@ class ServerGalleryViewModel(application: Application) : AndroidViewModel(applic
                 }
                 _uiState.update { it.copy(errorMessage = err.message, isLoading = false) }
             } catch (err: Exception) {
+                if (err is java.io.IOException && settings.current.isSignedIn && settings.current.gatewayUrl != null) {
+                    val beforeUrl = settings.current.normalizedBaseUrl.orEmpty()
+                    com.photohub.compressor.auth.GoogleAuthManager.getInstance(context).refreshGatewayRouteAndStorage()
+                    val afterUrl = settings.current.normalizedBaseUrl.orEmpty()
+                    if (afterUrl.isNotBlank() && afterUrl != beforeUrl) {
+                        _uiState.update { it.copy(errorMessage = null, isLoading = false) }
+                        loadPhotos(silent = true)
+                        return@launch
+                    }
+                }
                 _uiState.update { it.copy(errorMessage = err.localizedMessage ?: "Offline", isLoading = false) }
             }
         }

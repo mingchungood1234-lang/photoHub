@@ -113,6 +113,9 @@ final class GoogleAuthService: NSObject, ObservableObject, ASWebAuthenticationPr
                 gatewayURL: gatewayURL
             )
 
+            if let gw = exchange.gatewayUrl, !gw.isEmpty {
+                settings.updateGatewayURL(gw, resetNodeIfChanged: false)
+            }
             settings.applyGoogleSession(
                 token: exchange.token,
                 serverUrl: exchange.serverUrl,
@@ -155,6 +158,9 @@ final class GoogleAuthService: NSObject, ObservableObject, ASWebAuthenticationPr
                 fullName: fullName,
                 gatewayURL: gatewayURL
             )
+            if let gw = exchange.gatewayUrl, !gw.isEmpty {
+                settings.updateGatewayURL(gw, resetNodeIfChanged: false)
+            }
             settings.applyGoogleSession(
                 token: exchange.token,
                 serverUrl: exchange.serverUrl,
@@ -188,6 +194,9 @@ final class GoogleAuthService: NSObject, ObservableObject, ASWebAuthenticationPr
         let client = PhotoHubAPIClient(settings: settings)
         do {
             let resolved = try await client.resolveAssignedNode(gatewayURL: gatewayURL)
+            if let serverGw = resolved.gatewayUrl, !serverGw.isEmpty {
+                settings.updateGatewayURL(serverGw, resetNodeIfChanged: false)
+            }
             settings.updateResolvedNode(
                 serverUrl: resolved.serverUrl,
                 nodeId: resolved.nodeId,
@@ -198,7 +207,19 @@ final class GoogleAuthService: NSObject, ObservableObject, ASWebAuthenticationPr
             )
             lastRouteRefreshAt = Date()
             let info = try await PhotoHubAPIClient(settings: settings).whoami()
-            settings.applyServerCapabilities(storage: info.storage, s3Enabled: info.s3Enabled)
+            if let gw = info.gatewayUrl, !gw.isEmpty {
+                settings.updateGatewayURL(gw, resetNodeIfChanged: false)
+            }
+            if let srv = info.serverUrl, !srv.isEmpty {
+                settings.updateResolvedNode(
+                    serverUrl: srv,
+                    nodeId: info.nodeId,
+                    folderName: info.userFolder,
+                    email: info.email,
+                    name: info.name
+                )
+            }
+            settings.applyServerCapabilities(storage: info.storage, s3Enabled: info.s3Enabled, plan: info.plan)
         } catch APIClientError.httpError(401, _) {
             // Token expired or revoked on server; require clean re-authentication
             LocalProxySyncManager.shared.cancel()
@@ -206,7 +227,19 @@ final class GoogleAuthService: NSObject, ObservableObject, ASWebAuthenticationPr
         } catch {
             // Keep existing cached session/node offline; update storage if assigned node directly reachable
             if let info = try? await PhotoHubAPIClient(settings: settings).whoami() {
-                settings.applyServerCapabilities(storage: info.storage, s3Enabled: info.s3Enabled)
+                if let gw = info.gatewayUrl, !gw.isEmpty {
+                    settings.updateGatewayURL(gw, resetNodeIfChanged: false)
+                }
+                if let srv = info.serverUrl, !srv.isEmpty {
+                    settings.updateResolvedNode(
+                        serverUrl: srv,
+                        nodeId: info.nodeId,
+                        folderName: info.userFolder,
+                        email: info.email,
+                        name: info.name
+                    )
+                }
+                settings.applyServerCapabilities(storage: info.storage, s3Enabled: info.s3Enabled, plan: info.plan)
             }
         }
     }

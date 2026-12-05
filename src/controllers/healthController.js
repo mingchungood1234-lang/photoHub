@@ -32,6 +32,21 @@ function createHealthController({ config, contextService, nodeAllocationService 
       });
     },
 
+    async getClientConfig(req, res) {
+      const reqBaseUrl = contextService.resolveRequestBaseUrl(req);
+      const gatewayUrl = config.clientGatewayUrl || config.publicUrl || reqBaseUrl;
+      const serverUrl = config.publicUrl || reqBaseUrl;
+      return res.json({
+        success: true,
+        gatewayUrl,
+        fallbackGatewayUrls: Array.isArray(config.clientFallbackGatewayUrls)
+          ? config.clientFallbackGatewayUrls
+          : [],
+        serverUrl,
+        s3Enabled: isS3Configured(config.s3),
+      });
+    },
+
     async getReady(req, res) {
       if (req.app && req.app.locals && req.app.locals.isShuttingDown) {
         return res.status(503).json({

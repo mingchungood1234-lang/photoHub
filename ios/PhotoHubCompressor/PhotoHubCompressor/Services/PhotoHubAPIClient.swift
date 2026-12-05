@@ -36,9 +36,18 @@ struct AuthUserProfile: Decodable {
     let folderName: String
 }
 
+struct ClientConfigResponse: Decodable, Sendable {
+    let success: Bool
+    let gatewayUrl: String?
+    let fallbackGatewayUrls: [String]?
+    let serverUrl: String?
+    let s3Enabled: Bool?
+}
+
 struct GoogleExchangeResponse: Decodable {
     let success: Bool
     let token: String
+    let gatewayUrl: String?
     let serverUrl: String
     let nodeId: String?
     let user: AuthUserProfile
@@ -52,6 +61,7 @@ struct AuthResolveUser: Decodable {
 
 struct AuthResolveResponse: Decodable {
     let success: Bool
+    let gatewayUrl: String?
     let serverUrl: String
     let nodeId: String?
     let refreshedToken: String?
@@ -64,6 +74,8 @@ struct WhoAmIResponse: Decodable {
     let email: String?
     let name: String?
     let nodeId: String?
+    let gatewayUrl: String?
+    let serverUrl: String?
     let indexedPhotos: Int
     let s3Enabled: Bool?
     let plan: String?
@@ -727,7 +739,9 @@ enum TrustPinningHelper {
             return
         }
 
-        guard !pinnedHashes.isEmpty else {
+        guard !pinnedHashes.isEmpty,
+              let defaultHost = AppSettings.defaultGatewayHost,
+              challenge.protectionSpace.host.lowercased() == defaultHost else {
             completionHandler(.performDefaultHandling, nil)
             return
         }
@@ -1016,6 +1030,39 @@ final class PhotoHubAPIClient {
         let (data, response) = try await pooledSession.data(from: url)
         try validateHTTP(response: response, data: data)
         return try JSONDecoder().decode(HealthResponse.self, from: data)
+    }
+
+    func fetchClientConfig(from gatewayURL: URL) async throws -> ClientConfigResponse {
+        let url = gatewayURL.appendingPathComponent("api/client-config")
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 12
+        let (data, response) = try await pooledSession.data(for: request)
+        try validateHTTP(response: response, data: data)
+        return try JSONDecoder().decode(ClientConfigResponse.self, from: data)
+    }
+
+    /// Validates a candidate Gateway URL using `GET /api/client-config`, falling back to `GET /api/health`
+    /// for older servers that don't yet expose `/api/client-config`.
+    func testGatewayConnection(to gatewayURL: URL) async throws -> ClientConfigResponse {
+        do {
+            return try await fetchClientConfig(from: gatewayURL)
+        } catch APIClientError.httpError(404, _) {
+            let healthURL = gatewayURL.appendingPathComponent("api/health")
+            var request = URLRequest(url: healthURL)
+            request.httpMethod = "GET"
+            request.timeoutInterval = 12
+            let (data, response) = try await pooledSession.data(for: request)
+            try validateHTTP(response: response, data: data)
+            let health = try JSONDecoder().decode(HealthResponse.self, from: data)
+            return ClientConfigResponse(
+                success: health.success,
+                gatewayUrl: gatewayURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")),
+                fallbackGatewayUrls: nil,
+                serverUrl: gatewayURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")),
+                s3Enabled: health.s3Enabled
+            )
+        }
     }
 
     func exchangeGoogleAuthCode(

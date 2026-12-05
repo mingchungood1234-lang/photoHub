@@ -107,6 +107,9 @@ class GoogleAuthManager private constructor(context: Context) {
                     codeVerifier = verifier,
                     gatewayUrl = gatewayUrl
                 )
+                exchange.gatewayUrl?.takeIf { it.isNotBlank() }?.let {
+                    settings.updateGatewayUrl(it, resetNodeIfChanged = false)
+                }
                 settings.applyGoogleSession(
                     token = exchange.token,
                     serverUrl = exchange.serverUrl,
@@ -135,6 +138,9 @@ class GoogleAuthManager private constructor(context: Context) {
 
         try {
             val resolved = PhotoHubApiClient(appContext, settings).resolveAssignedNode(gatewayUrl)
+            resolved.gatewayUrl?.takeIf { it.isNotBlank() }?.let {
+                settings.updateGatewayUrl(it, resetNodeIfChanged = false)
+            }
             settings.updateResolvedNode(
                 serverUrl = resolved.serverUrl,
                 nodeId = resolved.nodeId,
@@ -144,7 +150,19 @@ class GoogleAuthManager private constructor(context: Context) {
                 refreshedToken = resolved.refreshedToken
             )
             val info = PhotoHubApiClient(appContext, settings).whoami()
-            settings.updateServerCapabilities(info.storage, info.s3Enabled)
+            info.gatewayUrl?.takeIf { it.isNotBlank() }?.let {
+                settings.updateGatewayUrl(it, resetNodeIfChanged = false)
+            }
+            info.serverUrl?.takeIf { it.isNotBlank() }?.let {
+                settings.updateResolvedNode(
+                    serverUrl = it,
+                    nodeId = info.nodeId,
+                    folderName = info.userFolder,
+                    email = info.email,
+                    name = info.name
+                )
+            }
+            settings.updateServerCapabilities(info.storage, info.s3Enabled, info.plan)
         } catch (err: ApiHttpException) {
             if (err.statusCode == 401) {
                 LocalProxySyncManager.getInstance(appContext).cancel()
@@ -153,7 +171,19 @@ class GoogleAuthManager private constructor(context: Context) {
         } catch (_: Exception) {
             runCatching {
                 val info = PhotoHubApiClient(appContext, settings).whoami()
-                settings.updateServerCapabilities(info.storage, info.s3Enabled)
+                info.gatewayUrl?.takeIf { it.isNotBlank() }?.let {
+                    settings.updateGatewayUrl(it, resetNodeIfChanged = false)
+                }
+                info.serverUrl?.takeIf { it.isNotBlank() }?.let {
+                    settings.updateResolvedNode(
+                        serverUrl = it,
+                        nodeId = info.nodeId,
+                        folderName = info.userFolder,
+                        email = info.email,
+                        name = info.name
+                    )
+                }
+                settings.updateServerCapabilities(info.storage, info.s3Enabled, info.plan)
             }
         }
     }

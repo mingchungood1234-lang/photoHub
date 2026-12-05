@@ -10,6 +10,7 @@
 const fsp = require('fs/promises');
 const path = require('path');
 const { isS3Configured, isPrimaryS3Backend, deleteS3ObjectsBatch } = require('../services/s3Service');
+const { selectNodeForUser } = require('../models/userModel');
 const { buildClearSessionCookieHeaders, isHttpsRequest } = require('../services/sessionStoreService');
 const { logger } = require('../services/loggerService');
 
@@ -49,13 +50,34 @@ function createAccountController({
           (userRec && userRec.isAdmin === true) ||
             (cleanEmail && config.adminEmails instanceof Set && config.adminEmails.has(cleanEmail))
         );
+        const reqBaseUrl = contextService.resolveRequestBaseUrl(req);
+        const gatewayUrl = config.clientGatewayUrl || config.publicUrl || reqBaseUrl;
+        const hasClusterNodes =
+          (Array.isArray(config.storageNodes) && config.storageNodes.length > 0) ||
+          (config.userNodeMap instanceof Map && config.userNodeMap.size > 0);
+        let resolvedServerUrl = config.publicUrl || reqBaseUrl;
+        if (hasClusterNodes && (cleanEmail || sub)) {
+          const resolved = selectNodeForUser({
+            sub: sub || userRec?.sub,
+            email: cleanEmail || userRec?.email,
+            publicBaseUrl: config.publicUrl || reqBaseUrl,
+            config,
+            existingNodeId: userRec?.nodeId || nodeId,
+            existingAssignedUrl: userRec?.assignedUrl || null,
+          });
+          if (resolved && resolved.serverUrl) {
+            resolvedServerUrl = resolved.serverUrl;
+          }
+        }
         return res.json({
           success: true,
           userFolder: folderName || null,
           email: email || null,
           name: name || null,
           isAdmin,
-          nodeId: nodeId || 'primary',
+          nodeId: hasClusterNodes ? (nodeId || 'primary') : 'primary',
+          gatewayUrl,
+          serverUrl: resolvedServerUrl,
           indexedPhotos: hashIndex.size(),
           storageBackend: isPrimaryS3Backend(config) ? 's3' : 'disk',
           s3Enabled: isS3Configured(config.s3),

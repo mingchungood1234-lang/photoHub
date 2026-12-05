@@ -110,6 +110,11 @@ private struct GoogleSignInGateView: View {
     @ObservedObject var settings: AppSettings
     @ObservedObject var authService: GoogleAuthService
     @State private var appeared = false
+    @State private var showServerEditor = false
+    @State private var gatewayURLDraft = ""
+    @State private var isTestingGateway = false
+    @State private var gatewayMessage: String?
+    @State private var gatewayMessageIsError = false
 
     var body: some View {
         ZStack {
@@ -204,6 +209,73 @@ private struct GoogleSignInGateView: View {
                             .font(.caption)
                             .foregroundColor(PhotoHubPalette.orange)
                     }
+
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showServerEditor.toggle()
+                            if showServerEditor && gatewayURLDraft.isEmpty {
+                                gatewayURLDraft = settings.activeGatewayDisplayString
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "network")
+                                .font(.caption2.weight(.bold))
+                            Text(showServerEditor ? "Hide Server Settings" : "Change Server")
+                                .font(.caption.weight(.bold))
+                        }
+                        .foregroundColor(PhotoHubPalette.muted)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 4)
+
+                    if showServerEditor {
+                        VStack(alignment: .leading, spacing: 8) {
+                            TextField("https://photohub.yourdomain.com", text: $gatewayURLDraft)
+                                .font(.caption.monospaced())
+                                .autocapitalization(.none)
+                                .disableAutocorrection(true)
+                                .keyboardType(.URL)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .background(PhotoHubPalette.card, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .stroke(PhotoHubPalette.cardBorder, lineWidth: 1)
+                                )
+
+                            HStack(spacing: 8) {
+                                Button {
+                                    Task { await testAndSaveSignInGateway() }
+                                } label: {
+                                    Text(isTestingGateway ? "Testing…" : "Test & Save")
+                                        .font(.caption.weight(.bold))
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 8)
+                                }
+                                .buttonStyle(PhotoHubPrimaryButtonStyle())
+                                .disabled(isTestingGateway || gatewayURLDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                                Button("Reset") {
+                                    settings.resetGatewayURLToDefault()
+                                    gatewayURLDraft = settings.activeGatewayDisplayString
+                                    gatewayMessageIsError = false
+                                    gatewayMessage = "Reset to default server."
+                                }
+                                .font(.caption.weight(.bold))
+                                .buttonStyle(PhotoHubSoftButtonStyle())
+                                .disabled(isTestingGateway || !settings.hasCustomGatewayOverride)
+                            }
+
+                            if let gatewayMessage, !gatewayMessage.isEmpty {
+                                Text(gatewayMessage)
+                                    .font(.caption2)
+                                    .foregroundColor(gatewayMessageIsError ? PhotoHubPalette.rose : PhotoHubPalette.mint)
+                            }
+                        }
+                        .padding(12)
+                        .background(PhotoHubPalette.card.opacity(0.8), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
                 }
                 .padding(.horizontal, 28)
                 .padding(.bottom, 32)
@@ -211,9 +283,34 @@ private struct GoogleSignInGateView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
+            gatewayURLDraft = settings.activeGatewayDisplayString
             withAnimation(.spring(response: 0.55, dampingFraction: 0.72)) {
                 appeared = true
             }
+        }
+    }
+
+    private func testAndSaveSignInGateway() async {
+        gatewayMessage = nil
+        gatewayMessageIsError = false
+        guard let candidateURL = AppSettings.validateGatewayURL(gatewayURLDraft) else {
+            gatewayMessageIsError = true
+            gatewayMessage = "Enter a valid https:// server URL."
+            return
+        }
+        isTestingGateway = true
+        defer { isTestingGateway = false }
+        do {
+            let client = PhotoHubAPIClient(settings: settings)
+            let cfg = try await client.testGatewayConnection(to: candidateURL)
+            let target = (cfg.gatewayUrl?.isEmpty == false ? cfg.gatewayUrl! : candidateURL.absoluteString)
+            settings.updateGatewayURL(target, resetNodeIfChanged: true)
+            gatewayURLDraft = settings.activeGatewayDisplayString
+            gatewayMessageIsError = false
+            gatewayMessage = "Connected to \(candidateURL.host ?? target)."
+        } catch {
+            gatewayMessageIsError = true
+            gatewayMessage = "Unreachable: \(error.localizedDescription)"
         }
     }
 }

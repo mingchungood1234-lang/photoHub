@@ -233,6 +233,13 @@ final class AppSettings: ObservableObject {
     @AppStorage("cachedServerProxiedCount") var cachedServerProxiedCount: Int = 0
 
     private static let cachedServerSpaceSavedKey = "cachedServerSpaceSavedBytes"
+    private static let gatewayOverrideKey = "photohub_gateway_url_override"
+
+    static let defaultGatewayHost: String? = {
+        normalizeURL(buildGatewayURLString, defaultScheme: "https")?.host?.lowercased()
+    }()
+
+    @Published private(set) var customGatewayURLString: String
 
     @Published var cachedServerSpaceSavedBytes: Int64 {
         didSet {
@@ -252,6 +259,9 @@ final class AppSettings: ObservableObject {
     @Published var serverStorage: ServerStorageInfo?
 
     init() {
+        self.customGatewayURLString = (UserDefaults.standard.string(forKey: Self.gatewayOverrideKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         self.cachedServerSpaceSavedBytes = max(
             0,
             (UserDefaults.standard.object(forKey: Self.cachedServerSpaceSavedKey) as? NSNumber)?.int64Value ?? 0
@@ -356,7 +366,61 @@ final class AppSettings: ObservableObject {
     }
 
     var gatewayURL: URL? {
-        Self.normalizeURL(Self.buildGatewayURLString, defaultScheme: "https")
+        if let custom = Self.validateGatewayURL(customGatewayURLString) {
+            return custom
+        }
+        return Self.normalizeURL(Self.buildGatewayURLString, defaultScheme: "https")
+    }
+
+    var hasCustomGatewayOverride: Bool {
+        Self.validateGatewayURL(customGatewayURLString) != nil
+    }
+
+    var activeGatewayDisplayString: String {
+        gatewayURL?.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            ?? Self.buildGatewayURLString
+    }
+
+    @MainActor
+    @discardableResult
+    func updateGatewayURL(_ raw: String, resetNodeIfChanged: Bool = true) -> URL? {
+        guard let validated = Self.validateGatewayURL(raw) else {
+            return nil
+        }
+        let normalized = validated.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let previousGateway = activeGatewayDisplayString
+        let isSameAsDefault = !Self.buildGatewayURLString.isEmpty &&
+            normalized.caseInsensitiveCompare(Self.buildGatewayURLString) == .orderedSame
+
+        if isSameAsDefault {
+            UserDefaults.standard.removeObject(forKey: Self.gatewayOverrideKey)
+            customGatewayURLString = ""
+        } else {
+            UserDefaults.standard.set(normalized, forKey: Self.gatewayOverrideKey)
+            customGatewayURLString = normalized
+        }
+
+        if resetNodeIfChanged && normalized.caseInsensitiveCompare(previousGateway) != .orderedSame {
+            KeychainStore.set(normalized, forKey: SessionKeys.assignedServerURL)
+            assignedServerURLString = normalized
+            KeychainStore.set("primary", forKey: SessionKeys.assignedNodeId)
+            assignedNodeId = "primary"
+        }
+        return validated
+    }
+
+    @MainActor
+    func resetGatewayURLToDefault() {
+        let oldCustom = customGatewayURLString
+        UserDefaults.standard.removeObject(forKey: Self.gatewayOverrideKey)
+        customGatewayURLString = ""
+        let defaultStr = Self.buildGatewayURLString
+        if !defaultStr.isEmpty &&
+            (assignedServerURLString.isEmpty ||
+             assignedServerURLString.caseInsensitiveCompare(oldCustom) == .orderedSame) {
+            KeychainStore.set(defaultStr, forKey: SessionKeys.assignedServerURL)
+            assignedServerURLString = defaultStr
+        }
     }
 
     /// Automatic storage server endpoint assigned by the gateway after login (supports HTTP or HTTPS storage nodes).
@@ -464,6 +528,54 @@ final class AppSettings: ObservableObject {
         userPlan = "free"
         cachedServerSpaceSavedBytes = 0
         cachedServerProxiedCount = 0
+    }
+
+    static func validateGatewayURL(_ raw: String) -> URL? {
+        let trimmed = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !trimmed.isEmpty else { return nil }
+
+        let lower = trimmed.lowercased()
+        let candidateStr: String
+        if lower.hasPrefix("https://") || lower.hasPrefix("http://") {
+            candidateStr = trimmed
+        } else {
+            let hostPart = trimmed.split(separator: "/").first.map(String.init) ?? trimmed
+            let hostOnly = hostPart.split(separator: ":").first.map(String.init)?.lowercased() ?? ""
+            let isLocalHost = Self.isLocalOrLANHost(hostOnly)
+            candidateStr = "\(isLocalHost ? "http" : "https")://\(trimmed)"
+        }
+
+        guard let url = URL(string: candidateStr),
+              let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
+            return nil
+        }
+        if scheme == "https" {
+            return url
+        }
+        if scheme == "http" && Self.isLocalOrLANHost(host) {
+            return url
+        }
+        return nil
+    }
+
+    private static func isLocalOrLANHost(_ host: String) -> Bool {
+        if host == "localhost" || host == "127.0.0.1" || host.hasSuffix(".local") || host.hasSuffix(".lan") {
+            return true
+        }
+        if host.hasPrefix("192.168.") || host.hasPrefix("10.") || host.hasPrefix("100.") {
+            return true
+        }
+        if host.hasPrefix("172.") {
+            let parts = host.split(separator: ".")
+            if parts.count >= 2, let second = Int(parts[1]), (16...31).contains(second) {
+                return true
+            }
+        }
+        return false
     }
 
     private static func normalizeURL(_ raw: String, defaultScheme: String = "https") -> URL? {

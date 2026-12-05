@@ -2399,9 +2399,12 @@ struct ServerGalleryView: View {
             }
 
             if let who = await whoamiTask {
-                settings.applyServerCapabilities(storage: who.storage, s3Enabled: who.s3Enabled)
+                if let gw = who.gatewayUrl, !gw.isEmpty {
+                    settings.updateGatewayURL(gw, resetNodeIfChanged: false)
+                }
+                settings.applyServerCapabilities(storage: who.storage, s3Enabled: who.s3Enabled, plan: who.plan)
                 settings.updateResolvedNode(
-                    serverUrl: "",
+                    serverUrl: who.serverUrl ?? "",
                     nodeId: who.nodeId,
                     folderName: who.userFolder,
                     email: who.email,
@@ -2413,6 +2416,16 @@ struct ServerGalleryView: View {
             LocalProxySyncManager.shared.cancel()
             settings.signOut()
         } catch {
+            if error is URLError, settings.isSignedIn, settings.gatewayURL != nil {
+                let beforeURL = settings.normalizedBaseURL?.absoluteString ?? ""
+                await GoogleAuthService.shared.refreshGatewayRouteAndStorage(settings: settings)
+                let afterURL = settings.normalizedBaseURL?.absoluteString ?? ""
+                if !afterURL.isEmpty && afterURL != beforeURL {
+                    errorMessage = nil
+                    Task { await loadPhotos(silent: true) }
+                    return
+                }
+            }
             errorMessage = error.localizedDescription
         }
     }

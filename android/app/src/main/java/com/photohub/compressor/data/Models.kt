@@ -117,6 +117,14 @@ data class ServerStorageInfo(
     }
 }
 
+data class ClientConfigResponse(
+    val success: Boolean,
+    val gatewayUrl: String?,
+    val fallbackGatewayUrls: List<String> = emptyList(),
+    val serverUrl: String?,
+    val s3Enabled: Boolean?
+)
+
 data class WhoAmIResponse(
     val success: Boolean,
     val authMode: String?,
@@ -127,7 +135,9 @@ data class WhoAmIResponse(
     val indexedPhotos: Int,
     val s3Enabled: Boolean?,
     val plan: String? = null,
-    val storage: ServerStorageInfo?
+    val storage: ServerStorageInfo?,
+    val gatewayUrl: String? = null,
+    val serverUrl: String? = null
 )
 
 data class GoogleUserProfile(
@@ -141,7 +151,8 @@ data class GoogleExchangeResponse(
     val token: String,
     val serverUrl: String,
     val nodeId: String,
-    val user: GoogleUserProfile
+    val user: GoogleUserProfile,
+    val gatewayUrl: String? = null
 )
 
 data class AuthResolveResponse(
@@ -149,7 +160,8 @@ data class AuthResolveResponse(
     val serverUrl: String,
     val nodeId: String?,
     val user: GoogleUserProfile?,
-    val refreshedToken: String? = null
+    val refreshedToken: String? = null,
+    val gatewayUrl: String? = null
 )
 
 data class CheckResponse(

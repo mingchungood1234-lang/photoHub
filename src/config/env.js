@@ -278,6 +278,23 @@ function getConfig(overrides = {}) {
     }
   );
 
+  const publicUrl = String(overrides.publicUrl ?? process.env.PUBLIC_URL ?? '')
+    .trim()
+    .replace(/\/+$/, '');
+  const clientGatewayUrl = String(
+    overrides.clientGatewayUrl ?? process.env.CLIENT_GATEWAY_URL ?? publicUrl
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  const rawFallbackGateways =
+    overrides.clientFallbackGatewayUrls ?? process.env.CLIENT_FALLBACK_GATEWAY_URLS ?? '';
+  const clientFallbackGatewayUrls = Array.isArray(rawFallbackGateways)
+    ? rawFallbackGateways.map((u) => String(u || '').trim().replace(/\/+$/, '')).filter(Boolean)
+    : String(rawFallbackGateways)
+        .split(',')
+        .map((u) => u.trim().replace(/\/+$/, ''))
+        .filter(Boolean);
+
   return {
     port: Number(overrides.port ?? process.env.PORT ?? 3000),
     webPort: Number(overrides.webPort ?? process.env.WEB_PORT ?? 4000),
@@ -286,9 +303,9 @@ function getConfig(overrides = {}) {
       .toLowerCase(),
     sslCertPath: (overrides.sslCertPath ?? process.env.SSL_CERT_PATH ?? '').trim(),
     sslKeyPath: (overrides.sslKeyPath ?? process.env.SSL_KEY_PATH ?? '').trim(),
-    publicUrl: String(overrides.publicUrl ?? process.env.PUBLIC_URL ?? '')
-      .trim()
-      .replace(/\/+$/, ''),
+    publicUrl,
+    clientGatewayUrl,
+    clientFallbackGatewayUrls,
     publicWebUrl: String(overrides.publicWebUrl ?? process.env.PUBLIC_WEB_URL ?? '')
       .trim()
       .replace(/\/+$/, ''),

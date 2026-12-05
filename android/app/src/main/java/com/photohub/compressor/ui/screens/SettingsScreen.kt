@@ -151,6 +151,9 @@ fun SettingsScreen(viewModel: SettingsViewModel) {
         val raw = settingsState.normalizedBaseUrl ?: return@remember ""
         runCatching { URI(raw).host }.getOrNull()?.takeIf { it.isNotBlank() } ?: raw
     }
+    var gatewayDraft by remember(settingsState.activeGatewayDisplayString) {
+        mutableStateOf(settingsState.activeGatewayDisplayString)
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -370,6 +373,57 @@ fun SettingsScreen(viewModel: SettingsViewModel) {
 
                     accountActionError?.let { err ->
                         Text(err, style = MaterialTheme.typography.labelSmall, color = PhotoHubRed)
+                    }
+                }
+            }
+
+            // 1b. Server / Gateway URL
+            item {
+                SectionBlock(title = "Server / Gateway URL", icon = Icons.Rounded.Dns) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedTextField(
+                            value = gatewayDraft,
+                            onValueChange = { gatewayDraft = it },
+                            placeholder = { Text("https://photohub.yourdomain.com") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Button(
+                                onClick = { viewModel.testAndSaveGatewayUrl(gatewayDraft) },
+                                enabled = !uiState.isSavingGateway && gatewayDraft.isNotBlank(),
+                                modifier = Modifier.weight(1f),
+                                colors = ButtonDefaults.buttonColors(containerColor = PhotoHubOrange)
+                            ) {
+                                if (uiState.isSavingGateway) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.onPrimary
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                }
+                                Text(if (uiState.isSavingGateway) "Testing…" else "Test & Save")
+                            }
+                            OutlinedButton(
+                                onClick = { viewModel.resetGatewayUrlToDefault() },
+                                enabled = !uiState.isSavingGateway && settingsState.hasCustomGatewayOverride
+                            ) {
+                                Text("Reset")
+                            }
+                        }
+                        val statusMsg = uiState.gatewayStatusMessage
+                        if (!statusMsg.isNullOrBlank()) {
+                            Text(
+                                text = statusMsg,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (uiState.gatewayStatusIsError) PhotoHubRed else PhotoHubMint
+                            )
+                        }
                     }
                 }
             }

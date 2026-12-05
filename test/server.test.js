@@ -8797,3 +8797,55 @@ test('75. S3 presignUpload + confirmUpload persist client GPS coordinates and su
   assert.ok(Math.abs(found.gpsLng - 139.6503) < 1e-4);
   assert.ok(typeof found.locationLabel === 'string' && found.locationLabel.length > 0);
 });
+
+test('76. GET /api/client-config, POST /api/auth/resolve, and GET /api/whoami return CLIENT_GATEWAY_URL and fallback serverUrl to PUBLIC_URL when STORAGE_NODES is empty', async (t) => {
+  const ctx = await startTestServer({
+    apiKey: 'gw-key-76',
+    requireAuth: true,
+    publicUrl: 'https://e2.photohub.example.com/',
+    clientGatewayUrl: 'https://gw.photohub.example.com/',
+    clientFallbackGatewayUrls: 'https://backup1.example.com/, https://backup2.example.com',
+    storageNodes: [],
+    userNodeMap: new Map(),
+    rateLimitEnabled: false,
+  });
+  t.after(() => ctx.cleanup());
+
+  // 1. Public GET /api/client-config (no auth required)
+  const cfgRes = await ctx.request('/api/client-config', { method: 'GET' });
+  assert.equal(cfgRes.status, 200);
+  const cfgJson = await cfgRes.json();
+  assert.equal(cfgJson.success, true);
+  assert.equal(cfgJson.gatewayUrl, 'https://gw.photohub.example.com');
+  assert.deepEqual(cfgJson.fallbackGatewayUrls, [
+    'https://backup1.example.com',
+    'https://backup2.example.com',
+  ]);
+  assert.equal(cfgJson.serverUrl, 'https://e2.photohub.example.com');
+  assert.equal(typeof cfgJson.s3Enabled, 'boolean');
+
+  // 2. Authenticated POST /api/auth/resolve returns gatewayUrl + single-VPS PUBLIC_URL serverUrl
+  const authHeaders = { Authorization: 'Bearer gw-key-76' };
+  const resolveRes = await ctx.request('/api/auth/resolve', {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(resolveRes.status, 200);
+  const resolveJson = await resolveRes.json();
+  assert.equal(resolveJson.success, true);
+  assert.equal(resolveJson.gatewayUrl, 'https://gw.photohub.example.com');
+  assert.equal(resolveJson.serverUrl, 'https://e2.photohub.example.com');
+  assert.equal(resolveJson.nodeId, 'primary');
+
+  // 3. Authenticated GET /api/whoami returns gatewayUrl + single-VPS PUBLIC_URL serverUrl
+  const whoRes = await ctx.request('/api/whoami', {
+    method: 'GET',
+    headers: authHeaders,
+  });
+  assert.equal(whoRes.status, 200);
+  const whoJson = await whoRes.json();
+  assert.equal(whoJson.success, true);
+  assert.equal(whoJson.gatewayUrl, 'https://gw.photohub.example.com');
+  assert.equal(whoJson.serverUrl, 'https://e2.photohub.example.com');
+});

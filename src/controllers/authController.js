@@ -385,12 +385,15 @@ function createAuthController({
             accessMaxAge: config.sessionTtlSeconds,
           })
         );
+        const reqBaseUrl = contextService.resolveRequestBaseUrl(req);
+        const authoritativeGatewayUrl = config.clientGatewayUrl || config.publicUrl || reqBaseUrl;
         return res.json({
           success: true,
           token: session.token,
           ...(session.refreshToken ? { refreshToken: session.refreshToken } : {}),
           ...(session.sid ? { sid: session.sid } : {}),
-          serverUrl: session.serverUrl,
+          gatewayUrl: authoritativeGatewayUrl,
+          serverUrl: session.serverUrl || config.publicUrl || reqBaseUrl,
           nodeId: session.nodeId,
           isLocalNode: session.isLocalNode !== false,
           user: session.user,
@@ -440,6 +443,7 @@ function createAuthController({
             token: body.token,
             ...(body.refreshToken ? { refreshToken: body.refreshToken } : {}),
             ...(body.sid ? { sid: body.sid } : {}),
+            gatewayUrl: body.gatewayUrl || config.clientGatewayUrl || externalGateway || reqBaseUrl,
             serverUrl: assignedUrl,
             nodeId: resolvedNodeId,
             isLocalNode,
@@ -497,6 +501,7 @@ function createAuthController({
               });
               return res.json({
                 success: true,
+                gatewayUrl: remote.gatewayUrl || config.clientGatewayUrl || externalGateway || baseUrl,
                 serverUrl: assignedUrl,
                 nodeId: resolvedNodeId,
                 isLocalNode,
@@ -520,19 +525,24 @@ function createAuthController({
         (sub && userDirectory.getBySub(sub)) ||
         (email && userDirectory.getByEmail(email)) ||
         null;
+      const hasClusterNodes =
+        (Array.isArray(config.storageNodes) && config.storageNodes.length > 0) ||
+        (config.userNodeMap instanceof Map && config.userNodeMap.size > 0);
+      const effectiveBaseUrl = config.publicUrl || baseUrl;
       const resolved =
-        email || sub
+        hasClusterNodes && (email || sub)
           ? selectNodeForUser({
               sub: sub || existingUser?.sub,
               email: email || existingUser?.email,
-              publicBaseUrl: baseUrl,
+              publicBaseUrl: effectiveBaseUrl,
               config,
               existingNodeId: existingUser?.nodeId || nodeId,
               existingAssignedUrl: existingUser?.assignedUrl || null,
             })
-          : { nodeId: nodeId || 'primary', serverUrl: baseUrl };
+          : { nodeId: 'primary', serverUrl: effectiveBaseUrl };
 
-      const assignedUrl = resolved.serverUrl || baseUrl;
+      const assignedUrl = resolved.serverUrl || effectiveBaseUrl;
+      const authoritativeGatewayUrl = config.clientGatewayUrl || effectiveBaseUrl;
       const isLocalNode = computeIsLocalForThisHost({
         nodeId: resolved.nodeId,
         serverUrl: assignedUrl,
@@ -565,6 +575,7 @@ function createAuthController({
 
       return res.json({
         success: true,
+        gatewayUrl: authoritativeGatewayUrl,
         serverUrl: assignedUrl,
         nodeId: resolved.nodeId,
         isLocalNode,
@@ -650,9 +661,14 @@ function createAuthController({
           sessionSecret,
           config.sessionTtlSeconds
         );
-        const assignedUrl = user.assignedUrl || baseUrl;
+        const hasClusterNodes =
+          (Array.isArray(config.storageNodes) && config.storageNodes.length > 0) ||
+          (config.userNodeMap instanceof Map && config.userNodeMap.size > 0);
+        const effectiveBaseUrl = config.publicUrl || baseUrl;
+        const assignedUrl = hasClusterNodes ? (user.assignedUrl || effectiveBaseUrl) : effectiveBaseUrl;
+        const authoritativeGatewayUrl = config.clientGatewayUrl || effectiveBaseUrl;
         const isLocalNode = computeIsLocalForThisHost({
-          nodeId: user.nodeId,
+          nodeId: hasClusterNodes ? user.nodeId : 'primary',
           serverUrl: assignedUrl,
           reqBaseUrl: baseUrl,
         });
@@ -670,8 +686,9 @@ function createAuthController({
           success: true,
           token: sessionToken,
           ...(createdSession ? { refreshToken: createdSession.refreshToken, sid: createdSession.sid } : {}),
+          gatewayUrl: authoritativeGatewayUrl,
           serverUrl: assignedUrl,
-          nodeId: user.nodeId,
+          nodeId: hasClusterNodes ? user.nodeId : 'primary',
           isLocalNode,
           user: {
             email: user.email,
