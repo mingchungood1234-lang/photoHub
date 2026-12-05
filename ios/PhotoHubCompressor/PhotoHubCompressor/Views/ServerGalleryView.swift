@@ -3082,8 +3082,7 @@ private struct ServerPhotoDetailView: View {
                                 .font(.subheadline.weight(.heavy))
                                 .foregroundColor(lightboxInk)
                                 .lineLimit(1)
-                            let dateStr = currentPhoto.parsedCreationDate.map { Self.detailDateFormatter.string(from: $0) }
-                                ?? (currentPhoto.photoDate.isEmpty ? "Undated" : currentPhoto.photoDate)
+                            let dateStr = currentPhoto.formattedDetailTimestamp
                             let masterSizeStr = ByteCountFormatter.string(fromByteCount: currentPhoto.size, countStyle: .file)
                             let posStr = photosList.count > 1 ? " · \(currentIndex + 1)/\(photosList.count)" : ""
                             Text("\(dateStr) · \(masterSizeStr)\(posStr)")

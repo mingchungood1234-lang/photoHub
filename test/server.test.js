@@ -8556,3 +8556,136 @@ test('73) Original capture timestamp preservation via X-Photo-Created-At and S3 
   assert.equal(listJson.total, 2);
   assert.ok(listJson.photos.every((p) => p.photoDate === '2024-06-15' && p.createdAt === oldCaptureIso));
 });
+
+
+test('74) Timezone-aware client photoDate beats offset-less EXIF, presign persists photoDate to confirm, and undated uploads never substitute uploadedAt into createdAt', async (t) => {
+  const { resolveCaptureDate } = require('../src/services/storageService');
+
+  // 1. Direct unit check: timezone-aware client photoDate beats offset-less EXIF
+  const resolved = resolveCaptureDate({
+    exifMeta: {
+      day: '2026-12-05',
+      takenAt: '2026-12-05T12:00:00.000Z',
+      hasTimezoneOffset: false,
+    },
+    photoDate: '2026-12-05T01:30:00+08:00',
+    originalName: 'IMG_1000.JPG',
+  });
+  assert.equal(resolved.dateFolder, '2026-12-05');
+  assert.equal(resolved.takenAt, '2026-12-04T17:30:00.000Z');
+
+  // Timezone-aware EXIF still wins when it has an explicit offset
+  const resolvedTzExif = resolveCaptureDate({
+    exifMeta: {
+      day: '2026-12-05',
+      takenAt: '2026-12-04T18:00:00.000Z',
+      hasTimezoneOffset: true,
+    },
+    photoDate: '2026-12-05T01:30:00+08:00',
+    originalName: 'IMG_1001.JPG',
+  });
+  assert.equal(resolvedTzExif.dateFolder, '2026-12-05');
+  assert.equal(resolvedTzExif.takenAt, '2026-12-04T18:00:00.000Z');
+
+  // 2. S3 presignUpload persists photoDate -> confirmUpload (even when omitted on confirm) and preserves exact takenAt on WA filename
+  const s3Objects = new Map();
+  const mockS3 = http.createServer((req, res) => {
+    const urlPath = (req.url || '/').split('?')[0];
+    const parts = urlPath.replace(/^\/+/, '').split('/');
+    const key = decodeURIComponent(parts.slice(1).join('/'));
+    if (req.method === 'PUT') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        s3Objects.set(key, Buffer.concat(chunks));
+        res.writeHead(200, { ETag: '"etag-74"' });
+        res.end();
+      });
+      return;
+    }
+    if (req.method === 'HEAD') {
+      const buf = s3Objects.get(key);
+      if (!buf) { res.writeHead(404); res.end(); return; }
+      res.writeHead(200, { 'Content-Length': String(buf.length), 'Content-Type': 'image/jpeg', ETag: '"etag-74"' });
+      res.end();
+      return;
+    }
+    res.writeHead(405);
+    res.end();
+  });
+  await new Promise((resolve) => mockS3.listen(0, '127.0.0.1', resolve));
+  const mockS3Port = mockS3.address().port;
+  t.after(() => {
+    if (typeof mockS3.closeAllConnections === 'function') mockS3.closeAllConnections();
+    mockS3.close();
+  });
+
+  const ctx = await startTestServer({
+    apiKey: 'tz-key-74',
+    requireAuth: true,
+    storageBackend: 's3',
+    s3Endpoint: `http://127.0.0.1:${mockS3Port}`,
+    s3Region: 'us-east-1',
+    s3Bucket: 'photohub-74',
+    s3AccessKeyId: 'ak-74',
+    s3SecretAccessKey: 'sk-74',
+    s3ForcePathStyle: true,
+    s3UploadVerifyMode: 'head',
+    rateLimitEnabled: false,
+  });
+  t.after(() => ctx.cleanup());
+
+  const headers = { Authorization: 'Bearer tz-key-74' };
+
+  const waBuf = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.alloc(220, 0x74)]);
+  const waHash = crypto.createHash('sha256').update(waBuf).digest('hex');
+  const presignJson = await (
+    await ctx.request('/api/upload/presign', {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        expectedHash: waHash,
+        fileName: 'IMG-20250501-WA0001.jpg',
+        fileSize: waBuf.length,
+        mimeType: 'image/jpeg',
+        photoDate: '2025-05-01T14:22:10+08:00',
+      }),
+    })
+  ).json();
+  await fetch(presignJson.uploadUrl, { method: 'PUT', headers: { 'Content-Type': 'image/jpeg' }, body: waBuf });
+
+  // Omit photoDate/createdAt on confirm to verify fallback to pendingS3UploadStore
+  const confirmJson = await (
+    await ctx.request('/api/upload/confirm', {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        expectedHash: waHash,
+        objectKey: presignJson.objectKey,
+        fileName: 'IMG-20250501-WA0001.jpg',
+      }),
+    })
+  ).json();
+  assert.equal(confirmJson.success, true);
+  assert.equal(confirmJson.photo.photoDate, '2025-05-01');
+  assert.equal(confirmJson.photo.takenAt, '2025-05-01T06:22:10.000Z');
+  assert.equal(confirmJson.photo.createdAt, '2025-05-01T06:22:10.000Z');
+
+  // 3. Date-only filename upload (takenAt === null) must NOT disguise uploadedAt as photo.createdAt
+  const undatedBuf = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.alloc(210, 0x75)]);
+  const undatedJson = await (
+    await ctx.request('/api/upload', {
+      method: 'POST',
+      headers: {
+        ...headers,
+        'Content-Type': 'image/jpeg',
+        'X-File-Name': 'IMG-20240704-WA0002.jpg',
+      },
+      body: undatedBuf,
+    })
+  ).json();
+  assert.equal(undatedJson.success, true);
+  assert.equal(undatedJson.photo.photoDate, '2024-07-04');
+  assert.equal(undatedJson.photo.takenAt, null);
+  assert.equal(undatedJson.photo.createdAt, null);
+});

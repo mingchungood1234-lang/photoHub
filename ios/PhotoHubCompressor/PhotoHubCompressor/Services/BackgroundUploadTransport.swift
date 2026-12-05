@@ -740,15 +740,22 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
         tracker.markUploadedOriginal(assetId: job.assetId, masterHash: job.masterSha256)
         tracker.recordSyncedAppleFavorite(masterHash: job.masterSha256, isFavorite: job.isFavorite)
         let bgIso = ISO8601DateFormatter()
+        bgIso.timeZone = TimeZone.current
+        bgIso.formatOptions = [.withInternetDateTime, .withTimeZone]
+        let bgYmd = DateFormatter()
+        bgYmd.locale = Locale(identifier: "en_US_POSIX")
+        bgYmd.timeZone = TimeZone.current
+        bgYmd.dateFormat = "yyyy-MM-dd"
         let bgNow = bgIso.string(from: Date())
-        let bgPhotoDate = job.creationDate.map { bgIso.string(from: $0) } ?? bgNow
+        let bgPhotoDay = job.creationDate.map { bgYmd.string(from: $0) } ?? ""
+        let bgTakenISO = job.creationDate.map { bgIso.string(from: $0) }
         LocalProxySyncManager.shared.ingestConfirmedUpload(
             photo: ServerPhoto(
                 hash: job.masterSha256,
                 originalName: job.filename,
                 size: job.masterBytes,
-                photoDate: bgPhotoDate,
-                takenAt: bgPhotoDate,
+                photoDate: bgPhotoDay,
+                takenAt: bgTakenISO,
                 uploadedAt: bgNow,
                 savedPath: job.filename,
                 hasProxy: false,

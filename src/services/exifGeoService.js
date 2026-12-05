@@ -255,6 +255,7 @@ function parseExifDateString(str, offsetStr = null) {
         // never shifts a local capture timestamp (e.g. 2026-08-15T00:30:00+08:00) by 1 day.
         day,
         takenAt: parsedIso.toISOString(),
+        hasTimezoneOffset: true,
       };
     }
   }
@@ -265,6 +266,7 @@ function parseExifDateString(str, offsetStr = null) {
   return {
     day,
     takenAt: new Date(Date.UTC(y, mo - 1, d, 12, 0, 0)).toISOString(),
+    hasTimezoneOffset: false,
   };
 }
 
@@ -302,6 +304,7 @@ function parseMvhdCreationDate(buf, dataStart, end) {
   return {
     day: formatYmd(y, mo, d),
     takenAt: dt.toISOString(),
+    hasTimezoneOffset: false,
   };
 }
 
@@ -313,6 +316,10 @@ function mergeMediaExifMetadata(primary, secondary) {
   return {
     day: primary.day || secondary.day || null,
     takenAt: primary.takenAt || secondary.takenAt || null,
+    hasTimezoneOffset: Boolean(
+      primary.hasTimezoneOffset ||
+        (!primary.day && !primary.takenAt && secondary.hasTimezoneOffset)
+    ),
     cameraModel: primary.cameraModel || secondary.cameraModel || null,
     gpsLat: hasPrimaryGps ? primary.gpsLat : hasSecondaryGps ? secondary.gpsLat : null,
     gpsLng: hasPrimaryGps ? primary.gpsLng : hasSecondaryGps ? secondary.gpsLng : null,
@@ -526,6 +533,7 @@ function parseTiffExifFromBuffer(buf, tiffStart = 0, limitEnd = buf.length) {
     return {
       day: parsedDate ? parsedDate.day : null,
       takenAt: parsedDate ? parsedDate.takenAt : null,
+      hasTimezoneOffset: Boolean(parsedDate && parsedDate.hasTimezoneOffset),
       cameraModel,
       gpsLat,
       gpsLng,

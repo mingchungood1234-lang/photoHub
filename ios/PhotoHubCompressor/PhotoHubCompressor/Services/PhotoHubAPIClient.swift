@@ -151,12 +151,12 @@ struct ServerPhoto: Codable, Identifiable, Hashable, Sendable {
         Self.parseDate(createdAt) ?? Self.parseDate(takenAt) ?? Self.parseDate(uploadedAt) ?? canonicalLocalDayDate
     }
 
-    /// Safe detail display date: returns exact `createdAt`/`takenAt` when its local day agrees with `photoDate`
-    /// (or when `photoDate` is absent); returns `nil` when a legacy pre-fix timestamp disagrees by a TZ shift
-    /// so the UI displays `photoDate` cleanly instead of tomorrow's date.
+    /// Safe detail display date: returns exact `takenAt` / `createdAt` when its local day agrees with `photoDate`
+    /// (or when `photoDate` is absent). Returns `nil` if no exact capture timestamp exists (never falls back to
+    /// `uploadedAt` or noon `canonicalLocalDayDate`) so undated photos never display fake upload or 12:00 PM times.
     var safeDetailDisplayDate: Date? {
-        guard let exact = Self.parseDate(createdAt) ?? Self.parseDate(takenAt) else {
-            return Self.parseDate(uploadedAt) ?? canonicalLocalDayDate
+        guard let exact = Self.parseDate(takenAt) ?? Self.parseDate(createdAt) else {
+            return nil
         }
         if let dayKey = canonicalDayKey {
             let comps = Calendar.current.dateComponents([.year, .month, .day], from: exact)
@@ -168,6 +168,36 @@ struct ServerPhoto: Codable, Identifiable, Hashable, Sendable {
             }
         }
         return exact
+    }
+
+    private static let detailDateTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.timeZone = TimeZone.current
+        f.dateStyle = .medium
+        f.timeStyle = .short
+        return f
+    }()
+
+    private static let detailDateOnlyFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.timeZone = TimeZone.current
+        f.dateStyle = .medium
+        f.timeStyle = .none
+        return f
+    }()
+
+    /// Human-readable detail timestamp in `TimeZone.current`:
+    /// shows date + time when an exact capture timestamp exists, or date-only (never fake 12:00 PM / upload time).
+    var formattedDetailTimestamp: String {
+        Self.dateParserLock.lock()
+        defer { Self.dateParserLock.unlock() }
+        if let exact = safeDetailDisplayDate {
+            return Self.detailDateTimeFormatter.string(from: exact)
+        }
+        if let dayDate = canonicalLocalDayDate {
+            return Self.detailDateOnlyFormatter.string(from: dayDate)
+        }
+        return photoDate.isEmpty ? "Undated" : photoDate
     }
 
     var parsedCreationDate: Date? {
@@ -2987,7 +3017,9 @@ final class PhotoHubAPIClient {
             "strictChecksum": true,
         ]
         if let createdAt {
-            initPayload["createdAt"] = isoFormatter.string(from: createdAt)
+            let dateStr = isoFormatter.string(from: createdAt)
+            initPayload["photoDate"] = dateStr
+            initPayload["createdAt"] = dateStr
         }
         if let savedUploadId {
             initPayload["resumeUploadId"] = savedUploadId
@@ -3166,6 +3198,7 @@ final class PhotoHubAPIClient {
         presignReq.httpBody = try JSONSerialization.data(withJSONObject: [
             "fileName": filename,
             "mimeType": mimeType,
+            "photoDate": dateStr,
             "createdAt": dateStr,
             "expectedHash": expectedSha256,
             "fileSize": fileSize,
@@ -3219,6 +3252,7 @@ final class PhotoHubAPIClient {
             "objectKey": objectKey,
             "expectedHash": expectedSha256,
             "fileName": filename,
+            "photoDate": dateStr,
             "createdAt": dateStr,
             "isFavorite": isFavorite,
         ])

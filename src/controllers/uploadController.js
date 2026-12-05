@@ -87,7 +87,7 @@ function createUploadController({
         ...summary,
         filename: summary.originalName || '',
         mimeType: mimeType || record.mimeType || null,
-        createdAt: summary.takenAt || summary.uploadedAt || new Date().toISOString(),
+        createdAt: summary.takenAt || null,
         albumIds: Array.isArray(record.albumIds) ? record.albumIds : [],
       };
     }
@@ -498,6 +498,8 @@ function createUploadController({
             expectedSize: effectiveSize,
             expiresInSeconds: 900,
             isFavorite,
+            photoDate: photoDate || '',
+            photoCreatedAt: createdAt || '',
           });
         }
 
@@ -645,9 +647,9 @@ function createUploadController({
         }
 
         const { dateFolder, takenAt } = resolveCaptureDate({
-          photoDate,
+          photoDate: photoDate || (pendingEntry && pendingEntry.photoDate) || '',
           originalName: fileName || path.basename(cleanObjectKey),
-          createdAt,
+          createdAt: createdAt || (pendingEntry && pendingEntry.photoCreatedAt) || '',
         });
         const confirmFavRaw =
           (req.body && (req.body.isFavorite ?? req.body.favorite)) ??

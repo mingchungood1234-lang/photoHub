@@ -298,9 +298,16 @@ enum PhotoBackupPipeline {
             deviceProxySize: keepLocalProxy ? proxy.sizeBytes : nil
         )
 
-        let iso = ISO8601DateFormatter()
-        let nowISO = iso.string(from: Date())
-        let photoISO = candidate.creationDate.map { iso.string(from: $0) } ?? nowISO
+        let tzIso = ISO8601DateFormatter()
+        tzIso.timeZone = TimeZone.current
+        tzIso.formatOptions = [.withInternetDateTime, .withTimeZone]
+        let ymdFmt = DateFormatter()
+        ymdFmt.locale = Locale(identifier: "en_US_POSIX")
+        ymdFmt.timeZone = TimeZone.current
+        ymdFmt.dateFormat = "yyyy-MM-dd"
+        let nowISO = tzIso.string(from: Date())
+        let photoDayStr = candidate.creationDate.map { ymdFmt.string(from: $0) } ?? ""
+        let photoTakenISO = candidate.creationDate.map { tzIso.string(from: $0) }
         let posterSize: Int64? = {
             guard let previewURL = previewFileForServer,
                   let values = try? previewURL.resourceValues(forKeys: [.fileSizeKey]),
@@ -314,8 +321,8 @@ enum PhotoBackupPipeline {
                 hash: master.sha256,
                 originalName: master.filename,
                 size: master.sizeBytes,
-                photoDate: photoISO,
-                takenAt: photoISO,
+                photoDate: photoDayStr,
+                takenAt: photoTakenISO,
                 uploadedAt: nowISO,
                 savedPath: checkResult.savedPath ?? master.filename,
                 hasProxy: true,

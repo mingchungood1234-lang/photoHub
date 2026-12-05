@@ -159,6 +159,7 @@ function tryParseDateFolder(rawDate) {
       dateFolder: `${yyyy}-${mm}-${dd}`,
       dateObj: parsed,
       takenAt: parsed.toISOString(),
+      hasTimezoneOffset: Boolean(tzRaw),
     };
   }
 
@@ -202,8 +203,12 @@ function parseDateFolder(rawDate) {
  *   5. Server current time (`new Date()`)
  */
 function resolveCaptureDate({ exifMeta = null, photoDate = '', originalName = '', createdAt = '' } = {}) {
-  // 1. Embedded media capture time (EXIF / QuickTime / MP4 mvhd)
-  if (exifMeta && (exifMeta.day || exifMeta.takenAt)) {
+  const parsedPhotoDate = tryParseDateFolder(photoDate);
+  const photoDateHasExplicitTz = Boolean(parsedPhotoDate && parsedPhotoDate.takenAt && parsedPhotoDate.hasTimezoneOffset);
+  const exifHasExplicitTz = Boolean(exifMeta && exifMeta.hasTimezoneOffset);
+
+  const buildExifResult = () => {
+    if (!exifMeta || (!exifMeta.day && !exifMeta.takenAt)) return null;
     if (exifMeta.day && /^(\d{4})-(\d{2})-(\d{2})$/.test(exifMeta.day)) {
       const y = Number(exifMeta.day.slice(0, 4));
       const m = Number(exifMeta.day.slice(5, 7));
@@ -219,15 +224,29 @@ function resolveCaptureDate({ exifMeta = null, photoDate = '', originalName = ''
         };
       }
     }
-    const parsedExif = tryParseDateFolder(exifMeta.takenAt || exifMeta.day);
-    if (parsedExif) return parsedExif;
+    return tryParseDateFolder(exifMeta.takenAt || exifMeta.day);
+  };
+
+  // 1. Timezone-aware embedded EXIF / QuickTime capture time
+  if (exifHasExplicitTz) {
+    const exifRes = buildExifResult();
+    if (exifRes) return exifRes;
   }
 
-  // 2. Explicit capture date header/field (`X-Photo-Date` / `body.photoDate`)
-  const parsedPhotoDate = tryParseDateFolder(photoDate);
+  // 2. Timezone-aware client `photoDate` (e.g., iOS PHAsset.creationDate `2026-12-05T17:30:00+08:00`)
+  // takes priority over offset-less EXIF so UTC servers never shift local capture times.
+  if (photoDateHasExplicitTz) {
+    return parsedPhotoDate;
+  }
+
+  // 3. Offset-less embedded EXIF / QuickTime / MP4 mvhd capture time
+  const exifRes = buildExifResult();
+  if (exifRes) return exifRes;
+
+  // 4. Non-TZ explicit `photoDate` (e.g., date-only `YYYY-MM-DD`)
   if (parsedPhotoDate) return parsedPhotoDate;
 
-  // 3. Filename date pattern (screenshots, WhatsApp, Android exports without EXIF)
+  // 5. Filename date pattern (screenshots, WhatsApp, Android exports without EXIF)
   const fileDate = extractDateFromFilename(originalName);
   if (fileDate && fileDate.day && /^(\d{4})-(\d{2})-(\d{2})$/.test(fileDate.day)) {
     const y = Number(fileDate.day.slice(0, 4));
@@ -245,11 +264,11 @@ function resolveCaptureDate({ exifMeta = null, photoDate = '', originalName = ''
     }
   }
 
-  // 4. Fallback client/OS timestamp (`X-Created-At` / `body.createdAt`)
+  // 6. Fallback client/OS timestamp (`X-Created-At` / `body.createdAt`)
   const parsedCreatedAt = tryParseDateFolder(createdAt);
   if (parsedCreatedAt) return parsedCreatedAt;
 
-  // 5. Server current time
+  // 7. Server current time
   return parseDateFolder(null);
 }
 
