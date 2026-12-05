@@ -96,7 +96,7 @@ data class AppSettingsState(
     val candidateSortMode: CandidateSortMode = CandidateSortMode.LARGEST_VIDEOS_FIRST,
     val cachedServerSpaceSavedBytes: Long = 0L,
     val cachedServerProxiedCount: Int = 0,
-    val gatewayUrlOverride: String = ""
+    val serverGatewayUrl: String = ""
 ) {
     val uploadMode: UploadMode
         get() = if (serverS3Enabled) UploadMode.S3_PRESIGNED else UploadMode.DIRECT_VPS
@@ -120,14 +120,8 @@ data class AppSettingsState(
         get() = backupStorageMode == BackupStorageMode.BACKUP_ONLY
 
     val gatewayUrl: String?
-        get() = validateGatewayUrl(gatewayUrlOverride)
+        get() = validateServerGatewayUrl(serverGatewayUrl)
             ?: normalizeUrl(BuildConfig.PHOTOHUB_GATEWAY_URL, defaultScheme = "https")
-
-    val hasCustomGatewayOverride: Boolean
-        get() = validateGatewayUrl(gatewayUrlOverride) != null
-
-    val activeGatewayDisplayString: String
-        get() = (gatewayUrl ?: BuildConfig.PHOTOHUB_GATEWAY_URL).trim().trimEnd('/')
 
     val normalizedBaseUrl: String?
         get() = normalizeUrl(assignedServerUrl, defaultScheme = "http") ?: gatewayUrl
@@ -140,43 +134,20 @@ data class AppSettingsState(
         }
 
     companion object {
-        fun validateGatewayUrl(raw: String?): String? {
+        /** Optional owner-hosted read-only bootstrap JSON URL (disabled when empty). */
+        const val BOOTSTRAP_CONFIG_URL: String = ""
+
+        fun validateServerGatewayUrl(raw: String?): String? {
             val trimmed = raw?.trim()?.trimEnd('/') ?: ""
             if (trimmed.isEmpty()) return null
-            val lower = trimmed.lowercase()
-            val candidate = if (lower.startsWith("https://") || lower.startsWith("http://")) {
-                trimmed
-            } else {
-                val hostPart = trimmed.substringBefore('/')
-                val hostOnly = hostPart.substringBefore(':').lowercase()
-                val scheme = if (isLocalOrLanHost(hostOnly)) "http" else "https"
-                "$scheme://$trimmed"
-            }
             return try {
-                val uri = URI(candidate)
+                val uri = URI(trimmed)
                 val scheme = uri.scheme?.lowercase() ?: return null
                 val host = uri.host?.lowercase() ?: return null
-                if (host.isBlank()) return null
-                if (scheme == "https") candidate
-                else if (scheme == "http" && isLocalOrLanHost(host)) candidate
-                else null
+                if (scheme == "https" && host.isNotBlank()) trimmed else null
             } catch (_: Exception) {
                 null
             }
-        }
-
-        private fun isLocalOrLanHost(host: String): Boolean {
-            if (host == "localhost" || host == "127.0.0.1" || host.endsWith(".local") || host.endsWith(".lan")) {
-                return true
-            }
-            if (host.startsWith("192.168.") || host.startsWith("10.") || host.startsWith("100.")) {
-                return true
-            }
-            if (host.startsWith("172.")) {
-                val second = host.split('.').getOrNull(1)?.toIntOrNull()
-                if (second != null && second in 16..31) return true
-            }
-            return false
         }
 
         fun normalizeUrl(raw: String?, defaultScheme: String = "https"): String? {
@@ -238,7 +209,8 @@ class AppSettings private constructor(context: Context) {
         const val SORT_MODE = "candidateSortMode"
         const val CACHED_SERVER_SPACE_SAVED = "cachedServerSpaceSavedBytes"
         const val CACHED_SERVER_PROXIED_COUNT = "cachedServerProxiedCount"
-        const val GATEWAY_URL_OVERRIDE = "photohub_gateway_url_override"
+        const val SERVER_GATEWAY_URL = "photohub_server_gateway_url"
+        const val LAST_CLIENT_CONFIG_SYNC_MS = "photohub_last_client_config_sync_ms"
     }
 
     private val _state = MutableStateFlow(loadInitialState())
@@ -281,7 +253,7 @@ class AppSettings private constructor(context: Context) {
         candidateSortMode = CandidateSortMode.fromRaw(
             prefs.getString(PrefKeys.SORT_MODE, CandidateSortMode.LARGEST_VIDEOS_FIRST.rawValue)
         ),
-        gatewayUrlOverride = prefs.getString(PrefKeys.GATEWAY_URL_OVERRIDE, "").orEmpty().trim().trimEnd('/')
+        serverGatewayUrl = prefs.getString(PrefKeys.SERVER_GATEWAY_URL, "").orEmpty().trim().trimEnd('/')
     )
 
     fun applyGoogleSession(
@@ -539,17 +511,27 @@ class AppSettings private constructor(context: Context) {
         _state.update { it.copy(candidateSortMode = mode) }
     }
 
-    fun updateGatewayUrl(raw: String, resetNodeIfChanged: Boolean = true): String? {
-        val validated = AppSettingsState.validateGatewayUrl(raw) ?: return null
+    var lastClientConfigSyncMs: Long
+        get() = prefs.getLong(PrefKeys.LAST_CLIENT_CONFIG_SYNC_MS, 0L)
+        set(value) {
+            prefs.edit().putLong(PrefKeys.LAST_CLIENT_CONFIG_SYNC_MS, value).apply()
+        }
+
+    /**
+     * Internal-only: persists an authoritative `https://` Gateway URL received from the server
+     * (never exposed in Settings or Sign-In UI).
+     */
+    fun applyServerGatewayUrl(raw: String, resetNodeIfChanged: Boolean = false): String? {
+        val validated = AppSettingsState.validateServerGatewayUrl(raw) ?: return null
         val normalized = validated.trimEnd('/')
-        val previous = current.activeGatewayDisplayString
+        val previous = current.gatewayUrl?.trimEnd('/').orEmpty()
         val defaultGw = BuildConfig.PHOTOHUB_GATEWAY_URL.trim().trimEnd('/')
         val isSameAsDefault = defaultGw.isNotEmpty() && normalized.equals(defaultGw, ignoreCase = true)
 
         if (isSameAsDefault) {
-            prefs.edit().remove(PrefKeys.GATEWAY_URL_OVERRIDE).apply()
+            prefs.edit().remove(PrefKeys.SERVER_GATEWAY_URL).apply()
         } else {
-            prefs.edit().putString(PrefKeys.GATEWAY_URL_OVERRIDE, normalized).apply()
+            prefs.edit().putString(PrefKeys.SERVER_GATEWAY_URL, normalized).apply()
         }
 
         val shouldResetNode = resetNodeIfChanged && !normalized.equals(previous, ignoreCase = true)
@@ -560,29 +542,12 @@ class AppSettings private constructor(context: Context) {
 
         _state.update {
             it.copy(
-                gatewayUrlOverride = if (isSameAsDefault) "" else normalized,
+                serverGatewayUrl = if (isSameAsDefault) "" else normalized,
                 assignedServerUrl = if (shouldResetNode) normalized else it.assignedServerUrl,
                 assignedNodeId = if (shouldResetNode) "primary" else it.assignedNodeId
             )
         }
         return normalized
-    }
-
-    fun resetGatewayUrlToDefault() {
-        val oldCustom = current.gatewayUrlOverride
-        val defaultGw = BuildConfig.PHOTOHUB_GATEWAY_URL.trim().trimEnd('/')
-        prefs.edit().remove(PrefKeys.GATEWAY_URL_OVERRIDE).apply()
-        val resetNode = defaultGw.isNotEmpty() &&
-            (current.assignedServerUrl.isBlank() || current.assignedServerUrl.equals(oldCustom, ignoreCase = true))
-        if (resetNode) {
-            SecureTokenStore.set(appContext, SessionKeys.ASSIGNED_SERVER_URL, defaultGw)
-        }
-        _state.update {
-            it.copy(
-                gatewayUrlOverride = "",
-                assignedServerUrl = if (resetNode) defaultGw else it.assignedServerUrl
-            )
-        }
     }
 
     companion object {

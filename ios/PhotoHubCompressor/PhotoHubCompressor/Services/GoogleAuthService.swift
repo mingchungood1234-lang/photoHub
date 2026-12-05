@@ -114,7 +114,7 @@ final class GoogleAuthService: NSObject, ObservableObject, ASWebAuthenticationPr
             )
 
             if let gw = exchange.gatewayUrl, !gw.isEmpty {
-                settings.updateGatewayURL(gw, resetNodeIfChanged: false)
+                settings.applyServerGatewayURL(gw, resetNodeIfChanged: false)
             }
             settings.applyGoogleSession(
                 token: exchange.token,
@@ -159,7 +159,7 @@ final class GoogleAuthService: NSObject, ObservableObject, ASWebAuthenticationPr
                 gatewayURL: gatewayURL
             )
             if let gw = exchange.gatewayUrl, !gw.isEmpty {
-                settings.updateGatewayURL(gw, resetNodeIfChanged: false)
+                settings.applyServerGatewayURL(gw, resetNodeIfChanged: false)
             }
             settings.applyGoogleSession(
                 token: exchange.token,
@@ -182,11 +182,38 @@ final class GoogleAuthService: NSObject, ObservableObject, ASWebAuthenticationPr
     private var lastRouteRefreshAt: Date = .distantPast
 
     func refreshGatewayRouteIfStale(settings: AppSettings, maxAge: TimeInterval = 45) async {
+        await refreshServerClientConfigIfStale(settings: settings)
         guard settings.isSignedIn, settings.gatewayURL != nil else { return }
         if Date().timeIntervalSince(lastRouteRefreshAt) < maxAge {
             return
         }
         await refreshGatewayRouteAndStorage(settings: settings)
+    }
+
+    /// Silently syncs server-controlled Gateway URL at most once every 6 hours (or when forced on failure).
+    func refreshServerClientConfigIfStale(settings: AppSettings, force: Bool = false) async {
+        let sixHours: TimeInterval = 6 * 3600
+        if !force && Date().timeIntervalSince(settings.lastClientConfigSyncDate) < sixHours {
+            return
+        }
+        let client = PhotoHubAPIClient(settings: settings)
+        if let gw = settings.gatewayURL, let cfg = try? await client.fetchClientConfig(from: gw) {
+            if let serverGw = cfg.gatewayUrl, !serverGw.isEmpty {
+                settings.applyServerGatewayURL(serverGw, resetNodeIfChanged: false)
+            }
+            if let s3 = cfg.s3Enabled {
+                settings.applyServerCapabilities(storage: nil, s3Enabled: s3)
+            }
+            settings.lastClientConfigSyncDate = Date()
+            return
+        }
+        if let bootURL = AppSettings.validateServerGatewayURL(AppSettings.bootstrapConfigURLString),
+           let cfg = try? await client.fetchBootstrapConfig(from: bootURL) {
+            if let serverGw = cfg.gatewayUrl, !serverGw.isEmpty {
+                settings.applyServerGatewayURL(serverGw, resetNodeIfChanged: true)
+            }
+            settings.lastClientConfigSyncDate = Date()
+        }
     }
 
     func refreshGatewayRouteAndStorage(settings: AppSettings) async {
@@ -195,7 +222,7 @@ final class GoogleAuthService: NSObject, ObservableObject, ASWebAuthenticationPr
         do {
             let resolved = try await client.resolveAssignedNode(gatewayURL: gatewayURL)
             if let serverGw = resolved.gatewayUrl, !serverGw.isEmpty {
-                settings.updateGatewayURL(serverGw, resetNodeIfChanged: false)
+                settings.applyServerGatewayURL(serverGw, resetNodeIfChanged: false)
             }
             settings.updateResolvedNode(
                 serverUrl: resolved.serverUrl,
@@ -208,7 +235,7 @@ final class GoogleAuthService: NSObject, ObservableObject, ASWebAuthenticationPr
             lastRouteRefreshAt = Date()
             let info = try await PhotoHubAPIClient(settings: settings).whoami()
             if let gw = info.gatewayUrl, !gw.isEmpty {
-                settings.updateGatewayURL(gw, resetNodeIfChanged: false)
+                settings.applyServerGatewayURL(gw, resetNodeIfChanged: false)
             }
             if let srv = info.serverUrl, !srv.isEmpty {
                 settings.updateResolvedNode(
@@ -225,10 +252,11 @@ final class GoogleAuthService: NSObject, ObservableObject, ASWebAuthenticationPr
             LocalProxySyncManager.shared.cancel()
             settings.signOut()
         } catch {
-            // Keep existing cached session/node offline; update storage if assigned node directly reachable
+            // If gateway itself failed, check optional owner bootstrap URL before falling back to direct node whoami.
+            await refreshServerClientConfigIfStale(settings: settings, force: true)
             if let info = try? await PhotoHubAPIClient(settings: settings).whoami() {
                 if let gw = info.gatewayUrl, !gw.isEmpty {
-                    settings.updateGatewayURL(gw, resetNodeIfChanged: false)
+                    settings.applyServerGatewayURL(gw, resetNodeIfChanged: false)
                 }
                 if let srv = info.serverUrl, !srv.isEmpty {
                     settings.updateResolvedNode(

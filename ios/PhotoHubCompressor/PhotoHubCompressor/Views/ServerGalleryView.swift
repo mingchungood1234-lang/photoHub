@@ -2400,7 +2400,7 @@ struct ServerGalleryView: View {
 
             if let who = await whoamiTask {
                 if let gw = who.gatewayUrl, !gw.isEmpty {
-                    settings.updateGatewayURL(gw, resetNodeIfChanged: false)
+                    settings.applyServerGatewayURL(gw, resetNodeIfChanged: false)
                 }
                 settings.applyServerCapabilities(storage: who.storage, s3Enabled: who.s3Enabled, plan: who.plan)
                 settings.updateResolvedNode(

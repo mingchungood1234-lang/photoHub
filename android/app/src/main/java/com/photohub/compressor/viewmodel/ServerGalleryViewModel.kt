@@ -1544,7 +1544,7 @@ class ServerGalleryViewModel(application: Application) : AndroidViewModel(applic
                 }
                 whoamiDeferred.await()?.let { who ->
                     who.gatewayUrl?.takeIf { it.isNotBlank() }?.let { gw ->
-                        settings.updateGatewayUrl(gw, resetNodeIfChanged = false)
+                        settings.applyServerGatewayUrl(gw, resetNodeIfChanged = false)
                     }
                     settings.updateServerCapabilities(who.storage, who.s3Enabled, who.plan)
                     settings.updateResolvedNode(

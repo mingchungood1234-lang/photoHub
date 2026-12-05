@@ -1042,27 +1042,14 @@ final class PhotoHubAPIClient {
         return try JSONDecoder().decode(ClientConfigResponse.self, from: data)
     }
 
-    /// Validates a candidate Gateway URL using `GET /api/client-config`, falling back to `GET /api/health`
-    /// for older servers that don't yet expose `/api/client-config`.
-    func testGatewayConnection(to gatewayURL: URL) async throws -> ClientConfigResponse {
-        do {
-            return try await fetchClientConfig(from: gatewayURL)
-        } catch APIClientError.httpError(404, _) {
-            let healthURL = gatewayURL.appendingPathComponent("api/health")
-            var request = URLRequest(url: healthURL)
-            request.httpMethod = "GET"
-            request.timeoutInterval = 12
-            let (data, response) = try await pooledSession.data(for: request)
-            try validateHTTP(response: response, data: data)
-            let health = try JSONDecoder().decode(HealthResponse.self, from: data)
-            return ClientConfigResponse(
-                success: health.success,
-                gatewayUrl: gatewayURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")),
-                fallbackGatewayUrls: nil,
-                serverUrl: gatewayURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")),
-                s3Enabled: health.s3Enabled
-            )
-        }
+    /// Fetches an optional owner-hosted read-only bootstrap JSON document (`{ "gatewayUrl": "https://..." }`).
+    func fetchBootstrapConfig(from bootstrapURL: URL) async throws -> ClientConfigResponse {
+        var request = URLRequest(url: bootstrapURL)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 12
+        let (data, response) = try await pooledSession.data(for: request)
+        try validateHTTP(response: response, data: data)
+        return try JSONDecoder().decode(ClientConfigResponse.self, from: data)
     }
 
     func exchangeGoogleAuthCode(

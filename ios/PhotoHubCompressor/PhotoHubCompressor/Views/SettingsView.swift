@@ -24,10 +24,6 @@ struct SettingsView: View {
     @State private var showDeleteAccountConfirm: Bool = false
     @State private var isDeletingAccount: Bool = false
     @State private var accountActionError: String?
-    @State private var gatewayURLDraft: String = ""
-    @State private var isSavingGateway: Bool = false
-    @State private var gatewayStatusMessage: String?
-    @State private var gatewayStatusIsError: Bool = false
 
     private var detailBinding: Binding<ProxyDetailPreset> {
         Binding(
@@ -62,7 +58,6 @@ struct SettingsView: View {
                 ScrollView {
                     VStack(spacing: 16) {
                         accountAndStorageSection
-                        serverGatewaySection
                         backupPreferencesSection
                         appStorageAndAboutSection
                     }
@@ -74,9 +69,6 @@ struct SettingsView: View {
                 photosAuthText = PhotoLibraryService.currentReadWriteAuthLabel()
                 localProxyCacheBytes = LocalProxyStore.shared.totalStorageBytes()
                 bgManager.refreshNotificationPermissionLabel()
-                if gatewayURLDraft.isEmpty {
-                    gatewayURLDraft = settings.activeGatewayDisplayString
-                }
                 if settings.isSignedIn {
                     Task { await refreshAccountAndStorage() }
                 }
@@ -537,115 +529,6 @@ struct SettingsView: View {
             picker()
                 .tint(PhotoHubPalette.orange)
                 .fixedSize(horizontal: true, vertical: false)
-        }
-    }
-
-    // MARK: - 1b. Server / Gateway URL
-
-    private var serverGatewaySection: some View {
-        sectionCard(title: "Server / Gateway URL", icon: "network") {
-            VStack(alignment: .leading, spacing: 8) {
-                TextField("https://photohub.yourdomain.com", text: $gatewayURLDraft)
-                    .font(.subheadline.monospaced())
-                    .autocapitalization(.none)
-                    .disableAutocorrection(true)
-                    .keyboardType(.URL)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .background(PhotoHubPalette.canvas, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(PhotoHubPalette.cardBorder, lineWidth: 1)
-                    )
-
-                HStack(spacing: 10) {
-                    Button {
-                        Task { await testAndSaveGatewayURL() }
-                    } label: {
-                        HStack(spacing: 6) {
-                            if isSavingGateway {
-                                ProgressView()
-                                    .tint(.white)
-                                    .scaleEffect(0.8)
-                            } else {
-                                Image(systemName: "checkmark.shield.fill")
-                                    .font(.caption.weight(.bold))
-                            }
-                            Text(isSavingGateway ? "Testing…" : "Test & Save")
-                                .font(.caption.weight(.bold))
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                    }
-                    .buttonStyle(PhotoHubPrimaryButtonStyle())
-                    .disabled(isSavingGateway || gatewayURLDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                    Button {
-                        resetGatewayURL()
-                    } label: {
-                        Text("Reset")
-                            .font(.caption.weight(.bold))
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 9)
-                    }
-                    .buttonStyle(PhotoHubSoftButtonStyle())
-                    .disabled(isSavingGateway || !settings.hasCustomGatewayOverride)
-                }
-
-                if let msg = gatewayStatusMessage, !msg.isEmpty {
-                    Text(msg)
-                        .font(.caption)
-                        .foregroundColor(gatewayStatusIsError ? PhotoHubPalette.rose : PhotoHubPalette.mint)
-                }
-            }
-        }
-    }
-
-    private func testAndSaveGatewayURL() async {
-        gatewayStatusMessage = nil
-        gatewayStatusIsError = false
-        guard let candidateURL = AppSettings.validateGatewayURL(gatewayURLDraft) else {
-            gatewayStatusIsError = true
-            gatewayStatusMessage = "Enter a valid https:// server URL (or local LAN http:// address)."
-            return
-        }
-        isSavingGateway = true
-        defer { isSavingGateway = false }
-
-        do {
-            let client = PhotoHubAPIClient(settings: settings)
-            let cfg = try await client.testGatewayConnection(to: candidateURL)
-            let resolvedGateway = (cfg.gatewayUrl?.isEmpty == false ? cfg.gatewayUrl! : candidateURL.absoluteString)
-            settings.updateGatewayURL(resolvedGateway, resetNodeIfChanged: true)
-            if let srv = cfg.serverUrl, !srv.isEmpty {
-                settings.updateResolvedNode(serverUrl: srv, nodeId: nil, folderName: nil, email: nil, name: nil)
-            }
-            if let s3 = cfg.s3Enabled {
-                settings.applyServerCapabilities(storage: nil, s3Enabled: s3)
-            }
-            gatewayURLDraft = settings.activeGatewayDisplayString
-            if settings.isSignedIn {
-                await authService.refreshGatewayRouteAndStorage(settings: settings)
-                LocalProxySyncManager.shared.syncFromServerOnLaunch(settings: settings)
-            }
-            gatewayStatusIsError = false
-            gatewayStatusMessage = "Connected & saved (\(candidateURL.host ?? resolvedGateway))."
-        } catch {
-            gatewayStatusIsError = true
-            gatewayStatusMessage = "Could not reach server: \(error.localizedDescription)"
-        }
-    }
-
-    private func resetGatewayURL() {
-        settings.resetGatewayURLToDefault()
-        gatewayURLDraft = settings.activeGatewayDisplayString
-        gatewayStatusIsError = false
-        gatewayStatusMessage = "Reverted to default server URL."
-        if settings.isSignedIn {
-            Task {
-                await authService.refreshGatewayRouteAndStorage(settings: settings)
-                LocalProxySyncManager.shared.syncFromServerOnLaunch(settings: settings)
-            }
         }
     }
 

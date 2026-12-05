@@ -51,10 +51,7 @@ data class SettingsUiState(
     val pendingProxyDeleteBaseFailedCount: Int = 0,
     val pendingProxyDeleteAlreadyDeletedCount: Int = 0,
     val pendingProxyDeleteFromRestoreRun: Boolean = false,
-    val pendingProxyDeleteAutoBackupDisabled: Boolean = false,
-    val isSavingGateway: Boolean = false,
-    val gatewayStatusMessage: String? = null,
-    val gatewayStatusIsError: Boolean = false
+    val pendingProxyDeleteAutoBackupDisabled: Boolean = false
 )
 
 class SettingsViewModel(application: Application) : AndroidViewModel(application) {
@@ -126,70 +123,6 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         bgManager.scheduleBackgroundWorkersIfEnabled()
         if (enabled && mediaService.canSilentlyDeleteOriginals()) {
             bgManager.silentlyCleanStagedItemsIfAllowedAsync()
-        }
-    }
-
-    fun testAndSaveGatewayUrl(rawUrl: String) {
-        if (_uiState.value.isSavingGateway) return
-        val validated = AppSettingsState.validateGatewayUrl(rawUrl)
-        if (validated == null) {
-            _uiState.update {
-                it.copy(
-                    gatewayStatusIsError = true,
-                    gatewayStatusMessage = "Enter a valid https:// server URL (or local LAN http:// address)."
-                )
-            }
-            return
-        }
-        _uiState.update { it.copy(isSavingGateway = true, gatewayStatusMessage = null, gatewayStatusIsError = false) }
-        viewModelScope.launch {
-            try {
-                val cfg = PhotoHubApiClient(context, settings).testGatewayConnection(validated)
-                val targetGw = cfg.gatewayUrl?.takeIf { it.isNotBlank() } ?: validated
-                settings.updateGatewayUrl(targetGw, resetNodeIfChanged = true)
-                cfg.serverUrl?.takeIf { it.isNotBlank() }?.let { srv ->
-                    settings.updateResolvedNode(serverUrl = srv, nodeId = null, folderName = null, email = null, name = null)
-                }
-                if (cfg.s3Enabled != null) {
-                    settings.updateServerCapabilities(settings.current.serverStorage, cfg.s3Enabled)
-                }
-                if (settings.current.isSignedIn) {
-                    authManager.refreshGatewayRouteAndStorage()
-                    syncManager.syncFromServerOnLaunch()
-                }
-                val hostLabel = runCatching { java.net.URI(targetGw).host }.getOrNull() ?: targetGw
-                _uiState.update {
-                    it.copy(
-                        isSavingGateway = false,
-                        gatewayStatusIsError = false,
-                        gatewayStatusMessage = "Connected & saved ($hostLabel)."
-                    )
-                }
-            } catch (err: Exception) {
-                _uiState.update {
-                    it.copy(
-                        isSavingGateway = false,
-                        gatewayStatusIsError = true,
-                        gatewayStatusMessage = "Could not reach server: ${err.localizedMessage ?: "network error"}"
-                    )
-                }
-            }
-        }
-    }
-
-    fun resetGatewayUrlToDefault() {
-        settings.resetGatewayUrlToDefault()
-        _uiState.update {
-            it.copy(
-                gatewayStatusIsError = false,
-                gatewayStatusMessage = "Reverted to default server URL."
-            )
-        }
-        if (settings.current.isSignedIn) {
-            viewModelScope.launch {
-                authManager.refreshGatewayRouteAndStorage()
-                syncManager.syncFromServerOnLaunch()
-            }
         }
     }
 

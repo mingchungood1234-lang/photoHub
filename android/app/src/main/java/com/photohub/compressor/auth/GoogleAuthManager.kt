@@ -108,7 +108,7 @@ class GoogleAuthManager private constructor(context: Context) {
                     gatewayUrl = gatewayUrl
                 )
                 exchange.gatewayUrl?.takeIf { it.isNotBlank() }?.let {
-                    settings.updateGatewayUrl(it, resetNodeIfChanged = false)
+                    settings.applyServerGatewayUrl(it, resetNodeIfChanged = false)
                 }
                 settings.applyGoogleSession(
                     token = exchange.token,
@@ -131,7 +131,41 @@ class GoogleAuthManager private constructor(context: Context) {
         }
     }
 
+    suspend fun refreshServerClientConfigIfStale(force: Boolean = false) {
+        val sixHoursMs = 6L * 3600L * 1000L
+        val now = System.currentTimeMillis()
+        if (!force && now - settings.lastClientConfigSyncMs < sixHoursMs) return
+        val client = PhotoHubApiClient(appContext, settings)
+        val gw = settings.current.gatewayUrl
+        if (gw != null) {
+            val cfg = runCatching { client.fetchClientConfig(gw) }.getOrNull()
+            if (cfg != null) {
+                cfg.gatewayUrl?.takeIf { it.isNotBlank() }?.let {
+                    settings.applyServerGatewayUrl(it, resetNodeIfChanged = false)
+                }
+                if (cfg.s3Enabled != null) {
+                    settings.updateServerCapabilities(settings.current.serverStorage, cfg.s3Enabled)
+                }
+                settings.lastClientConfigSyncMs = now
+                return
+            }
+        }
+        val bootUrl = com.photohub.compressor.data.AppSettingsState.validateServerGatewayUrl(
+            com.photohub.compressor.data.AppSettingsState.BOOTSTRAP_CONFIG_URL
+        )
+        if (bootUrl != null) {
+            val cfg = runCatching { client.fetchBootstrapConfig(bootUrl) }.getOrNull()
+            if (cfg != null) {
+                cfg.gatewayUrl?.takeIf { it.isNotBlank() }?.let {
+                    settings.applyServerGatewayUrl(it, resetNodeIfChanged = true)
+                }
+                settings.lastClientConfigSyncMs = now
+            }
+        }
+    }
+
     suspend fun refreshGatewayRouteAndStorage() {
+        refreshServerClientConfigIfStale(force = false)
         val current = settings.current
         if (!current.isSignedIn) return
         val gatewayUrl = current.gatewayUrl ?: return
@@ -139,7 +173,7 @@ class GoogleAuthManager private constructor(context: Context) {
         try {
             val resolved = PhotoHubApiClient(appContext, settings).resolveAssignedNode(gatewayUrl)
             resolved.gatewayUrl?.takeIf { it.isNotBlank() }?.let {
-                settings.updateGatewayUrl(it, resetNodeIfChanged = false)
+                settings.applyServerGatewayUrl(it, resetNodeIfChanged = false)
             }
             settings.updateResolvedNode(
                 serverUrl = resolved.serverUrl,
@@ -151,7 +185,7 @@ class GoogleAuthManager private constructor(context: Context) {
             )
             val info = PhotoHubApiClient(appContext, settings).whoami()
             info.gatewayUrl?.takeIf { it.isNotBlank() }?.let {
-                settings.updateGatewayUrl(it, resetNodeIfChanged = false)
+                settings.applyServerGatewayUrl(it, resetNodeIfChanged = false)
             }
             info.serverUrl?.takeIf { it.isNotBlank() }?.let {
                 settings.updateResolvedNode(
@@ -169,10 +203,11 @@ class GoogleAuthManager private constructor(context: Context) {
                 settings.signOut()
             }
         } catch (_: Exception) {
+            refreshServerClientConfigIfStale(force = true)
             runCatching {
                 val info = PhotoHubApiClient(appContext, settings).whoami()
                 info.gatewayUrl?.takeIf { it.isNotBlank() }?.let {
-                    settings.updateGatewayUrl(it, resetNodeIfChanged = false)
+                    settings.applyServerGatewayUrl(it, resetNodeIfChanged = false)
                 }
                 info.serverUrl?.takeIf { it.isNotBlank() }?.let {
                     settings.updateResolvedNode(

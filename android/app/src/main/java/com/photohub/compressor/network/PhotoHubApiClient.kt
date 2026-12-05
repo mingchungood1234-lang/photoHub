@@ -374,28 +374,31 @@ class PhotoHubApiClient(
         }
     }
 
-    suspend fun testGatewayConnection(gatewayUrl: String): ClientConfigResponse = withContext(Dispatchers.IO) {
-        try {
-            fetchClientConfig(gatewayUrl)
-        } catch (err: ApiHttpException) {
-            if (err.statusCode != 404) throw err
-            val clean = gatewayUrl.trimEnd('/')
-            val req = Request.Builder()
-                .url("$clean/api/health")
-                .get()
-                .build()
-            client.newCall(req).execute().use { resp ->
-                val text = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
-                val json = JSONObject(text)
-                ClientConfigResponse(
-                    success = json.optBoolean("success", true),
-                    gatewayUrl = clean,
-                    fallbackGatewayUrls = emptyList(),
-                    serverUrl = clean,
-                    s3Enabled = if (json.has("s3Enabled") && !json.isNull("s3Enabled")) json.optBoolean("s3Enabled") else null
-                )
+    suspend fun fetchBootstrapConfig(bootstrapUrl: String): ClientConfigResponse = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url(bootstrapUrl.trim())
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
+            val json = JSONObject(text)
+            val fallbackArr = json.optJSONArray("fallbackGatewayUrls")
+            val fallbacks = buildList {
+                if (fallbackArr != null) {
+                    for (i in 0 until fallbackArr.length()) {
+                        val u = fallbackArr.optString(i).trim()
+                        if (u.isNotEmpty()) add(u)
+                    }
+                }
             }
+            ClientConfigResponse(
+                success = json.optBoolean("success", true),
+                gatewayUrl = json.optString("gatewayUrl", "").takeIf { it.isNotBlank() },
+                fallbackGatewayUrls = fallbacks,
+                serverUrl = json.optString("serverUrl", "").takeIf { it.isNotBlank() },
+                s3Enabled = if (json.has("s3Enabled") && !json.isNull("s3Enabled")) json.optBoolean("s3Enabled") else null
+            )
         }
     }
 
