@@ -524,6 +524,8 @@ class PhotoHubApiClient(
         mimeType: String,
         createdAtMs: Long?,
         expectedSha256: String,
+        gpsLat: Double? = null,
+        gpsLng: Double? = null,
         onProgress: ((Double) -> Unit)? = null
     ): UploadConfirmResponse = withContext(Dispatchers.IO) {
         val fileSize = file.length()
@@ -536,6 +538,8 @@ class PhotoHubApiClient(
                     mimeType = mimeType,
                     createdAtMs = createdAtMs,
                     expectedSha256 = expectedSha256,
+                    gpsLat = gpsLat,
+                    gpsLng = gpsLng,
                     onProgress = onProgress
                 )
             } catch (apiErr: ApiHttpException) {
@@ -562,6 +566,10 @@ class PhotoHubApiClient(
             builder.header("X-Photo-Date", iso)
             builder.header("X-Photo-Created-At", Instant.ofEpochMilli(createdAtMs).toString())
         }
+        if (gpsLat != null && gpsLng != null) {
+            builder.header("X-GPS-Lat", gpsLat.toString())
+            builder.header("X-GPS-Lng", gpsLng.toString())
+        }
 
         val body = StreamingFileRequestBody(file, mimeType.toMediaTypeOrNull(), onProgress)
         builder.post(body)
@@ -586,6 +594,8 @@ class PhotoHubApiClient(
         mimeType: String,
         createdAtMs: Long?,
         expectedSha256: String,
+        gpsLat: Double? = null,
+        gpsLng: Double? = null,
         onProgress: ((Double) -> Unit)? = null
     ): UploadConfirmResponse = withContext(Dispatchers.IO) {
         val resumeKey = "$filename|$fileSize|${expectedSha256.lowercase(Locale.US)}"
@@ -605,6 +615,10 @@ class PhotoHubApiClient(
                 )
                 put("photoDate", isoLocal)
                 put("createdAt", isoLocal)
+            }
+            if (gpsLat != null && gpsLng != null) {
+                put("gpsLat", gpsLat)
+                put("gpsLng", gpsLng)
             }
             if (!savedUploadId.isNullOrBlank()) {
                 put("resumeUploadId", savedUploadId)
@@ -758,6 +772,8 @@ class PhotoHubApiClient(
         mimeType: String,
         createdAtMs: Long?,
         expectedSha256: String,
+        gpsLat: Double? = null,
+        gpsLng: Double? = null,
         onProgress: ((Double) -> Unit)? = null
     ): UploadConfirmResponse = withContext(Dispatchers.IO) {
         val dateStr = if (createdAtMs != null && createdAtMs > 0L) {
@@ -770,9 +786,14 @@ class PhotoHubApiClient(
         val presignPayload = JSONObject().apply {
             put("fileName", filename)
             put("mimeType", mimeType)
+            put("photoDate", dateStr)
             put("createdAt", dateStr)
             put("expectedHash", expectedSha256)
             put("fileSize", file.length())
+            if (gpsLat != null && gpsLng != null) {
+                put("gpsLat", gpsLat)
+                put("gpsLng", gpsLng)
+            }
         }.toString()
 
         val presignReq = Request.Builder()
@@ -820,7 +841,12 @@ class PhotoHubApiClient(
             put("objectKey", objectKey)
             put("expectedHash", expectedSha256)
             put("fileName", filename)
+            put("photoDate", dateStr)
             put("createdAt", dateStr)
+            if (gpsLat != null && gpsLng != null) {
+                put("gpsLat", gpsLat)
+                put("gpsLng", gpsLng)
+            }
         }.toString()
 
         val confirmReq = Request.Builder()

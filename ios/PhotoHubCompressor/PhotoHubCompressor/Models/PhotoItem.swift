@@ -1,3 +1,4 @@
+import CoreLocation
 import Foundation
 import Photos
 import UIKit
@@ -95,6 +96,24 @@ struct PhotoCandidate: Identifiable {
     let filename: String
 
     var isFavorite: Bool { asset.isFavorite }
+
+    var gpsLat: Double? {
+        guard let coord = asset.location?.coordinate,
+              CLLocationCoordinate2DIsValid(coord),
+              !(coord.latitude == 0 && coord.longitude == 0) else {
+            return nil
+        }
+        return coord.latitude
+    }
+
+    var gpsLng: Double? {
+        guard let coord = asset.location?.coordinate,
+              CLLocationCoordinate2DIsValid(coord),
+              !(coord.latitude == 0 && coord.longitude == 0) else {
+            return nil
+        }
+        return coord.longitude
+    }
     let pixelWidth: Int
     let pixelHeight: Int
     let creationDate: Date?

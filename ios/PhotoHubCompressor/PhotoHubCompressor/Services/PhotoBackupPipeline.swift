@@ -205,6 +205,8 @@ enum PhotoBackupPipeline {
                         createdAt: candidate.creationDate,
                         expectedSha256: master.sha256,
                         isFavorite: candidate.isFavorite,
+                        gpsLat: candidate.gpsLat,
+                        gpsLng: candidate.gpsLng,
                         onProgress: progressHandler
                     )
                 case .s3Presigned:
@@ -216,6 +218,8 @@ enum PhotoBackupPipeline {
                             createdAt: candidate.creationDate,
                             expectedSha256: master.sha256,
                             isFavorite: candidate.isFavorite,
+                            gpsLat: candidate.gpsLat,
+                            gpsLng: candidate.gpsLng,
                             onProgress: progressHandler
                         )
                     } catch APIClientError.httpError(501, _) {
@@ -227,6 +231,8 @@ enum PhotoBackupPipeline {
                             createdAt: candidate.creationDate,
                             expectedSha256: master.sha256,
                             isFavorite: candidate.isFavorite,
+                            gpsLat: candidate.gpsLat,
+                            gpsLng: candidate.gpsLng,
                             onProgress: progressHandler
                         )
                     }
@@ -332,7 +338,9 @@ enum PhotoBackupPipeline {
                 hasVideoProxy: candidate.mediaType == .video,
                 videoProxySize: candidate.mediaType == .video ? proxy.sizeBytes : nil,
                 keepOriginalOnDevice: false,
-                isFavorite: candidate.isFavorite
+                isFavorite: candidate.isFavorite,
+                gpsLat: candidate.gpsLat,
+                gpsLng: candidate.gpsLng
             ),
             baseURL: normalizedBaseURL,
             apiKey: cacheScopeKey

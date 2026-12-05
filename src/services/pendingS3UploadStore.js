@@ -60,6 +60,9 @@ class PendingS3UploadStore {
     isFavorite = false,
     photoDate = '',
     photoCreatedAt = '',
+    gpsLat = null,
+    gpsLng = null,
+    locationLabel = null,
   }) {
     const cleanKey = String(objectKey || '').trim();
     if (!cleanKey) return null;
@@ -73,6 +76,9 @@ class PendingS3UploadStore {
       isFavorite: Boolean(isFavorite),
       photoDate: photoDate ? String(photoDate).trim() : '',
       photoCreatedAt: photoCreatedAt ? String(photoCreatedAt).trim() : '',
+      gpsLat: gpsLat !== undefined && gpsLat !== null && gpsLat !== '' ? gpsLat : null,
+      gpsLng: gpsLng !== undefined && gpsLng !== null && gpsLng !== '' ? gpsLng : null,
+      locationLabel: locationLabel ? String(locationLabel).trim() : null,
       createdAt: new Date(now).toISOString(),
       expiresAt: new Date(now + ttlMs).toISOString(),
     };

@@ -33,6 +33,8 @@ struct PendingBackgroundUploadJob: Codable, Sendable {
     let cacheScopeKey: String
     let notifyOnComplete: Bool
     let morningHour: Int
+    let gpsLat: Double?
+    let gpsLng: Double?
 
     init(
         jobId: String,
@@ -53,7 +55,9 @@ struct PendingBackgroundUploadJob: Codable, Sendable {
         serverBaseURLString: String,
         cacheScopeKey: String,
         notifyOnComplete: Bool,
-        morningHour: Int
+        morningHour: Int,
+        gpsLat: Double? = nil,
+        gpsLng: Double? = nil
     ) {
         self.jobId = jobId
         self.assetId = assetId
@@ -74,6 +78,8 @@ struct PendingBackgroundUploadJob: Codable, Sendable {
         self.cacheScopeKey = cacheScopeKey
         self.notifyOnComplete = notifyOnComplete
         self.morningHour = morningHour
+        self.gpsLat = gpsLat
+        self.gpsLng = gpsLng
     }
 
     init(from decoder: Decoder) throws {
@@ -97,6 +103,8 @@ struct PendingBackgroundUploadJob: Codable, Sendable {
         cacheScopeKey = try c.decode(String.self, forKey: .cacheScopeKey)
         notifyOnComplete = try c.decode(Bool.self, forKey: .notifyOnComplete)
         morningHour = try c.decode(Int.self, forKey: .morningHour)
+        gpsLat = try c.decodeIfPresent(Double.self, forKey: .gpsLat)
+        gpsLng = try c.decodeIfPresent(Double.self, forKey: .gpsLng)
     }
 }
 
@@ -389,7 +397,9 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
                 serverBaseURLString: config.baseURL.absoluteString,
                 cacheScopeKey: config.cacheScopeKey,
                 notifyOnComplete: config.notifyOnComplete,
-                morningHour: config.morningHour
+                morningHour: config.morningHour,
+                gpsLat: candidate.gpsLat,
+                gpsLng: candidate.gpsLng
             )
 
             // If this master is already verified on server (e.g. another upload completed),
@@ -458,6 +468,10 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
             if candidate.isFavorite {
                 request.setValue("1", forHTTPHeaderField: "X-Photo-Favorite")
             }
+            if let gpsLat = candidate.gpsLat, let gpsLng = candidate.gpsLng {
+                request.setValue(String(gpsLat), forHTTPHeaderField: "X-GPS-Lat")
+                request.setValue(String(gpsLng), forHTTPHeaderField: "X-GPS-Lng")
+            }
 
             let persistedJob = PendingBackgroundUploadJob(
                 jobId: job.jobId,
@@ -478,7 +492,9 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
                 serverBaseURLString: job.serverBaseURLString,
                 cacheScopeKey: job.cacheScopeKey,
                 notifyOnComplete: job.notifyOnComplete,
-                morningHour: job.morningHour
+                morningHour: job.morningHour,
+                gpsLat: job.gpsLat,
+                gpsLng: job.gpsLng
             )
 
             let task = backgroundSession.uploadTask(with: request, fromFile: stagedURL)
@@ -765,7 +781,9 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
                 hasVideoProxy: false,
                 videoProxySize: nil,
                 keepOriginalOnDevice: isBackupOnlyMode,
-                isFavorite: job.isFavorite
+                isFavorite: job.isFavorite,
+                gpsLat: job.gpsLat,
+                gpsLng: job.gpsLng
             ),
             settings: settings,
             baseURL: URL(string: job.serverBaseURLString),

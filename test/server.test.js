@@ -5635,7 +5635,10 @@ test('56) iOS and Android clients implement resumable 5 MB chunked uploads (>=16
   assert.ok(iosApi.includes('X-Chunk-Sha256') && iosApi.includes('chunked-ios'));
   assert.ok(iosApi.includes('resumeUploadId') && iosApi.includes('Retry-After'));
   assert.ok(iosApi.includes('func downloadPhotoPreviewData(hash: String, size: String? = nil)'));
-  assert.ok(iosApi.includes('?size=thumb') && iosApi.includes('image/webp'));
+  assert.ok(
+    (iosApi.includes('URLQueryItem(name: "size", value: "thumb")') || iosApi.includes('?size=thumb')) &&
+      iosApi.includes('image/webp')
+  );
   assert.ok(iosGallery.includes('size: "thumb"'));
 
   // Android chunked upload + 360px thumb
@@ -8688,4 +8691,109 @@ test('74) Timezone-aware client photoDate beats offset-less EXIF, presign persis
   assert.equal(undatedJson.photo.photoDate, '2024-07-04');
   assert.equal(undatedJson.photo.takenAt, null);
   assert.equal(undatedJson.photo.createdAt, null);
+});
+
+test('75. S3 presignUpload + confirmUpload persist client GPS coordinates and surface photo in GET /api/photos/map', async (t) => {
+  const s3Objects = new Map();
+  const mockS3 = http.createServer((req, res) => {
+    const urlPath = (req.url || '/').split('?')[0];
+    const parts = urlPath.replace(/^\/+/, '').split('/');
+    const key = decodeURIComponent(parts.slice(1).join('/'));
+    if (req.method === 'PUT') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        s3Objects.set(key, Buffer.concat(chunks));
+        res.writeHead(200, { ETag: '"etag-75"' });
+        res.end();
+      });
+      return;
+    }
+    if (req.method === 'HEAD') {
+      const buf = s3Objects.get(key);
+      if (!buf) { res.writeHead(404); res.end(); return; }
+      res.writeHead(200, { 'Content-Length': String(buf.length), 'Content-Type': 'image/jpeg', ETag: '"etag-75"' });
+      res.end();
+      return;
+    }
+    res.writeHead(405);
+    res.end();
+  });
+  await new Promise((resolve) => mockS3.listen(0, '127.0.0.1', resolve));
+  const mockS3Port = mockS3.address().port;
+  t.after(() => {
+    if (typeof mockS3.closeAllConnections === 'function') mockS3.closeAllConnections();
+    mockS3.close();
+  });
+
+  const ctx = await startTestServer({
+    apiKey: 'gps-key-75',
+    requireAuth: true,
+    storageBackend: 's3',
+    s3Endpoint: `http://127.0.0.1:${mockS3Port}`,
+    s3Region: 'us-east-1',
+    s3Bucket: 'photohub-75',
+    s3AccessKeyId: 'ak-75',
+    s3SecretAccessKey: 'sk-75',
+    s3ForcePathStyle: true,
+    s3UploadVerifyMode: 'head',
+    rateLimitEnabled: false,
+  });
+  t.after(() => ctx.cleanup());
+
+  const headers = { Authorization: 'Bearer gps-key-75' };
+  const imgBuf = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.alloc(240, 0x75)]);
+  const imgHash = crypto.createHash('sha256').update(imgBuf).digest('hex');
+
+  // 1. Send gpsLat / gpsLng on presign (Tokyo coordinates)
+  const presignJson = await (
+    await ctx.request('/api/upload/presign', {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        expectedHash: imgHash,
+        fileName: 'IMG_TOKYO_75.jpg',
+        fileSize: imgBuf.length,
+        mimeType: 'image/jpeg',
+        photoDate: '2026-04-10T10:15:00+09:00',
+        gpsLat: 35.6762,
+        gpsLng: 139.6503,
+      }),
+    })
+  ).json();
+  assert.equal(presignJson.success, true);
+
+  await fetch(presignJson.uploadUrl, { method: 'PUT', headers: { 'Content-Type': 'image/jpeg' }, body: imgBuf });
+
+  // 2. Confirm without repeating gpsLat/gpsLng to verify pendingS3UploadStore carries them over
+  const confirmJson = await (
+    await ctx.request('/api/upload/confirm', {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        expectedHash: imgHash,
+        objectKey: presignJson.objectKey,
+        fileName: 'IMG_TOKYO_75.jpg',
+      }),
+    })
+  ).json();
+  assert.equal(confirmJson.success, true);
+  assert.ok(Math.abs(confirmJson.gpsLat - 35.6762) < 1e-4);
+  assert.ok(Math.abs(confirmJson.gpsLng - 139.6503) < 1e-4);
+  assert.ok(typeof confirmJson.locationLabel === 'string' && confirmJson.locationLabel.length > 0);
+  assert.ok(confirmJson.photo && Math.abs(confirmJson.photo.gpsLat - 35.6762) < 1e-4);
+
+  // 3. Verify photo appears in GET /api/photos/map
+  const mapJson = await (
+    await ctx.request('/api/photos/map', {
+      method: 'GET',
+      headers,
+    })
+  ).json();
+  assert.equal(mapJson.success, true);
+  const found = (mapJson.photos || []).find((p) => p.hash === imgHash);
+  assert.ok(found, 'S3 confirmed photo with client GPS should appear in GET /api/photos/map');
+  assert.ok(Math.abs(found.gpsLat - 35.6762) < 1e-4);
+  assert.ok(Math.abs(found.gpsLng - 139.6503) < 1e-4);
+  assert.ok(typeof found.locationLabel === 'string' && found.locationLabel.length > 0);
 });

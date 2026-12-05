@@ -1220,4 +1220,5 @@ module.exports = {
   extractProxyHintHex,
   parseDateFolder,
   resolveCaptureDate,
+  resolveGeoFields,
 };

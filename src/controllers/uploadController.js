@@ -16,6 +16,7 @@ const {
   assertWithinQuota,
   sanitizeFilename,
   resolveCaptureDate,
+  resolveGeoFields,
   extractProxyHintHex,
 } = require('../services/storageService');
 const {
@@ -363,6 +364,11 @@ function createUploadController({
         }
 
         const { fileName, mimeType, photoDate, createdAt, expectedHash, fileSize } = req.body || {};
+        const gpsLat = (req.body && req.body.gpsLat !== undefined ? req.body.gpsLat : undefined) ?? req.headers['x-gps-lat'];
+        const gpsLng = (req.body && req.body.gpsLng !== undefined ? req.body.gpsLng : undefined) ?? req.headers['x-gps-lng'];
+        const locationLabel =
+          (req.body && req.body.locationLabel !== undefined ? req.body.locationLabel : undefined) ??
+          req.headers['x-location-label'];
         const isFavorite = parseFavoriteFlag(
           (req.body && (req.body.isFavorite ?? req.body.favorite)) ?? req.headers['x-photo-favorite']
         );
@@ -500,6 +506,9 @@ function createUploadController({
             isFavorite,
             photoDate: photoDate || '',
             photoCreatedAt: createdAt || '',
+            gpsLat: gpsLat ?? null,
+            gpsLng: gpsLng ?? null,
+            locationLabel: locationLabel ?? null,
           });
         }
 
@@ -656,6 +665,24 @@ function createUploadController({
           req.headers['x-photo-favorite'] ??
           (pendingEntry && pendingEntry.isFavorite);
         const isFavorite = parseFavoriteFlag(confirmFavRaw);
+        const resolvedGpsLat =
+          (req.body && req.body.gpsLat !== undefined && req.body.gpsLat !== null ? req.body.gpsLat : undefined) ??
+          req.headers['x-gps-lat'] ??
+          (pendingEntry ? pendingEntry.gpsLat : null);
+        const resolvedGpsLng =
+          (req.body && req.body.gpsLng !== undefined && req.body.gpsLng !== null ? req.body.gpsLng : undefined) ??
+          req.headers['x-gps-lng'] ??
+          (pendingEntry ? pendingEntry.gpsLng : null);
+        const resolvedLocationLabel =
+          (req.body && req.body.locationLabel !== undefined && req.body.locationLabel !== null ? req.body.locationLabel : undefined) ??
+          req.headers['x-location-label'] ??
+          (pendingEntry ? pendingEntry.locationLabel : null);
+        const geo = resolveGeoFields({
+          exifMeta: null,
+          gpsLat: resolvedGpsLat,
+          gpsLng: resolvedGpsLng,
+          locationLabel: resolvedLocationLabel,
+        });
         const record = await hashIndex.set(actualSha256, {
           hash: actualSha256,
           diskHash: actualSha256,
@@ -665,6 +692,9 @@ function createUploadController({
           size,
           photoDate: dateFolder,
           takenAt: takenAt || null,
+          gpsLat: geo.gpsLat,
+          gpsLng: geo.gpsLng,
+          locationLabel: geo.locationLabel,
           isFavorite,
           favoritedAt: isFavorite ? new Date().toISOString() : null,
           uploadedAt: new Date().toISOString(),
@@ -711,6 +741,9 @@ function createUploadController({
           savedPath: record.relativePath,
           size: record.size,
           photoDate: record.photoDate,
+          gpsLat: record.gpsLat ?? null,
+          gpsLng: record.gpsLng ?? null,
+          locationLabel: record.locationLabel ?? null,
           isFavorite: Boolean(record.isFavorite),
           userFolder: folderName,
           proxyQueued,

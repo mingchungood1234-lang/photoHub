@@ -3203,6 +3203,8 @@ final class PhotoHubAPIClient {
         createdAt: Date?,
         expectedSha256: String,
         isFavorite: Bool = false,
+        gpsLat: Double? = nil,
+        gpsLng: Double? = nil,
         onProgress: @escaping (Double) -> Void
     ) async throws -> UploadConfirmResponse {
         let fileSize = Int64((try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
@@ -3215,6 +3217,8 @@ final class PhotoHubAPIClient {
                     mimeType: mimeType,
                     createdAt: createdAt,
                     expectedSha256: expectedSha256,
+                    gpsLat: gpsLat,
+                    gpsLng: gpsLng,
                     onProgress: onProgress
                 )
                 if isFavorite {
@@ -3255,6 +3259,10 @@ final class PhotoHubAPIClient {
         if isFavorite {
             request.setValue("1", forHTTPHeaderField: "X-Photo-Favorite")
         }
+        if let gpsLat, let gpsLng {
+            request.setValue(String(gpsLat), forHTTPHeaderField: "X-GPS-Lat")
+            request.setValue(String(gpsLng), forHTTPHeaderField: "X-GPS-Lng")
+        }
 
         let progressDelegate = TaskUploadProgressDelegate(
             allowSelfSignedHTTPS: false,
@@ -3277,6 +3285,8 @@ final class PhotoHubAPIClient {
         mimeType: String,
         createdAt: Date?,
         expectedSha256: String,
+        gpsLat: Double? = nil,
+        gpsLng: Double? = nil,
         onProgress: @escaping (Double) -> Void
     ) async throws -> UploadConfirmResponse {
         let resumeKey = "\(filename)|\(fileSize)|\(expectedSha256.lowercased())"
@@ -3302,6 +3312,10 @@ final class PhotoHubAPIClient {
             let dateStr = isoFormatter.string(from: createdAt)
             initPayload["photoDate"] = dateStr
             initPayload["createdAt"] = dateStr
+        }
+        if let gpsLat, let gpsLng {
+            initPayload["gpsLat"] = gpsLat
+            initPayload["gpsLng"] = gpsLng
         }
         if let savedUploadId {
             initPayload["resumeUploadId"] = savedUploadId
@@ -3466,6 +3480,8 @@ final class PhotoHubAPIClient {
         createdAt: Date?,
         expectedSha256: String,
         isFavorite: Bool = false,
+        gpsLat: Double? = nil,
+        gpsLng: Double? = nil,
         onProgress: @escaping (Double) -> Void
     ) async throws -> UploadConfirmResponse {
         // 1. Request pre-signed PUT URL
@@ -3477,7 +3493,7 @@ final class PhotoHubAPIClient {
 
         let fileSize = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         let dateStr = createdAt.map { isoFormatter.string(from: $0) } ?? ""
-        presignReq.httpBody = try JSONSerialization.data(withJSONObject: [
+        var presignPayload: [String: Any] = [
             "fileName": filename,
             "mimeType": mimeType,
             "photoDate": dateStr,
@@ -3485,7 +3501,12 @@ final class PhotoHubAPIClient {
             "expectedHash": expectedSha256,
             "fileSize": fileSize,
             "isFavorite": isFavorite,
-        ])
+        ]
+        if let gpsLat, let gpsLng {
+            presignPayload["gpsLat"] = gpsLat
+            presignPayload["gpsLng"] = gpsLng
+        }
+        presignReq.httpBody = try JSONSerialization.data(withJSONObject: presignPayload)
 
         let (presignData, presignResp) = try await pooledSession.data(for: presignReq)
         try validateHTTP(response: presignResp, data: presignData)
@@ -3530,14 +3551,19 @@ final class PhotoHubAPIClient {
         confirmReq.httpMethod = "POST"
         confirmReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
         applyAuth(to: &confirmReq)
-        confirmReq.httpBody = try JSONSerialization.data(withJSONObject: [
+        var confirmPayload: [String: Any] = [
             "objectKey": objectKey,
             "expectedHash": expectedSha256,
             "fileName": filename,
             "photoDate": dateStr,
             "createdAt": dateStr,
             "isFavorite": isFavorite,
-        ])
+        ]
+        if let gpsLat, let gpsLng {
+            confirmPayload["gpsLat"] = gpsLat
+            confirmPayload["gpsLng"] = gpsLng
+        }
+        confirmReq.httpBody = try JSONSerialization.data(withJSONObject: confirmPayload)
 
         let (confirmData, confirmResp) = try await pooledSession.data(for: confirmReq)
         try validateHTTP(response: confirmResp, data: confirmData)

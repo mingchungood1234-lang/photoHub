@@ -304,6 +304,24 @@ object PhotoBackupPipeline {
                     )
                 }
 
+                val gpsPair: Pair<Double, Double>? = if (!candidate.isVideo) {
+                    runCatching {
+                        val latLng = androidx.exifinterface.media.ExifInterface(master.file).latLong
+                        if (latLng != null && latLng.size == 2) {
+                            val lat = latLng[0]
+                            val lng = latLng[1]
+                            if (lat.isFinite() && lng.isFinite() &&
+                                lat in -90.0..90.0 && lng in -180.0..180.0 &&
+                                !(lat == 0.0 && lng == 0.0)
+                            ) {
+                                Pair(lat, lng)
+                            } else null
+                        } else null
+                    }.getOrNull()
+                } else null
+                val gpsLat = gpsPair?.first
+                val gpsLng = gpsPair?.second
+
                 if (needsUpload) {
                     onStageChange(PhotoCompressionState.Uploading(0.0))
                     val progressHandler: (Double) -> Unit = { p ->
@@ -316,6 +334,8 @@ object PhotoBackupPipeline {
                             mimeType = master.mimeType,
                             createdAtMs = candidate.creationDateMs,
                             expectedSha256 = master.sha256,
+                            gpsLat = gpsLat,
+                            gpsLng = gpsLng,
                             onProgress = progressHandler
                         )
                         UploadMode.S3_PRESIGNED -> try {
@@ -325,6 +345,8 @@ object PhotoBackupPipeline {
                                 mimeType = master.mimeType,
                                 createdAtMs = candidate.creationDateMs,
                                 expectedSha256 = master.sha256,
+                                gpsLat = gpsLat,
+                                gpsLng = gpsLng,
                                 onProgress = progressHandler
                             )
                         } catch (httpErr: com.photohub.compressor.network.ApiHttpException) {
@@ -335,6 +357,8 @@ object PhotoBackupPipeline {
                                     mimeType = master.mimeType,
                                     createdAtMs = candidate.creationDateMs,
                                     expectedSha256 = master.sha256,
+                                    gpsLat = gpsLat,
+                                    gpsLng = gpsLng,
                                     onProgress = progressHandler
                                 )
                             } else {
@@ -417,7 +441,9 @@ object PhotoBackupPipeline {
                             proxySize = if (candidate.isVideo) posterBytes else proxy.sizeBytes,
                             hasVideoProxy = candidate.isVideo,
                             videoProxySize = if (candidate.isVideo) proxy.sizeBytes else null,
-                            keepOriginalOnDevice = false
+                            keepOriginalOnDevice = false,
+                            gpsLat = gpsLat,
+                            gpsLng = gpsLng
                         ),
                         baseUrl = normalizedBaseUrl,
                         scopeKey = cacheScopeKey
