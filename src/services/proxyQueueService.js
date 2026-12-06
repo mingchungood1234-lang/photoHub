@@ -47,7 +47,27 @@ class ProxyQueueService {
       failed: 0,
     };
     this.recentJobs = [];
+    this.failedJobSpecs = new Map();
     this._idleWaiters = [];
+  }
+
+  setConcurrency(nextConcurrency) {
+    const clean = Math.min(8, Math.max(1, Math.floor(Number(nextConcurrency) || 1)));
+    this.concurrency = clean;
+    this._drain();
+    return this.concurrency;
+  }
+
+  retryFailedJobs() {
+    const specs = Array.from(this.failedJobSpecs.values());
+    this.failedJobSpecs.clear();
+    let requeued = 0;
+    for (const spec of specs) {
+      if (this.enqueue(spec)) {
+        requeued += 1;
+      }
+    }
+    return requeued;
   }
 
   _recordJob(entry) {
@@ -544,6 +564,7 @@ class ProxyQueueService {
       }
 
       if (didWork) {
+        this.failedJobSpecs.delete(job.jobKey);
         this.stats.completed += 1;
         this._recordJob({
           status: 'completed',
@@ -554,10 +575,21 @@ class ProxyQueueService {
           durationMs: Date.now() - startedAt,
         });
       } else {
+        this.failedJobSpecs.delete(job.jobKey);
         this.stats.skipped += 1;
       }
     } catch (err) {
       this.stats.failed += 1;
+      this.failedJobSpecs.set(job.jobKey, {
+        hashIndex: job.hashIndex,
+        storageDir: job.storageDir,
+        folderName: job.rawFolderName,
+        masterHash: job.masterHash,
+        originalName: job.originalName,
+        source: 'retry',
+        migrateHeic: job.migrateHeic,
+        warmThumb: job.warmThumb,
+      });
       this._recordJob({
         status: 'failed',
         masterHash: job.masterHash.slice(0, 12),
@@ -579,6 +611,8 @@ class ProxyQueueService {
     return {
       queued: this.queue.length,
       active: this.activeCount,
+      concurrency: this.concurrency,
+      retryableFailedCount: this.failedJobSpecs.size,
       ...this.stats,
       capabilities,
       recentJobs: this.recentJobs.slice(0, 15),

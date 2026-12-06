@@ -70,6 +70,8 @@ const { SessionStore, parseCookieHeader, SESSION_COOKIE_NAME } = require('./serv
 const { BillingService } = require('./services/billingService');
 const { ProxyQueueService } = require('./services/proxyQueueService');
 const { configureProxyService } = require('./services/proxyService');
+const { RuntimeConfigService } = require('./services/runtimeConfigService');
+const { resetS3RuntimeState } = require('./services/s3Service');
 const { ChunkedUploadService } = require('./services/chunkedUploadService');
 const { QuotaReservationService } = require('./services/quotaReservationService');
 const { PendingS3UploadStore } = require('./services/pendingS3UploadStore');
@@ -79,6 +81,19 @@ const { mountRoutes } = require('./routes');
 
 async function createApp(configOverrides = {}) {
   const config = getConfig(configOverrides);
+  let proxyQueue = null;
+  const runtimeConfigService = new RuntimeConfigService({
+    config,
+    onConfigApplied: (nextCfg) => {
+      resetS3RuntimeState();
+      configureProxyService(nextCfg.videoTranscode);
+      if (proxyQueue && nextCfg.videoTranscode && nextCfg.videoTranscode.proxyQueueConcurrency) {
+        proxyQueue.setConcurrency(nextCfg.videoTranscode.proxyQueueConcurrency);
+      }
+    },
+  });
+  await runtimeConfigService.init();
+
   const sessionSecret = await resolveSessionSecret(
     config.authSessionSecret,
     config.dataDir
@@ -119,7 +134,7 @@ async function createApp(configOverrides = {}) {
   const queueConcurrency =
     (config.videoTranscode && config.videoTranscode.proxyQueueConcurrency) ||
     (config.videoTranscode && config.videoTranscode.hwaccel === 'nvenc' ? 3 : 1);
-  const proxyQueue = new ProxyQueueService({ concurrency: queueConcurrency, config });
+  proxyQueue = new ProxyQueueService({ concurrency: queueConcurrency, config });
   const chunkedUploadService = new ChunkedUploadService({ quotaReservationService });
 
   const nodeAllocationService = createNodeAllocationService({
@@ -134,6 +149,7 @@ async function createApp(configOverrides = {}) {
   app.disable('x-powered-by');
   app.set('trust proxy', config.trustProxy); // Respect X-Forwarded-* headers when running behind Nginx/Cloudflare/Caddy
   app.locals.config = config;
+  app.locals.runtimeConfigService = runtimeConfigService;
   app.locals.hashIndex = contextService.defaultHashIndex;
   app.locals.folderContexts = contextService.folderContexts;
   app.locals.flushAllIndexes = contextService.flushAllIndexes;
@@ -412,6 +428,7 @@ async function createApp(configOverrides = {}) {
     billingController: createBillingController({ config, billingService, contextService, userDirectory }),
     adminController: createAdminController({
       config,
+      runtimeConfigService,
       pendingS3UploadStore,
       billingService,
       quotaReservationService,

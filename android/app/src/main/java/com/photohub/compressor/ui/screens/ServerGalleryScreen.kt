@@ -817,10 +817,16 @@ fun ServerGalleryScreen(
                                                     onClick = { viewModel.requestEmptyTrashAll() },
                                                     colors = ButtonDefaults.buttonColors(containerColor = PhotoHubRed),
                                                     shape = CircleShape,
-                                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                                    modifier = Modifier.height(32.dp)
+                                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                                    modifier = Modifier.heightIn(min = 34.dp)
                                                 ) {
-                                                    Text("Empty", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                                                    Text(
+                                                        "Empty",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = FontWeight.Bold,
+                                                        maxLines = 1,
+                                                        softWrap = false
+                                                    )
                                                 }
                                             }
                                         }

@@ -9,7 +9,9 @@
 
 const os = require('os');
 const path = require('path');
-const { isS3Configured, isPrimaryS3Backend } = require('../services/s3Service');
+const { isS3Configured, isPrimaryS3Backend, testS3Connection } = require('../services/s3Service');
+const { getRecentErrorLogs } = require('../services/loggerService');
+const { validateHttpsUrl } = require('../services/runtimeConfigService');
 const {
   isVideoFilename,
   isNonBrowserImageFilename,
@@ -28,6 +30,7 @@ const DASHBOARD_HTML_PATH = path.join(__dirname, '..', 'views', 'adminDashboard.
 
 function createAdminController({
   config,
+  runtimeConfigService = null,
   contextService,
   userDirectory,
   nodeAllocationService = null,
@@ -172,6 +175,16 @@ function createAdminController({
           (o) => o.status === 'pending_payment' || o.status === 'pending'
         ).length;
         const mem = process.memoryUsage();
+        let sqliteJournalMode = 'json';
+        try {
+          const defIdx = contextService.defaultHashIndex;
+          if (defIdx && defIdx.storageEngine === 'sqlite' && defIdx.sqliteStore && defIdx.sqliteStore.db) {
+            const row = defIdx.sqliteStore.db.prepare('PRAGMA journal_mode').get();
+            sqliteJournalMode = String((row && (row.journal_mode || Object.values(row)[0])) || 'wal').toLowerCase();
+          }
+        } catch {
+          sqliteJournalMode = 'unknown';
+        }
 
         return res.json({
           success: true,
@@ -179,10 +192,16 @@ function createAdminController({
             storageDir: config.storageDir,
             storageBackend: isPrimaryS3Backend(config) ? 's3' : 'disk',
             s3Enabled: isS3Configured(config.s3),
+            s3StreamProxy: Boolean(config.s3 && config.s3.streamProxy !== false),
+            s3Bucket: (config.s3 && config.s3.bucket) || '',
+            s3Region: (config.s3 && config.s3.region) || 'us-east-1',
+            sqliteJournalMode,
             googleEnabled: Boolean(config.googleClientId && config.googleClientSecret),
             nodeCount: config.storageNodes.length || 1,
             nodeAllocationMode: config.nodeAllocationMode || 'ordered',
           },
+          runtimeConfig: runtimeConfigService ? runtimeConfigService.getEffectiveConfig() : null,
+          recentErrorLogs: getRecentErrorLogs(50),
           billing: {
             provider: billingService ? billingService.getActiveProvider() : 'manual',
             currency: (config.billing && config.billing.currency) || 'MYR',
@@ -198,6 +217,7 @@ function createAdminController({
             heapTotalBytes: mem.heapTotal,
             cpuCount: os.cpus().length,
             loadAvg: os.loadavg ? os.loadavg().map((n) => Math.round(n * 100) / 100) : [0, 0, 0],
+            sqliteJournalMode,
             capabilities: proxyQueueStatus.capabilities,
           },
           analytics: {
@@ -601,6 +621,88 @@ function createAdminController({
           return res.status(code).json({ success: false, error: err.message });
         }
         res.end();
+      }
+    },
+
+    async updateConfig(req, res) {
+      try {
+        if (!runtimeConfigService) {
+          return res.status(501).json({ success: false, error: 'Runtime config service is unavailable.' });
+        }
+        const updated = await runtimeConfigService.update(req.body || {});
+        return res.json({
+          success: true,
+          config: updated,
+          s3Enabled: isS3Configured(config.s3),
+        });
+      } catch (err) {
+        return res.status(400).json({ success: false, error: err.message || 'Invalid config update.' });
+      }
+    },
+
+    async resetConfig(req, res) {
+      try {
+        if (!runtimeConfigService) {
+          return res.status(501).json({ success: false, error: 'Runtime config service is unavailable.' });
+        }
+        const body = req.body || {};
+        const keys = body.keys !== undefined ? body.keys : body.key !== undefined ? body.key : null;
+        const updated = await runtimeConfigService.reset(keys);
+        return res.json({
+          success: true,
+          config: updated,
+          s3Enabled: isS3Configured(config.s3),
+        });
+      } catch (err) {
+        return res.status(400).json({ success: false, error: err.message || 'Could not reset config.' });
+      }
+    },
+
+    async testS3(req, res) {
+      try {
+        const draft = req.body && typeof req.body === 'object' ? req.body : {};
+        const active = config.s3 || {};
+        let endpoint = active.endpoint || '';
+        if (draft.s3Endpoint !== undefined) {
+          endpoint = validateHttpsUrl(draft.s3Endpoint, 's3Endpoint');
+        }
+        const candidateS3 = {
+          endpoint,
+          region: String(draft.s3Region !== undefined ? draft.s3Region : active.region || 'us-east-1').trim() || 'us-east-1',
+          bucket: String(draft.s3Bucket !== undefined ? draft.s3Bucket : active.bucket || '').trim(),
+          forcePathStyle:
+            draft.s3ForcePathStyle !== undefined
+              ? Boolean(draft.s3ForcePathStyle)
+              : active.forcePathStyle !== false,
+          accessKeyId:
+            draft.s3AccessKeyId && String(draft.s3AccessKeyId).trim()
+              ? String(draft.s3AccessKeyId).trim()
+              : active.accessKeyId || '',
+          secretAccessKey:
+            draft.s3SecretAccessKey && String(draft.s3SecretAccessKey).trim()
+              ? String(draft.s3SecretAccessKey).trim()
+              : active.secretAccessKey || '',
+        };
+        const result = await testS3Connection(candidateS3);
+        return res.json({ success: true, result });
+      } catch (err) {
+        return res.status(400).json({ success: false, error: err.message || 'S3 test failed.' });
+      }
+    },
+
+    async retryFailedJobs(req, res) {
+      try {
+        if (!proxyQueue) {
+          return res.status(501).json({ success: false, error: 'Background media queue is unavailable.' });
+        }
+        const requeuedCount = proxyQueue.retryFailedJobs();
+        return res.json({
+          success: true,
+          requeuedCount,
+          proxyQueue: await proxyQueue.getStatus(),
+        });
+      } catch (err) {
+        return res.status(500).json({ success: false, error: err.message });
       }
     },
   };

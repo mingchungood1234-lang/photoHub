@@ -609,10 +609,10 @@ fun ServerPhotoDetailDialog(
                                         shape = CircleShape,
                                         color = PhotoHubRed.copy(alpha = 0.2f),
                                         border = BorderStroke(1.dp, PhotoHubRed.copy(alpha = 0.45f)),
-                                        modifier = Modifier.height(48.dp)
+                                        modifier = Modifier.heightIn(min = 48.dp)
                                     ) {
                                         Box(
-                                            modifier = Modifier.padding(horizontal = 16.dp),
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                                             contentAlignment = Alignment.Center
                                         ) {
                                             Icon(Icons.Rounded.DeleteForever, contentDescription = "Delete Forever", tint = PhotoHubRed)
@@ -695,15 +695,22 @@ fun ServerPhotoDetailDialog(
                                         shape = CircleShape,
                                         color = Color.White.copy(alpha = 0.12f),
                                         border = BorderStroke(1.dp, LightboxBorder),
-                                        modifier = Modifier.height(48.dp)
+                                        modifier = Modifier.heightIn(min = 48.dp)
                                     ) {
                                         Row(
-                                            modifier = Modifier.padding(horizontal = 14.dp),
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(5.dp)
                                         ) {
                                             Icon(Icons.Rounded.Link, null, tint = LightboxInk, modifier = Modifier.size(17.dp))
-                                            Text("Link", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = LightboxInk)
+                                            Text(
+                                                "Link",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.Bold,
+                                                color = LightboxInk,
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
                                         }
                                     }
                                 }

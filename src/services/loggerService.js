@@ -31,10 +31,26 @@ function isJsonLogFormat() {
   return String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production';
 }
 
-function emitLog(level, msg, fields = {}) {
-  const minRank = LEVEL_RANK[getConfiguredLevel()] || LEVEL_RANK.info;
-  if ((LEVEL_RANK[level] || 20) < minRank) return;
+const MAX_RECENT_ERROR_LOGS = 100;
+const recentErrorLogs = [];
 
+function recordErrorLog(entry) {
+  recentErrorLogs.unshift(entry);
+  if (recentErrorLogs.length > MAX_RECENT_ERROR_LOGS) {
+    recentErrorLogs.length = MAX_RECENT_ERROR_LOGS;
+  }
+}
+
+function getRecentErrorLogs(limit = 50) {
+  const n = Math.min(MAX_RECENT_ERROR_LOGS, Math.max(1, Number(limit) || 50));
+  return recentErrorLogs.slice(0, n);
+}
+
+function clearRecentErrorLogs() {
+  recentErrorLogs.length = 0;
+}
+
+function emitLog(level, msg, fields = {}) {
   const ts = new Date().toISOString();
   const payload = {
     ts,
@@ -42,6 +58,13 @@ function emitLog(level, msg, fields = {}) {
     msg: String(msg || ''),
     ...fields,
   };
+
+  if (level === 'error' || level === 'warn') {
+    recordErrorLog(payload);
+  }
+
+  const minRank = LEVEL_RANK[getConfiguredLevel()] || LEVEL_RANK.info;
+  if ((LEVEL_RANK[level] || 20) < minRank) return;
 
   const out = isJsonLogFormat()
     ? JSON.stringify(payload)
@@ -81,4 +104,6 @@ module.exports = {
   logger,
   createRequestIdMiddleware,
   isJsonLogFormat,
+  getRecentErrorLogs,
+  clearRecentErrorLogs,
 };

@@ -18,8 +18,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -38,6 +40,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -265,13 +268,20 @@ fun CompressScreen(
             onDismissRequest = { showMoreToolsSheet = false },
             containerColor = MaterialTheme.colorScheme.surface
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp)
-                    .padding(bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+            Box(
+                modifier = Modifier.fillMaxWidth(),
+                contentAlignment = Alignment.TopCenter
             ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 560.dp)
+                        .verticalScroll(rememberScrollState())
+                        .navigationBarsPadding()
+                        .padding(horizontal = 20.dp)
+                        .padding(bottom = 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                 Text(
                     text = "More Tools",
                     style = MaterialTheme.typography.titleMedium,
@@ -383,6 +393,7 @@ fun CompressScreen(
                         }
                     }
                 )
+                }
             }
         }
     }
@@ -575,19 +586,22 @@ fun CompressScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding)
+                .padding(padding),
+            contentAlignment = Alignment.TopCenter
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
+                    .widthIn(max = 560.dp)
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 24.dp, vertical = 16.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                Spacer(modifier = Modifier.weight(1f))
+                Spacer(modifier = Modifier.height(8.dp))
 
                 // 1. Calm Hero Area (Sunny Mascot + Crisp Status Title & Subtitle)
-                SunnyMascot(mood = heroMood, size = 138.dp)
-                Spacer(modifier = Modifier.height(18.dp))
+                SunnyMascot(mood = heroMood, size = 132.dp)
                 Text(
                     text = heroTitle,
                     style = MaterialTheme.typography.headlineSmall,
@@ -595,16 +609,13 @@ fun CompressScreen(
                     textAlign = TextAlign.Center,
                     color = MaterialTheme.colorScheme.onBackground
                 )
-                Spacer(modifier = Modifier.height(6.dp))
                 Text(
                     text = heroSubtitle,
                     style = MaterialTheme.typography.bodyMedium,
                     textAlign = TextAlign.Center,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.widthIn(max = 300.dp)
+                    modifier = Modifier.widthIn(max = 320.dp)
                 )
-
-                Spacer(modifier = Modifier.height(24.dp))
 
                 // 2. Compact Read-Only Status Summary Card (2–3 calm metrics + live progress only while running)
                 Surface(
@@ -693,7 +704,7 @@ fun CompressScreen(
                     }
                 }
 
-                Spacer(modifier = Modifier.weight(1.2f))
+                Spacer(modifier = Modifier.height(8.dp))
 
                 // 3. Single Primary Action Button ("Auto Backup") in the thumb zone
                 val primaryLabel = when {
@@ -721,10 +732,12 @@ fun CompressScreen(
                         border = BorderStroke(1.5.dp, PhotoHubMint.copy(alpha = 0.45f)),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(58.dp)
+                            .heightIn(min = 58.dp)
                     ) {
                         Row(
-                            modifier = Modifier.fillMaxSize(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp, vertical = 14.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.Center
                         ) {
@@ -739,7 +752,9 @@ fun CompressScreen(
                                 text = primaryLabel,
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.ExtraBold,
-                                color = MaterialTheme.colorScheme.onSurface
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -762,7 +777,7 @@ fun CompressScreen(
                         },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(58.dp)
+                            .heightIn(min = 58.dp)
                     )
                 }
 
@@ -1256,6 +1271,28 @@ private fun ReviewBeforeFreeingSpaceSheet(
     onKeepAlways: (String) -> Unit,
     onConfirmSelected: (List<String>) -> Unit
 ) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surface
+    ) {
+        ReviewBeforeFreeingSpaceContent(
+            items = items,
+            onDismiss = onDismiss,
+            onKeepAlways = onKeepAlways,
+            onConfirmSelected = onConfirmSelected
+        )
+    }
+}
+
+@Composable
+internal fun ReviewBeforeFreeingSpaceContent(
+    items: List<com.photohub.compressor.viewmodel.CleanupPreviewItem>,
+    onDismiss: () -> Unit,
+    onKeepAlways: (String) -> Unit,
+    onConfirmSelected: (List<String>) -> Unit
+) {
     val context = LocalContext.current
     var checkedIds by remember(items) {
         mutableStateOf(items.map { it.id }.toSet())
@@ -1265,15 +1302,15 @@ private fun ReviewBeforeFreeingSpaceSheet(
     val selectedBytes = selectedItems.sumOf { it.savedBytes.coerceAtLeast(0L) }
     val selectedStr = Formatter.formatFileSize(context, selectedBytes)
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surface
+    Box(
+        modifier = Modifier.fillMaxWidth(),
+        contentAlignment = Alignment.TopCenter
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 24.dp),
+                .widthIn(max = 560.dp)
+                .padding(horizontal = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(
@@ -1284,7 +1321,10 @@ private fun ReviewBeforeFreeingSpaceSheet(
                 Text(
                     text = "Review Before Freeing Space",
                     style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.ExtraBold
+                    fontWeight = FontWeight.ExtraBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
             }
 
@@ -1298,7 +1338,7 @@ private fun ReviewBeforeFreeingSpaceSheet(
             LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 340.dp),
+                    .weight(1f, fill = false),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 items(items.size, key = { items[it].id }) { idx ->
@@ -1314,7 +1354,7 @@ private fun ReviewBeforeFreeingSpaceSheet(
                                 .fillMaxWidth()
                                 .padding(horizontal = 10.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             Checkbox(
                                 checked = isChecked,
@@ -1325,7 +1365,7 @@ private fun ReviewBeforeFreeingSpaceSheet(
 
                             Box(
                                 modifier = Modifier
-                                    .size(48.dp)
+                                    .size(52.dp)
                                     .clip(RoundedCornerShape(10.dp))
                                     .background(MaterialTheme.colorScheme.surfaceVariant),
                                 contentAlignment = Alignment.Center
@@ -1344,7 +1384,7 @@ private fun ReviewBeforeFreeingSpaceSheet(
 
                             Column(
                                 modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 Text(
                                     text = item.filename,
@@ -1355,7 +1395,7 @@ private fun ReviewBeforeFreeingSpaceSheet(
                                 )
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     Surface(
                                         shape = RoundedCornerShape(999.dp),
@@ -1376,14 +1416,19 @@ private fun ReviewBeforeFreeingSpaceSheet(
                                                 text = "Backed Up",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = PhotoHubMint,
-                                                fontWeight = FontWeight.Bold
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 1,
+                                                softWrap = false
                                             )
                                         }
                                     }
                                     Text(
                                         text = Formatter.formatFileSize(context, item.savedBytes.coerceAtLeast(0L)),
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
@@ -1393,12 +1438,15 @@ private fun ReviewBeforeFreeingSpaceSheet(
                                     checkedIds = checkedIds - item.id
                                     onKeepAlways(item.id)
                                 },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                modifier = Modifier.widthIn(min = 0.dp),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
                             ) {
                                 Text(
                                     text = "Keep Always",
                                     style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                             }
                         }
@@ -1406,39 +1454,54 @@ private fun ReviewBeforeFreeingSpaceSheet(
                 }
             }
 
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    text = "Originals move to your phone's Trash for 30 days and stay downloadable anytime in your Server Gallery.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(12.dp)
-                )
-            }
-
-            Button(
-                onClick = { onConfirmSelected(selectedItems.map { it.id }) },
-                enabled = selectedCount > 0,
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(50.dp),
-                shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = PhotoHubOrange)
+                    .navigationBarsPadding()
+                    .padding(bottom = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text(
-                    text = "Move $selectedCount Original${if (selectedCount == 1) "" else "s"} to Trash",
-                    fontWeight = FontWeight.Bold
-                )
-            }
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Originals move to your phone's Trash for 30 days and stay downloadable anytime in your Server Gallery.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
 
-            TextButton(
-                onClick = onDismiss,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("Not Now", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Button(
+                    onClick = { onConfirmSelected(selectedItems.map { it.id }) },
+                    enabled = selectedCount > 0,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 52.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = PhotoHubOrange)
+                ) {
+                    Text(
+                        text = "Move $selectedCount Original${if (selectedCount == 1) "" else "s"} to Trash",
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Not Now",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
             }
         }
     }
@@ -1509,7 +1572,9 @@ private fun DuplicateCleanerDialog(
         Surface(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = 18.dp),
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(top = 12.dp),
             shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
             color = MaterialTheme.colorScheme.background
         ) {
@@ -1837,4 +1902,40 @@ private fun openAppSettings(context: android.content.Context) {
         flags = Intent.FLAG_ACTIVITY_NEW_TASK
     }
     context.startActivity(intent)
+}
+
+@Preview(name = "Compact 360dp", widthDp = 360, heightDp = 640, showBackground = true)
+@Preview(name = "Standard 411dp", widthDp = 411, heightDp = 891, showBackground = true)
+@Preview(name = "Large Font 1.35x", widthDp = 360, heightDp = 640, fontScale = 1.35f, showBackground = true)
+@Composable
+private fun ReviewBeforeFreeingSpaceSheetPreview() {
+    PhotoHubTheme {
+        Surface(color = MaterialTheme.colorScheme.surface) {
+            ReviewBeforeFreeingSpaceContent(
+                items = listOf(
+                    com.photohub.compressor.viewmodel.CleanupPreviewItem(
+                        id = "1",
+                        filename = "PXL_20261206_152104_VERY_LONG_FILENAME.MP4",
+                        savedBytes = 48_500_000L,
+                        thumbnail = null
+                    ),
+                    com.photohub.compressor.viewmodel.CleanupPreviewItem(
+                        id = "2",
+                        filename = "IMG_20261205_091122.HEIC",
+                        savedBytes = 6_200_000L,
+                        thumbnail = null
+                    ),
+                    com.photohub.compressor.viewmodel.CleanupPreviewItem(
+                        id = "3",
+                        filename = "VID_20261204_184500_4K.MOV",
+                        savedBytes = 214_800_000L,
+                        thumbnail = null
+                    )
+                ),
+                onDismiss = {},
+                onKeepAlways = {},
+                onConfirmSelected = {}
+            )
+        }
+    }
 }

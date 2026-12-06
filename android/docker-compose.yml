@@ -1,0 +1,14 @@
+services:
+  android-builder:
+    build:
+      context: .
+      dockerfile: Dockerfile.build
+    working_dir: /workspace
+    volumes:
+      - .:/workspace
+      - photohub-gradle-cache:/root/.gradle
+    command: >
+      bash -c "chmod +x gradlew && ./gradlew :app:testPlayDebugUnitTest :app:assemblePlayDebug :app:assembleDirectDebug"
+
+volumes:
+  photohub-gradle-cache:

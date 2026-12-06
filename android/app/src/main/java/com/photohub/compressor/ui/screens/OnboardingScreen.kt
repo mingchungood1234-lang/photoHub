@@ -13,6 +13,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.tooling.preview.Preview
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
@@ -104,11 +105,16 @@ fun OnboardingScreen(
             .background(bgBrush)
             .statusBarsPadding()
             .navigationBarsPadding()
+            .imePadding(),
+        contentAlignment = Alignment.TopCenter
     ) {
         OnboardingAmbientGlow()
 
         AnimatedContent(
             targetState = stage,
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = 560.dp),
             transitionSpec = {
                 if (targetState == OnboardingStage.TUTORIAL) {
                     (slideInHorizontally(tween(340)) { it / 3 } + fadeIn(tween(260))) togetherWith
@@ -1230,14 +1236,15 @@ private fun TutorialSlideLayout(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 20.dp),
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(250.dp),
+                .heightIn(min = 200.dp, max = 250.dp),
             contentAlignment = Alignment.Center
         ) {
             illustration()
@@ -1835,5 +1842,19 @@ private fun ReadyCelebrationSlide(
                 }
             }
         }
+    }
+}
+
+@Preview(name = "Compact 360dp", widthDp = 360, heightDp = 640, showBackground = true)
+@Preview(name = "Standard 411dp", widthDp = 411, heightDp = 891, showBackground = true)
+@Preview(name = "Large Font 1.35x", widthDp = 360, heightDp = 640, fontScale = 1.35f, showBackground = true)
+@Composable
+private fun OnboardingScreenPreview() {
+    PhotoHubTheme {
+        OnboardingScreen(
+            initialMode = BackupStorageMode.OPTIMIZE_STORAGE,
+            isReplay = false,
+            onComplete = {}
+        )
     }
 }

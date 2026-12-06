@@ -12,6 +12,10 @@ function createAdminRoutes({ adminController }) {
   const router = express.Router();
 
   router.get('/overview', adminController.getOverview);
+  router.patch('/config', adminController.updateConfig);
+  router.post('/config/reset', adminController.resetConfig);
+  router.post('/test-s3', adminController.testS3);
+  router.post('/retry-failed-jobs', adminController.retryFailedJobs);
   router.post('/rescan', adminController.rescanStorage);
   router.post('/user-quota', adminController.updateUserQuota);
   router.patch('/users/:id/quota', adminController.updateUserQuota);

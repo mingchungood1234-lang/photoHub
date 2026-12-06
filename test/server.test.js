@@ -9425,3 +9425,103 @@ test('79. Hybrid S3 streaming: S3_STREAM_PROXY=false returns 302 by default and 
   );
   assert.deepEqual(downloadRes.buffer, payload);
 });
+
+test('80. Admin runtime config live updates clientGatewayUrl & s3StreamProxy, masks S3 secrets, and resets cleanly to .env', async (t) => {
+  const ctx = await startTestServer({
+    adminKey: 'admin-runtime-cfg-key',
+    clientGatewayUrl: 'https://env-gateway.example.com',
+    s3Endpoint: 'https://s3.env.example.com',
+    s3Region: 'eu-central-1',
+    s3Bucket: 'env-bucket',
+    s3AccessKeyId: 'AKIAENVKEY9876',
+    s3SecretAccessKey: 'SUPER_SECRET_ENV_KEY_DO_NOT_LEAK',
+    s3StreamProxy: 'true',
+  });
+  t.after(() => ctx.cleanup());
+
+  const adminHeaders = { 'X-Admin-Key': 'admin-runtime-cfg-key' };
+
+  // 1. Initial GET /api/client-config returns .env gatewayUrl
+  const clientCfg1Res = await ctx.request('/api/client-config');
+  assert.equal(clientCfg1Res.status, 200);
+  const clientCfg1 = await clientCfg1Res.json();
+  assert.equal(clientCfg1.gatewayUrl, 'https://env-gateway.example.com');
+
+  // 2. Initial GET /api/admin/overview includes runtimeConfig and NEVER leaks raw S3 secret
+  const ov1Res = await ctx.request('/api/admin/overview', { headers: adminHeaders });
+  assert.equal(ov1Res.status, 200);
+  const ov1 = await ov1Res.json();
+  const ov1Str = JSON.stringify(ov1);
+  assert.ok(!ov1Str.includes('SUPER_SECRET_ENV_KEY_DO_NOT_LEAK'), 'Raw S3 secret must never appear in overview');
+  assert.ok(!ov1Str.includes('AKIAENVKEY9876'), 'Raw S3 access key must never appear in overview');
+  assert.equal(ov1.runtimeConfig.values.hasAccessKey, true);
+  assert.equal(ov1.runtimeConfig.values.accessKeyPreview, '••••9876');
+  assert.equal(ov1.runtimeConfig.values.hasSecretKey, true);
+  assert.equal(ov1.runtimeConfig.sources.clientGatewayUrl, 'env');
+  assert.equal(ov1.runtimeConfig.sources.s3StreamProxy, 'env');
+
+  // 3. Rejects non-https URLs with HTTP 400
+  const badUrlRes = await ctx.request('/api/admin/config', {
+    method: 'PATCH',
+    headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ clientGatewayUrl: 'http://insecure.example.com' }),
+  });
+  assert.equal(badUrlRes.status, 400);
+
+  // 4. PATCH /api/admin/config updates clientGatewayUrl, s3StreamProxy, and rotates S3 credentials live without restart
+  const patchRes = await ctx.request('/api/admin/config', {
+    method: 'PATCH',
+    headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      clientGatewayUrl: 'https://live-gateway.example.com',
+      s3StreamProxy: false,
+      s3AccessKeyId: 'AKIAROTATED4321',
+      s3SecretAccessKey: 'ROTATED_SECRET_NEVER_LEAK_ME',
+      transcodeConcurrency: 4,
+    }),
+  });
+  assert.equal(patchRes.status, 200);
+  const patchJson = await patchRes.json();
+  const patchStr = JSON.stringify(patchJson);
+  assert.ok(!patchStr.includes('ROTATED_SECRET_NEVER_LEAK_ME'), 'Rotated S3 secret must never leak in PATCH response');
+  assert.ok(!patchStr.includes('AKIAROTATED4321'), 'Rotated S3 access key must never leak in PATCH response');
+  assert.equal(patchJson.config.values.clientGatewayUrl, 'https://live-gateway.example.com');
+  assert.equal(patchJson.config.values.s3StreamProxy, false);
+  assert.equal(patchJson.config.values.accessKeyPreview, '••••4321');
+  assert.equal(patchJson.config.values.transcodeConcurrency, 4);
+  assert.equal(patchJson.config.sources.clientGatewayUrl, 'override');
+  assert.equal(patchJson.config.sources.s3StreamProxy, 'override');
+  assert.equal(patchJson.config.sources.s3Credentials, 'override');
+
+  // Verify live in-memory config updated immediately
+  assert.equal(ctx.app.locals.config.s3.streamProxy, false);
+  assert.equal(ctx.app.locals.config.s3.accessKeyId, 'AKIAROTATED4321');
+  assert.equal(ctx.app.locals.config.s3.secretAccessKey, 'ROTATED_SECRET_NEVER_LEAK_ME');
+  assert.equal(ctx.app.locals.proxyQueue.concurrency, 4);
+
+  // 5. GET /api/client-config immediately reflects the new gatewayUrl without restart
+  const clientCfg2Res = await ctx.request('/api/client-config');
+  assert.equal(clientCfg2Res.status, 200);
+  const clientCfg2 = await clientCfg2Res.json();
+  assert.equal(clientCfg2.gatewayUrl, 'https://live-gateway.example.com');
+
+  // 6. POST /api/admin/config/reset reverts cleanly back to .env defaults
+  const resetRes = await ctx.request('/api/admin/config/reset', {
+    method: 'POST',
+    headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  assert.equal(resetRes.status, 200);
+  const resetJson = await resetRes.json();
+  assert.equal(resetJson.config.values.clientGatewayUrl, 'https://env-gateway.example.com');
+  assert.equal(resetJson.config.values.s3StreamProxy, true);
+  assert.equal(resetJson.config.values.accessKeyPreview, '••••9876');
+  assert.equal(resetJson.config.sources.clientGatewayUrl, 'env');
+  assert.equal(resetJson.config.sources.s3StreamProxy, 'env');
+  assert.equal(resetJson.config.overrideCount, 0);
+
+  const clientCfg3Res = await ctx.request('/api/client-config');
+  assert.equal(clientCfg3Res.status, 200);
+  const clientCfg3 = await clientCfg3Res.json();
+  assert.equal(clientCfg3.gatewayUrl, 'https://env-gateway.example.com');
+});

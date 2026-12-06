@@ -3,22 +3,31 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PhotoHub Admin — Server Analytics, Shares &amp; Jobs</title>
+  <title>photoHub Admin Console — Server Health, Config &amp; Quotas</title>
   <style>
     :root {
-      --bg: #0f172a;
-      --surface: #1e293b;
-      --surface-soft: #263348;
-      --border: #334155;
-      --text: #f8fafc;
-      --muted: #94a3b8;
-      --blue: #38bdf8;
-      --green: #34d399;
-      --orange: #fb923c;
-      --amber: #fbbf24;
-      --purple: #a78bfa;
-      --red: #f87171;
+      --bg: #FAF6F1;
+      --surface: #FFFFFF;
+      --surface-soft: #F4EDE4;
+      --surface-hover: #EFE5D8;
+      --border: #E6DBD0;
+      --border-strong: #D5C5B5;
+      --text: #2B211C;
+      --muted: #7A6855;
+      --accent: #E2652E;
+      --accent-hover: #CC5420;
+      --accent-soft: rgba(226, 101, 46, 0.12);
+      --green: #1F8A65;
+      --green-soft: rgba(31, 138, 101, 0.12);
+      --amber: #B77416;
+      --amber-soft: rgba(183, 116, 22, 0.14);
+      --red: #C93B3B;
+      --red-soft: rgba(201, 59, 59, 0.12);
+      --shadow-sm: 0 2px 8px rgba(43, 33, 28, 0.05);
+      --shadow-md: 0 10px 28px rgba(43, 33, 28, 0.09);
+      --radius: 14px;
     }
+
     * { box-sizing: border-box; }
     body {
       margin: 0;
@@ -26,1262 +35,1435 @@
       background: var(--bg);
       color: var(--text);
       line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
     }
-    .container { max-width: 1240px; margin: 0 auto; padding: 24px 16px 56px; }
-    header {
+
+    .container {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 20px 18px 96px;
+    }
+
+    /* Top bar */
+    .topbar {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      margin-bottom: 22px;
+      margin-bottom: 18px;
     }
-    .brand h1 { margin: 0; font-size: 1.5rem; font-weight: 800; letter-spacing: -0.02em; }
-    .brand p { margin: 3px 0 0; color: var(--muted); font-size: 0.86rem; }
-    .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-    button {
-      background: var(--surface-soft);
-      color: var(--text);
-      border: 1px solid var(--border);
-      padding: 8px 13px;
-      border-radius: 9px;
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand-icon {
+      width: 40px;
+      height: 40px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, #F28B50, var(--accent));
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 4px 12px rgba(226, 101, 46, 0.28);
+      flex-shrink: 0;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 1.32rem;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+    }
+    .brand p {
+      margin: 2px 0 0;
+      color: var(--muted);
       font-size: 0.84rem;
+    }
+    .toolbar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    /* SVG icon sizing */
+    .ico {
+      width: 17px;
+      height: 17px;
+      stroke: currentColor;
+      stroke-width: 1.85;
+      fill: none;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      flex-shrink: 0;
+    }
+
+    /* Buttons */
+    button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      padding: 8px 14px;
+      min-height: 38px;
+      font-size: 0.85rem;
       font-weight: 600;
       cursor: pointer;
-      transition: border-color 0.15s, background 0.15s;
+      transition: background 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
     }
-    button:hover { border-color: var(--orange); }
-    button.primary { background: linear-gradient(135deg, #f97316, #ea580c); border-color: #ea580c; color: #fff; }
-    button.primary:hover { opacity: 0.92; }
-    button.danger { background: rgba(248, 113, 113, 0.14); border-color: rgba(248, 113, 113, 0.35); color: var(--red); }
-    button.danger:hover { background: var(--red); color: #fff; }
-    button.small { padding: 5px 10px; font-size: 0.76rem; }
-    input[type="password"], input[type="search"], select {
+    button:hover:not(:disabled) {
+      background: var(--surface-soft);
+      border-color: var(--accent);
+    }
+    button:active:not(:disabled) { transform: translateY(1px); }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    button.primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+    button.danger {
+      background: var(--red-soft);
+      border-color: rgba(201, 59, 59, 0.3);
+      color: var(--red);
+    }
+    button.danger:hover:not(:disabled) {
+      background: var(--red);
+      border-color: var(--red);
+      color: #fff;
+    }
+    button.ghost {
+      background: transparent;
+      border-color: transparent;
+      color: var(--muted);
+    }
+    button.ghost:hover:not(:disabled) {
+      background: var(--surface-soft);
+      color: var(--text);
+    }
+    button.small {
+      min-height: 32px;
+      padding: 5px 10px;
+      font-size: 0.78rem;
+      border-radius: 8px;
+    }
+
+    /* Inputs */
+    input[type="text"], input[type="password"], input[type="url"], input[type="number"], input[type="search"], select, textarea {
+      width: 100%;
       background: var(--bg);
       color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 9px;
-      padding: 8px 12px;
-      font-size: 0.86rem;
-    }
-    .login-box {
-      max-width: 440px;
-      margin: 64px auto;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 16px;
-      padding: 28px;
-    }
-    .login-box h2 { margin: 0 0 8px; font-size: 1.25rem; }
-    .login-box p { margin: 0 0 18px; color: var(--muted); font-size: 0.9rem; }
-    .login-box input { width: 100%; margin-bottom: 12px; }
-    .login-box button { width: 100%; padding: 10px; }
-    .error-msg {
-      background: rgba(248, 113, 113, 0.14);
-      border: 1px solid rgba(248, 113, 113, 0.4);
-      color: var(--red);
+      border: 1px solid var(--border-strong);
       border-radius: 10px;
-      padding: 10px 14px;
-      margin-bottom: 16px;
+      padding: 9px 12px;
       font-size: 0.88rem;
+      font-family: inherit;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
     }
-    .grid {
+    input:focus, select:focus, textarea:focus {
+      outline: none;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-soft);
+      background: var(--surface);
+    }
+    textarea { min-height: 76px; resize: vertical; }
+
+    /* Navigation Tabs */
+    .tabs {
+      display: flex;
+      gap: 6px;
+      background: var(--surface-soft);
+      border: 1px solid var(--border);
+      padding: 5px;
+      border-radius: 14px;
+      margin-bottom: 20px;
+      overflow-x: auto;
+    }
+    .tab-btn {
+      flex: 1 0 auto;
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--muted);
+      border-radius: 10px;
+      padding: 9px 14px;
+      min-height: 40px;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+    .tab-btn:hover {
+      background: rgba(255, 255, 255, 0.55);
+      border-color: transparent;
+      color: var(--text);
+    }
+    .tab-btn.active {
+      background: var(--surface);
+      color: var(--accent);
+      border-color: var(--border);
+      box-shadow: var(--shadow-sm);
+    }
+
+    /* Cards & Grids */
+    .stats-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-      gap: 12px;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 14px;
       margin-bottom: 18px;
     }
     .two-col {
       display: grid;
-      grid-template-columns: 1.35fr 1fr;
+      grid-template-columns: 1.25fr 1fr;
       gap: 14px;
       margin-bottom: 18px;
     }
-    @media (max-width: 900px) {
+    @media (max-width: 860px) {
       .two-col { grid-template-columns: 1fr; }
     }
     .card {
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 15px 17px;
+      border-radius: var(--radius);
+      padding: 18px 20px;
+      box-shadow: var(--shadow-sm);
     }
-    .card-label { font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); font-weight: 700; }
-    .card-val { font-size: 1.38rem; font-weight: 800; margin: 4px 0; font-variant-numeric: tabular-nums; }
-    .card-sub { font-size: 0.8rem; color: var(--muted); }
+    .card + .card { margin-top: 14px; }
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+      flex-wrap: wrap;
+    }
+    .card-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin: 0;
+      font-size: 0.98rem;
+      font-weight: 800;
+    }
+    .card-label {
+      font-size: 0.74rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      font-weight: 700;
+    }
+    .card-val {
+      font-size: 1.45rem;
+      font-weight: 800;
+      margin: 6px 0 4px;
+      font-variant-numeric: tabular-nums;
+      letter-spacing: -0.02em;
+    }
+    .card-sub {
+      font-size: 0.82rem;
+      color: var(--muted);
+    }
+
+    /* Badges */
     .badge {
-      display: inline-block;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
       padding: 2px 8px;
       border-radius: 999px;
       font-size: 0.72rem;
       font-weight: 700;
+      white-space: nowrap;
     }
-    .badge.green { background: rgba(52, 211, 153, 0.16); color: var(--green); }
-    .badge.red { background: rgba(248, 113, 113, 0.16); color: var(--red); }
-    .badge.blue { background: rgba(56, 189, 248, 0.16); color: var(--blue); }
-    .badge.orange { background: rgba(251, 146, 60, 0.18); color: var(--orange); }
-    .badge.purple { background: rgba(167, 139, 250, 0.18); color: var(--purple); }
-    .progress-track {
-      width: 100%;
-      height: 7px;
-      background: var(--bg);
-      border-radius: 999px;
-      overflow: hidden;
-      margin-top: 6px;
+    .badge.green { background: var(--green-soft); color: var(--green); }
+    .badge.accent { background: var(--accent-soft); color: var(--accent); }
+    .badge.amber { background: var(--amber-soft); color: var(--amber); }
+    .badge.red { background: var(--red-soft); color: var(--red); }
+    .badge.muted { background: var(--surface-soft); color: var(--muted); }
+
+    /* Config Form Grid */
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 16px;
     }
-    .progress-fill { height: 100%; background: var(--green); transition: width 0.25s; }
-    .progress-fill.warn { background: var(--amber); }
-    .progress-fill.danger { background: var(--red); }
-    .stacked-bar {
+    .field {
       display: flex;
-      width: 100%;
-      height: 14px;
-      border-radius: 999px;
-      overflow: hidden;
-      background: var(--bg);
-      margin: 10px 0 12px;
+      flex-direction: column;
+      gap: 6px;
     }
-    .seg-orig { background: var(--orange); }
-    .seg-proxy { background: var(--blue); }
-    .seg-trash { background: var(--red); }
-    .legend {
+    .field-head {
       display: flex;
-      flex-wrap: wrap;
-      gap: 14px;
-      font-size: 0.8rem;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .field label {
+      font-size: 0.84rem;
+      font-weight: 700;
+      color: var(--text);
+    }
+    .field-hint {
+      font-size: 0.77rem;
       color: var(--muted);
     }
-    .legend span { display: inline-flex; align-items: center; gap: 6px; }
-    .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
-    .diag-grid {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 10px;
-      margin-top: 10px;
-      font-size: 0.82rem;
-    }
-    .diag-item {
+    .toggle-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 12px;
       background: var(--bg);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 8px 10px;
     }
-    .diag-item small { display: block; color: var(--muted); font-size: 0.72rem; }
-    .diag-item strong { font-size: 0.88rem; }
-    .tabs {
-      display: inline-flex;
-      gap: 6px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 4px;
-      margin-bottom: 14px;
-      flex-wrap: wrap;
+    .toggle-row input[type="checkbox"] {
+      width: 18px;
+      height: 18px;
+      accent-color: var(--accent);
+      cursor: pointer;
     }
-    .tab-btn {
-      background: transparent;
-      border: none;
-      color: var(--muted);
-      padding: 7px 14px;
-      border-radius: 8px;
-    }
-    .tab-btn.active {
-      background: var(--surface-soft);
-      color: var(--text);
-      box-shadow: inset 0 0 0 1px var(--border);
-    }
-    .panel {
-      background: var(--surface);
-      border: 1px solid var(--border);
+
+    /* Sticky Save Bar */
+    .sticky-save {
+      position: fixed;
+      left: 50%;
+      bottom: 18px;
+      transform: translateX(-50%);
+      width: min(720px, calc(100vw - 28px));
+      background: #2B211C;
+      color: #FAF6F1;
       border-radius: 14px;
-      overflow: hidden;
-      margin-bottom: 16px;
-    }
-    .panel-head {
+      padding: 12px 16px;
       display: flex;
-      flex-wrap: wrap;
-      gap: 10px;
       align-items: center;
       justify-content: space-between;
-      padding: 14px 18px;
-      border-bottom: 1px solid var(--border);
+      gap: 12px;
+      box-shadow: 0 14px 36px rgba(43, 33, 28, 0.28);
+      z-index: 120;
     }
-    .panel-head h2 { margin: 0; font-size: 1.02rem; }
-    .table-wrap { overflow-x: auto; }
-    table { width: 100%; border-collapse: collapse; min-width: 760px; }
+    .sticky-save.hidden { display: none; }
+    .sticky-save-text {
+      font-size: 0.86rem;
+      font-weight: 600;
+    }
+    .sticky-save-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .sticky-save button.ghost { color: #E6DBD0; }
+    .sticky-save button.ghost:hover { background: rgba(255, 255, 255, 0.1); color: #fff; }
+
+    /* Tables */
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.85rem;
+    }
     th, td {
       text-align: left;
-      padding: 11px 15px;
+      padding: 11px 12px;
       border-bottom: 1px solid var(--border);
-      font-size: 0.85rem;
       vertical-align: middle;
     }
-    th { font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
-    tr:last-child td { border-bottom: none; }
-    code {
-      background: var(--bg);
-      padding: 2px 6px;
-      border-radius: 5px;
-      font-size: 0.8rem;
+    th {
+      background: var(--surface-soft);
+      font-size: 0.74rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      font-weight: 700;
+      white-space: nowrap;
     }
+    tr:last-child td { border-bottom: none; }
+    .bar-track {
+      width: 120px;
+      height: 7px;
+      background: var(--surface-soft);
+      border-radius: 999px;
+      overflow: hidden;
+      margin-top: 4px;
+    }
+    .bar-fill {
+      height: 100%;
+      background: var(--green);
+      border-radius: 999px;
+    }
+    .bar-fill.warn { background: var(--amber); }
+    .bar-fill.danger { background: var(--red); }
+
+    .quota-edit-cell {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 240px;
+    }
+    .quota-edit-cell input { width: 88px; padding: 6px 8px; font-size: 0.82rem; }
+    .quota-edit-cell select { width: 92px; padding: 6px 8px; font-size: 0.82rem; }
+
+    /* Log Viewer */
+    .log-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-height: 420px;
+      overflow-y: auto;
+    }
+    .log-item {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--red);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.78rem;
+      word-break: break-word;
+    }
+    .log-item.warn { border-left-color: var(--amber); }
+    .log-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 4px;
+      color: var(--muted);
+      font-family: system-ui, sans-serif;
+      font-size: 0.74rem;
+    }
+
+    /* Login card */
+    .login-card {
+      max-width: 430px;
+      margin: 72px auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 28px;
+      box-shadow: var(--shadow-md);
+    }
+    .login-card h2 { margin: 0 0 6px; font-size: 1.28rem; }
+    .login-card p { margin: 0 0 18px; color: var(--muted); font-size: 0.88rem; }
+
+    /* Toast */
+    .toast {
+      position: fixed;
+      top: 18px;
+      right: 18px;
+      max-width: 380px;
+      background: #2B211C;
+      color: #FAF6F1;
+      padding: 11px 16px;
+      border-radius: 12px;
+      font-size: 0.85rem;
+      font-weight: 600;
+      box-shadow: var(--shadow-md);
+      z-index: 200;
+      opacity: 0;
+      pointer-events: none;
+      transform: translateY(-8px);
+      transition: opacity 0.2s ease, transform 0.2s ease;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+    .toast.error { background: var(--red); color: #fff; }
+    .toast.success { background: var(--green); color: #fff; }
+
     .hidden { display: none !important; }
+    .kv-list { display: flex; flex-direction: column; gap: 8px; font-size: 0.85rem; }
+    .kv-row { display: flex; justify-content: space-between; gap: 12px; border-bottom: 1px dashed var(--border); padding-bottom: 6px; }
+    .kv-row:last-child { border-bottom: none; padding-bottom: 0; }
+    .kv-key { color: var(--muted); }
+    .kv-val { font-weight: 700; text-align: right; font-variant-numeric: tabular-nums; }
+    .maint-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+    }
+    .maint-card {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .maint-card h4 { margin: 0; font-size: 0.9rem; }
+    .maint-card p { margin: 4px 0 0; font-size: 0.79rem; color: var(--muted); }
   </style>
 </head>
 <body>
-  <div class="container">
-    <div id="loginBox" class="login-box hidden">
-      <h2>photoHub Admin Console</h2>
-      <p id="loginHint">Enter your server <code>ADMIN_KEY</code> from <code>.env</code> to manage storage, users, share links, and proxy jobs.</p>
-      <div id="loginError" class="error-msg hidden"></div>
-      <form id="loginForm">
-        <input id="adminKeyInput" type="password" placeholder="ADMIN_KEY" autocomplete="current-password" required />
-        <button class="primary" type="submit">Unlock Dashboard</button>
-      </form>
-    </div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-    <div id="dashboard" class="hidden">
-      <header>
-        <div class="brand">
-          <h1>photoHub Admin Console</h1>
-          <p id="serverMeta">Loading server telemetry…</p>
+  <!-- Login Screen -->
+  <div id="loginView" class="container hidden">
+    <div class="login-card">
+      <div class="brand" style="margin-bottom: 18px;">
+        <div class="brand-icon">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
         </div>
-        <div class="toolbar">
-          <button id="genProxiesAllBtn">Generate Missing Proxies</button>
-          <button id="rescanAllBtn">Rescan Disks</button>
-          <button id="cleanupHygieneBtn">Storage Hygiene</button>
-          <button id="backupMetadataBtn">Backup Metadata</button>
-          <button id="downloadBackupBtn">Download Backup (.zip)</button>
-          <button id="exportCsvBtn">Export CSV</button>
-          <button id="refreshBtn" class="primary">Refresh</button>
-          <button id="logoutBtn" class="hidden">Lock</button>
+        <div>
+          <h2 style="margin:0;">photoHub Admin</h2>
+          <p style="margin:2px 0 0;">Sign in with your Admin Key</p>
         </div>
-      </header>
-
-      <div id="bannerAlert" class="error-msg hidden"></div>
-
-      <!-- KPI Cards -->
-      <section class="grid">
-        <div class="card">
-          <div class="card-label">Photo Storage Used</div>
-          <div id="cardUsedVal" class="card-val">—</div>
-          <div id="cardUsedSub" class="card-sub">—</div>
-        </div>
-        <div class="card">
-          <div class="card-label">Assigned Quota Pool</div>
-          <div id="cardAllocVal" class="card-val">—</div>
-          <div id="cardAllocSub" class="card-sub">—</div>
-          <div class="progress-track"><div id="cardAllocBar" class="progress-fill" style="width:0%"></div></div>
-        </div>
-        <div class="card">
-          <div class="card-label">Physical Disk Free</div>
-          <div id="cardDiskVal" class="card-val">—</div>
-          <div id="cardDiskSub" class="card-sub">—</div>
-        </div>
-        <div class="card">
-          <div class="card-label">New Sign-Ins</div>
-          <div id="cardSignupVal" class="card-val">—</div>
-          <div id="cardSignupSub" class="card-sub">—</div>
-        </div>
-        <div class="card">
-          <div class="card-label">Active Share Links</div>
-          <div id="cardSharesVal" class="card-val">—</div>
-          <div id="cardSharesSub" class="card-sub">—</div>
-        </div>
-        <div class="card">
-          <div class="card-label">Background Proxy Queue</div>
-          <div id="cardQueueVal" class="card-val">—</div>
-          <div id="cardQueueSub" class="card-sub">—</div>
-        </div>
-      </section>
-
-      <!-- Analytics + System Diagnostics -->
-      <section class="two-col">
-        <div class="card">
-          <div class="card-label">Storage &amp; Library Breakdown</div>
-          <div class="stacked-bar">
-            <div id="segOrig" class="seg-orig" style="width:80%"></div>
-            <div id="segProxy" class="seg-proxy" style="width:15%"></div>
-            <div id="segTrash" class="seg-trash" style="width:5%"></div>
-          </div>
-          <div class="legend">
-            <span><i class="dot" style="background:var(--orange)"></i>Originals: <strong id="legOrig">—</strong></span>
-            <span><i class="dot" style="background:var(--blue)"></i>Proxies: <strong id="legProxy">—</strong></span>
-            <span><i class="dot" style="background:var(--red)"></i>Trash: <strong id="legTrash">—</strong></span>
-          </div>
-          <div class="diag-grid" style="margin-top:14px;">
-            <div class="diag-item"><small>Photos · Videos</small><strong id="statMediaSplit">—</strong></div>
-            <div class="diag-item"><small>Proxy Coverage</small><strong id="statProxyCov">—</strong></div>
-            <div class="diag-item"><small>Geo-Tagged (Map)</small><strong id="statGeoCount">—</strong></div>
-            <div class="diag-item"><small>Custom Albums</small><strong id="statAlbumCount">—</strong></div>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-label">Server Health &amp; Capabilities</div>
-          <div class="diag-grid">
-            <div class="diag-item"><small>Runtime</small><strong id="sysRuntime">—</strong></div>
-            <div class="diag-item"><small>Uptime</small><strong id="sysUptime">—</strong></div>
-            <div class="diag-item"><small>Memory (RSS / Heap)</small><strong id="sysMem">—</strong></div>
-            <div class="diag-item"><small>Transcoders</small><strong id="sysCaps">—</strong></div>
-          </div>
-          <div id="nodesBox" class="hidden" style="margin-top:12px;">
-            <div class="card-label" style="margin-bottom:6px;">Federated Storage Nodes</div>
-            <div id="nodesList" style="display:flex;flex-direction:column;gap:6px;font-size:0.8rem;"></div>
-          </div>
-        </div>
-      </section>
-
-      <!-- Tabs -->
-      <div class="tabs" role="tablist">
-        <button class="tab-btn active" data-tab="users">Users &amp; Folders (<span id="tabUserCount">0</span>)</button>
-        <button class="tab-btn" data-tab="billing">Subscriptions (<span id="tabBillingCount">0</span>)</button>
-        <button class="tab-btn" data-tab="shares">Public Shares (<span id="tabShareCount">0</span>)</button>
-        <button class="tab-btn" data-tab="jobs">Proxy Jobs &amp; 4K Uploads (<span id="tabJobCount">0</span>)</button>
       </div>
-
-      <!-- TAB 1: USERS -->
-      <section id="tabPanelUsers" class="panel">
-        <div class="panel-head">
-          <h2>Users &amp; Storage Folders (<span id="userCount">0</span>)</h2>
-          <div class="toolbar">
-            <input id="searchInput" type="search" placeholder="Search email or folder…" />
-            <select id="sortSelect">
-              <option value="used">Sort: Space Used ↓</option>
-              <option value="pct">Sort: Quota % ↓</option>
-              <option value="items">Sort: Media Count ↓</option>
-              <option value="name">Sort: Name A–Z</option>
-            </select>
-          </div>
+      <div id="loginError" class="badge red hidden" style="display:block; padding:9px 12px; border-radius:10px; margin-bottom:12px;"></div>
+      <form id="loginForm">
+        <div class="field" style="margin-bottom: 14px;">
+          <label for="adminKeyInput">Admin Key (<code>ADMIN_KEY</code>)</label>
+          <input id="adminKeyInput" type="password" placeholder="Enter your ADMIN_KEY" autocomplete="current-password" required />
         </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>User / Account</th>
-                <th>Folder</th>
-                <th>Media · Albums</th>
-                <th>Originals · Proxies · Trash</th>
-                <th>Proxy %</th>
-                <th>Quota Usage</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody id="usersBody"></tbody>
-          </table>
-        </div>
-      </section>
-
-      <!-- TAB 1B: SUBSCRIPTIONS & ORDERS -->
-      <section id="tabPanelBilling" class="panel hidden">
-        <div class="panel-head">
-          <h2>Subscription Orders (<span id="billingOrderCount">0</span>)</h2>
-          <span class="card-sub" id="billingProviderLabel">Provider: manual · Approve pending upgrade requests to raise user quotas immediately.</span>
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Order ID</th>
-                <th>User</th>
-                <th>Plan &amp; Quota</th>
-                <th>Amount</th>
-                <th>Status</th>
-                <th>Created</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody id="billingOrdersBody"></tbody>
-          </table>
-        </div>
-      </section>
-
-      <!-- TAB 2: SHARES -->
-      <section id="tabPanelShares" class="panel hidden">
-        <div class="panel-head">
-          <h2>Active Public Share Links</h2>
-          <span class="card-sub">Revoke any active link immediately across the server.</span>
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Title &amp; Token</th>
-                <th>Owner / Folder</th>
-                <th>Items</th>
-                <th>Views</th>
-                <th>Security</th>
-                <th>Expires</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody id="sharesBody"></tbody>
-          </table>
-        </div>
-      </section>
-
-      <!-- TAB 3: JOBS & CHUNKED UPLOADS -->
-      <section id="tabPanelJobs" class="hidden">
-        <div class="panel">
-          <div class="panel-head">
-            <h2>Active Resumable 4K Chunked Uploads</h2>
-            <span class="card-sub">Incomplete uploads auto-clean after 24 hours.</span>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>File</th>
-                  <th>Folder</th>
-                  <th>Chunks</th>
-                  <th>Progress</th>
-                  <th>Last Activity</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody id="chunkedBody"></tbody>
-            </table>
-          </div>
-        </div>
-
-        <div class="panel">
-          <div class="panel-head">
-            <h2>Recent Background Proxy &amp; Analysis Jobs</h2>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button class="small" onclick="triggerHeicMigration(null)">Convert HEIC &amp; Warm Thumbs</button>
-              <button class="small primary" onclick="triggerBackfill(null)">Backfill All Missing Proxies</button>
-            </div>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Status</th>
-                  <th>File</th>
-                  <th>Folder</th>
-                  <th>Source</th>
-                  <th>Duration</th>
-                  <th>Finished</th>
-                </tr>
-              </thead>
-              <tbody id="jobsBody"></tbody>
-            </table>
-          </div>
-        </div>
-      </section>
+        <button type="submit" class="primary" style="width: 100%;">Unlock Admin Dashboard</button>
+      </form>
     </div>
   </div>
 
-  <!-- Manage User Quota & Subscription Modal -->
-  <div id="quotaModal" class="hidden" style="position:fixed;inset:0;z-index:100;background:rgba(0,0,0,0.65);display:grid;place-items:center;padding:16px;">
-    <div class="card" style="width:min(480px,100%);border:1px solid var(--border);box-shadow:0 24px 60px rgba(0,0,0,0.5);">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
-        <strong style="font-size:1.05rem;">Manage User Quota &amp; Plan</strong>
-        <button class="small" onclick="closeQuotaModal()">✕</button>
+  <!-- Main Dashboard -->
+  <div id="appView" class="container hidden">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        </div>
+        <div>
+          <h1>photoHub Admin Console</h1>
+          <p id="headerSubtitle">Live operational health, runtime config, and user quotas</p>
+        </div>
       </div>
-      <div id="quotaModalUserLabel" style="font-size:0.85rem;color:var(--muted);margin-bottom:14px;"></div>
+      <div class="toolbar">
+        <button id="refreshBtn" type="button">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+          Refresh
+        </button>
+        <button id="logoutBtn" type="button" class="ghost">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+          Sign Out
+        </button>
+      </div>
+    </header>
 
-      <div style="margin-bottom:12px;">
-        <div style="font-size:0.75rem;color:var(--muted);margin-bottom:6px;text-transform:uppercase;font-weight:700;">Quick Presets</div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          <button type="button" class="small" onclick="applyQuotaPreset('default')">20 GB Default</button>
-          <button type="button" class="small" onclick="applyQuotaPreset('plus')">200 GB (Plus)</button>
-          <button type="button" class="small" onclick="applyQuotaPreset('pro')">600 GB (Pro)</button>
-          <button type="button" class="small" onclick="applyQuotaPreset('ultra')">2 TB (Ultra)</button>
-          <button type="button" class="small" onclick="applyQuotaPreset('payg')">PAYG Wallet</button>
-          <button type="button" class="small primary" onclick="applyQuotaPreset('unlimited')">Unlimited</button>
+    <nav class="tabs" role="tablist" aria-label="Admin sections">
+      <button class="tab-btn active" data-tab="overview" role="tab" aria-selected="true">
+        <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
+        Overview &amp; Health
+      </button>
+      <button class="tab-btn" data-tab="config" role="tab" aria-selected="false">
+        <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        Server &amp; Gateway Config
+      </button>
+      <button class="tab-btn" data-tab="users" role="tab" aria-selected="false">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+        Users &amp; Quotas
+      </button>
+      <button class="tab-btn" data-tab="logs" role="tab" aria-selected="false">
+        <svg class="ico" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+        Logs &amp; Maintenance
+      </button>
+    </nav>
+
+    <!-- TAB 1: Overview & Health -->
+    <section id="tab-overview">
+      <div class="stats-grid">
+        <div class="card">
+          <div class="card-head" style="margin-bottom:6px;">
+            <span class="card-label">S3 Object Storage</span>
+            <span id="statS3Badge" class="badge muted">Checking</span>
+          </div>
+          <div id="statS3Val" class="card-val">—</div>
+          <div id="statS3Sub" class="card-sub">Bucket &amp; streaming mode</div>
+          <div style="margin-top:12px;">
+            <button id="overviewTestS3Btn" type="button" class="small">
+              <svg class="ico" viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+              Test S3 Connection
+            </button>
+          </div>
+          <div id="overviewS3TestOut" class="card-sub" style="margin-top:8px;"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head" style="margin-bottom:6px;">
+            <span class="card-label">Background Media Queue</span>
+            <span id="statQueueBadge" class="badge green">Idle</span>
+          </div>
+          <div id="statQueueVal" class="card-val">0 pending</div>
+          <div id="statQueueSub" class="card-sub">0 completed · 0 failed</div>
+        </div>
+
+        <div class="card">
+          <div class="card-head" style="margin-bottom:6px;">
+            <span class="card-label">Total Storage Used</span>
+            <span id="statSqliteBadge" class="badge accent">WAL</span>
+          </div>
+          <div id="statStorageVal" class="card-val">0 B</div>
+          <div id="statStorageSub" class="card-sub">0 photos · 0 videos</div>
+        </div>
+
+        <div class="card">
+          <div class="card-head" style="margin-bottom:6px;">
+            <span class="card-label">Active Users</span>
+            <span id="statNodeBadge" class="badge muted">1 node</span>
+          </div>
+          <div id="statUsersVal" class="card-val">0</div>
+          <div id="statUsersSub" class="card-sub">Registered accounts</div>
         </div>
       </div>
 
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px;">
-        <label style="display:flex;flex-direction:column;gap:4px;font-size:0.8rem;color:var(--muted);">
-          <span>Plan</span>
-          <select id="quotaModalPlan">
-            <option value="free">Free</option>
-            <option value="plus">Plus (200 GB)</option>
-            <option value="pro">Pro (600 GB)</option>
-            <option value="ultra">Ultra (2 TB)</option>
-            <option value="payg">PAYG Wallet</option>
-            <option value="custom">Custom</option>
-          </select>
-        </label>
-        <label style="display:flex;flex-direction:column;gap:4px;font-size:0.8rem;color:var(--muted);">
-          <span>Quota Mode</span>
-          <select id="quotaModalMode" onchange="onQuotaModeChange()">
-            <option value="custom_gb">Custom GB</option>
-            <option value="default">Free Default (20 GB)</option>
-            <option value="payg">Dynamic PAYG Wallet</option>
-            <option value="unlimited">Unlimited</option>
-          </select>
-        </label>
+      <div class="two-col">
+        <div class="card">
+          <div class="card-head">
+            <h3 class="card-title">
+              <svg class="ico" viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
+              Server &amp; Runtime Health
+            </h3>
+            <span id="overrideCountBadge" class="badge muted">0 overrides</span>
+          </div>
+          <div id="systemKvList" class="kv-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3 class="card-title">
+              <svg class="ico" viewBox="0 0 24 24"><path d="M12 20V10"/><path d="M18 20V4"/><path d="M6 20v-4"/></svg>
+              Recent Media Jobs
+            </h3>
+          </div>
+          <div id="recentJobsList" class="kv-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: Server & Gateway Config -->
+    <section id="tab-config" class="hidden">
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">
+            <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+            Gateway &amp; Mobile Clients
+          </h3>
+          <button type="button" class="small" data-reset-group="gateway">Reset Group to .env</button>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <div class="field-head">
+              <label for="cfgClientGatewayUrl">Client Gateway URL</label>
+              <span class="badge muted" data-source-for="clientGatewayUrl">From .env</span>
+            </div>
+            <input id="cfgClientGatewayUrl" type="url" placeholder="https://photos.yourdomain.com" />
+            <span class="field-hint">Returned by <code>GET /api/client-config</code> to mobile apps (must use <code>https://</code>).</span>
+          </div>
+          <div class="field">
+            <div class="field-head">
+              <label for="cfgClientFallbackUrls">Fallback Gateway URLs</label>
+              <span class="badge muted" data-source-for="clientFallbackGatewayUrls">From .env</span>
+            </div>
+            <textarea id="cfgClientFallbackUrls" placeholder="https://backup-gw.yourdomain.com"></textarea>
+            <span class="field-hint">Comma or newline-separated <code>https://</code> fallback gateways.</span>
+          </div>
+        </div>
       </div>
 
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px;">
-        <label id="quotaModalGbWrap" style="display:flex;flex-direction:column;gap:4px;font-size:0.8rem;color:var(--muted);">
-          <span>Custom Quota (GB)</span>
-          <input id="quotaModalGbInput" type="number" min="1" step="1" placeholder="e.g. 200" />
-        </label>
-        <label style="display:flex;flex-direction:column;gap:4px;font-size:0.8rem;color:var(--muted);">
-          <span>Wallet Credit (+/- RM)</span>
-          <input id="quotaModalWalletDeltaInput" type="number" step="0.5" placeholder="e.g. 10 or -5" />
-        </label>
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>
+            S3 Object Storage
+          </h3>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button id="configTestS3Btn" type="button" class="small">
+              <svg class="ico" viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+              Test Draft S3
+            </button>
+            <button type="button" class="small" data-reset-group="s3">Reset Group to .env</button>
+          </div>
+        </div>
+        <div id="configS3TestOut" class="card-sub" style="margin-bottom:12px;"></div>
+        <div class="form-grid">
+          <div class="field">
+            <div class="field-head">
+              <label for="cfgS3Endpoint">S3 Endpoint</label>
+              <span class="badge muted" data-source-for="s3Endpoint">From .env</span>
+            </div>
+            <input id="cfgS3Endpoint" type="url" placeholder="https://s3.eu-central-1.s4.mega.io" />
+          </div>
+          <div class="field">
+            <div class="field-head">
+              <label for="cfgS3Region">S3 Region</label>
+              <span class="badge muted" data-source-for="s3Region">From .env</span>
+            </div>
+            <input id="cfgS3Region" type="text" placeholder="us-east-1" />
+          </div>
+          <div class="field">
+            <div class="field-head">
+              <label for="cfgS3Bucket">S3 Bucket</label>
+              <span class="badge muted" data-source-for="s3Bucket">From .env</span>
+            </div>
+            <input id="cfgS3Bucket" type="text" placeholder="photohub-media" />
+          </div>
+          <div class="field">
+            <div class="field-head">
+              <label for="cfgS3ConfirmVerifyMode">Upload Confirm Verification</label>
+              <span class="badge muted" data-source-for="s3ConfirmVerifyMode">From .env</span>
+            </div>
+            <select id="cfgS3ConfirmVerifyMode">
+              <option value="head">head (Fast HeadObject, zero VPS bandwidth)</option>
+              <option value="stream">stream (Full server-side SHA-256 verification)</option>
+            </select>
+          </div>
+          <div class="field">
+            <div class="field-head">
+              <label for="cfgS3ForcePathStyle">Force Path-Style Addressing</label>
+              <span class="badge muted" data-source-for="s3ForcePathStyle">From .env</span>
+            </div>
+            <div class="toggle-row">
+              <span class="field-hint">Recommended for MEGA S4, MinIO, and R2</span>
+              <input id="cfgS3ForcePathStyle" type="checkbox" />
+            </div>
+          </div>
+          <div class="field">
+            <div class="field-head">
+              <label for="cfgS3StreamProxy">Proxy S3 Reads Through VPS</label>
+              <span class="badge muted" data-source-for="s3StreamProxy">From .env</span>
+            </div>
+            <div class="toggle-row">
+              <span class="field-hint">Off = direct 302 presigned S3 (zero VPS egress)</span>
+              <input id="cfgS3StreamProxy" type="checkbox" />
+            </div>
+          </div>
+          <div class="field">
+            <div class="field-head">
+              <label for="cfgS3AccessKeyId">Rotate S3 Access Key ID (Write-Only)</label>
+              <span class="badge muted" data-source-for="s3Credentials">From .env</span>
+            </div>
+            <input id="cfgS3AccessKeyId" type="password" placeholder="Leave blank to keep current key" autocomplete="off" />
+            <span id="s3AccessKeyStatus" class="field-hint">Current key: not set</span>
+          </div>
+          <div class="field">
+            <div class="field-head">
+              <label for="cfgS3SecretAccessKey">Rotate S3 Secret Access Key (Write-Only)</label>
+              <span class="badge muted" id="s3SecretStatusBadge">Hidden</span>
+            </div>
+            <input id="cfgS3SecretAccessKey" type="password" placeholder="Leave blank to keep current secret" autocomplete="off" />
+            <span class="field-hint">Raw secrets are never returned by the API.</span>
+          </div>
+        </div>
       </div>
 
-      <div style="margin-bottom:16px;">
-        <label style="display:flex;flex-direction:column;gap:4px;font-size:0.8rem;color:var(--muted);">
-          <span>Expiry Date (optional, fixed tiers)</span>
-          <input id="quotaModalExpiryInput" type="date" />
-        </label>
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
+            Quotas &amp; Transcoding
+          </h3>
+          <button type="button" class="small" data-reset-group="quotas">Reset Group to .env</button>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <div class="field-head">
+              <label for="cfgDefaultQuotaGb">Default Free-Tier Quota (GB)</label>
+              <span class="badge muted" data-source-for="defaultUserQuotaBytes">From .env</span>
+            </div>
+            <input id="cfgDefaultQuotaGb" type="number" min="0" step="1" placeholder="20" />
+            <span class="field-hint">Set to 0 for unlimited default quota.</span>
+          </div>
+          <div class="field">
+            <div class="field-head">
+              <label for="cfgMaxUploadMb">Max Single Upload Size (MB)</label>
+              <span class="badge muted" data-source-for="maxUploadBytes">From .env</span>
+            </div>
+            <input id="cfgMaxUploadMb" type="number" min="10" step="100" placeholder="50000" />
+          </div>
+          <div class="field">
+            <div class="field-head">
+              <label for="cfgTranscodeConcurrency">Transcode Worker Concurrency (1–8)</label>
+              <span class="badge muted" data-source-for="transcodeConcurrency">From .env</span>
+            </div>
+            <input id="cfgTranscodeConcurrency" type="number" min="1" max="8" step="1" placeholder="2" />
+            <span class="field-hint">Takes effect immediately on the active media queue.</span>
+          </div>
+        </div>
       </div>
 
-      <div style="display:flex;justify-content:flex-end;gap:8px;">
-        <button type="button" onclick="closeQuotaModal()">Cancel</button>
-        <button type="button" class="primary" id="quotaModalSaveBtn" onclick="saveUserQuotaModal()">Save Changes</button>
+      <div style="margin-top: 14px; display: flex; justify-content: flex-end;">
+        <button id="resetAllConfigBtn" type="button" class="danger">
+          <svg class="ico" viewBox="0 0 24 24"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
+          Reset All Overrides to .env
+        </button>
       </div>
+    </section>
+
+    <!-- TAB 3: Users & Quotas -->
+    <section id="tab-users" class="hidden">
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/></svg>
+            Users &amp; Storage Quotas
+          </h3>
+          <div style="width: min(280px, 100%);">
+            <input id="userSearchInput" type="search" placeholder="Search email or folder…" />
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>User</th>
+                <th>Folder</th>
+                <th>Storage Used</th>
+                <th>Items</th>
+                <th>Quota (GB) &amp; Plan</th>
+              </tr>
+            </thead>
+            <tbody id="usersTableBody">
+              <tr><td colspan="5" style="text-align:center; color:var(--muted);">Loading users…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: Logs & Maintenance -->
+    <section id="tab-logs" class="hidden">
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+            Safe Maintenance Actions
+          </h3>
+        </div>
+        <div class="maint-grid">
+          <div class="maint-card">
+            <div>
+              <h4>Retry Failed Media Jobs</h4>
+              <p id="retryJobsHint">Re-enqueues failed background proxy/video jobs.</p>
+            </div>
+            <button id="retryFailedJobsBtn" type="button" class="primary small">Retry Failed Jobs</button>
+          </div>
+          <div class="maint-card">
+            <div>
+              <h4>Generate Missing Proxies</h4>
+              <p>Queues lightweight previews for any un-proxied media.</p>
+            </div>
+            <button id="genProxiesBtn" type="button" class="small">Scan &amp; Queue</button>
+          </div>
+          <div class="maint-card">
+            <div>
+              <h4>Migrate Legacy HEIC Proxies</h4>
+              <p>Converts legacy .heic proxies to universal .jpg and warms 360px thumbs.</p>
+            </div>
+            <button id="heicMigrateBtn" type="button" class="small">Migrate HEIC</button>
+          </div>
+          <div class="maint-card">
+            <div>
+              <h4>Run Storage Hygiene</h4>
+              <p>Cleans stale temp files, expired uploads, and orphan thumbs.</p>
+            </div>
+            <button id="hygieneBtn" type="button" class="small">Run Hygiene</button>
+          </div>
+          <div class="maint-card">
+            <div>
+              <h4>Backup Metadata (.zip)</h4>
+              <p>Creates a crash-safe SQLite WAL snapshot right now.</p>
+            </div>
+            <div style="display:flex; gap:6px;">
+              <button id="runBackupBtn" type="button" class="small">Backup Now</button>
+              <button id="dlBackupBtn" type="button" class="small">Download</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">
+            <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+            Recent Error &amp; Warning Logs
+          </h3>
+          <span id="logCountBadge" class="badge muted">0 entries</span>
+        </div>
+        <div id="errorLogsList" class="log-list">
+          <div class="card-sub">No recent errors recorded.</div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Sticky Save Changes Bar (Config Tab) -->
+  <div id="stickySaveBar" class="sticky-save hidden">
+    <span class="sticky-save-text">You have unsaved configuration changes</span>
+    <div class="sticky-save-actions">
+      <button id="discardConfigBtn" type="button" class="ghost small">Discard</button>
+      <button id="saveConfigBtn" type="button" class="primary small">Save Changes</button>
     </div>
   </div>
 
   <script>
-    const STORAGE_KEY = 'photohub_admin_key';
-    let lastData = null;
-    let activeTab = 'users';
+    (function () {
+      const STORAGE_KEY = 'photohub_admin_key_v2';
+      let adminKey = sessionStorage.getItem(STORAGE_KEY) || '';
+      let overviewData = null;
+      let activeTab = 'overview';
+      let configDirty = false;
 
-    function fmtBytes(bytes) {
-      if (bytes === null || bytes === undefined) return 'Unlimited';
-      const num = Number(bytes) || 0;
-      if (num >= 1e12) return (num / 1e12).toFixed(2) + ' TB';
-      if (num >= 1e9) return (num / 1e9).toFixed(2) + ' GB';
-      if (num >= 1e6) return (num / 1e6).toFixed(1) + ' MB';
-      if (num >= 1e3) return (num / 1e3).toFixed(1) + ' KB';
-      return num + ' B';
-    }
+      const $ = (id) => document.getElementById(id);
 
-    function fmtUptime(secs) {
-      const s = Math.max(0, Number(secs) || 0);
-      const d = Math.floor(s / 86400);
-      const h = Math.floor((s % 86400) / 3600);
-      const m = Math.floor((s % 3600) / 60);
-      if (d > 0) return `${d}d ${h}h ${m}m`;
-      if (h > 0) return `${h}h ${m}m`;
-      return `${m}m ${s % 60}s`;
-    }
-
-    function esc(str) {
-      return String(str || '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
-    }
-
-    function getHeaders(extra = {}) {
-      const key = sessionStorage.getItem(STORAGE_KEY) || '';
-      const h = { ...extra };
-      if (key) h['X-Admin-Key'] = key;
-      return h;
-    }
-
-    function showLogin(msg, isSetupError = false) {
-      document.getElementById('dashboard').classList.add('hidden');
-      document.getElementById('loginBox').classList.remove('hidden');
-      const errEl = document.getElementById('loginError');
-      if (msg) {
-        errEl.textContent = msg;
-        errEl.classList.remove('hidden');
-      } else {
-        errEl.classList.add('hidden');
-      }
-      document.getElementById('loginForm').classList.toggle('hidden', isSetupError);
-    }
-
-    function switchAdminTab(tab) {
-      activeTab = tab;
-      document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
-      document.getElementById('tabPanelUsers').classList.toggle('hidden', tab !== 'users');
-      document.getElementById('tabPanelBilling').classList.toggle('hidden', tab !== 'billing');
-      document.getElementById('tabPanelShares').classList.toggle('hidden', tab !== 'shares');
-      document.getElementById('tabPanelJobs').classList.toggle('hidden', tab !== 'jobs');
-    }
-
-    async function loadOverview() {
-      const res = await fetch('/api/admin/overview', { headers: getHeaders() });
-      const data = await res.json().catch(() => ({}));
-      if (res.status === 401) {
-        const hadKey = Boolean(sessionStorage.getItem(STORAGE_KEY));
-        sessionStorage.removeItem(STORAGE_KEY);
-        showLogin(hadKey ? 'Invalid ADMIN_KEY.' : '');
-        return;
-      }
-      if (res.status === 503 && data.needsSetup) {
-        showLogin(data.error, true);
-        return;
-      }
-      if (!res.ok || !data.success) {
-        document.getElementById('bannerAlert').textContent = data.error || 'Failed to load server stats.';
-        document.getElementById('bannerAlert').classList.remove('hidden');
-        return;
-      }
-      document.getElementById('loginBox').classList.add('hidden');
-      document.getElementById('dashboard').classList.remove('hidden');
-      document.getElementById('logoutBtn').classList.toggle('hidden', !sessionStorage.getItem(STORAGE_KEY));
-      lastData = data;
-      renderOverview(data);
-    }
-
-    function renderOverview(data) {
-      const cap = data.capacity || {};
-      const srv = data.server || {};
-      const sys = data.system || {};
-      const ana = data.analytics || {};
-      const pq = data.proxyQueue || {};
-      const shares = data.activeShares || [];
-      const chunked = data.chunkedUploads || [];
-
-      document.getElementById('serverMeta').textContent =
-        `Storage: ${srv.storageDir} · Backend: ${srv.s3Enabled ? 'S3/MinIO' : 'Local Disk'} · Nodes: ${srv.nodeCount} · Updated ${new Date().toLocaleTimeString()}`;
-
-      document.getElementById('cardUsedVal').textContent = fmtBytes(cap.totalUsedBytes);
-      document.getElementById('cardUsedSub').textContent =
-        `${(cap.totalItems || 0).toLocaleString()} active files`;
-
-      const capLimit = cap.serverCapacityBytes;
-      document.getElementById('cardAllocVal').textContent =
-        capLimit ? `${fmtBytes(cap.totalAllocatedQuotaBytes)} / ${fmtBytes(capLimit)}` : fmtBytes(cap.totalAllocatedQuotaBytes);
-      document.getElementById('cardAllocSub').textContent = capLimit
-        ? `Default per user: ${cap.defaultQuotaBytes ? fmtBytes(cap.defaultQuotaBytes) : 'Unlimited'}`
-        : 'SERVER_CAPACITY_GB not set';
-      const allocRatio = capLimit ? Math.min(100, Math.round((Math.max(cap.totalAllocatedQuotaBytes, cap.totalUsedBytes) / capLimit) * 100)) : 0;
-      const bar = document.getElementById('cardAllocBar');
-      bar.style.width = `${allocRatio}%`;
-      bar.className = 'progress-fill' + (allocRatio >= 90 ? ' danger' : allocRatio >= 75 ? ' warn' : '');
-
-      document.getElementById('cardDiskVal').textContent =
-        cap.diskFreeBytes !== null ? fmtBytes(cap.diskFreeBytes) : 'Unavailable';
-      document.getElementById('cardDiskSub').textContent =
-        cap.diskTotalBytes !== null ? `of ${fmtBytes(cap.diskTotalBytes)} disk` : 'Host statfs unavailable';
-
-      const signupEl = document.getElementById('cardSignupVal');
-      const signupSub = document.getElementById('cardSignupSub');
-      if (cap.isFullForNewUsers) {
-        signupEl.innerHTML = '<span class="badge red">Blocked</span>';
-        signupSub.textContent = cap.newSignupBlockReason || 'Server full';
-      } else {
-        signupEl.innerHTML = '<span class="badge green">Open</span>';
-        signupSub.textContent = cap.maxUsers
-          ? `${cap.registeredUserCount} / ${cap.maxUsers} max accounts`
-          : `${cap.registeredUserCount} active account(s)`;
+      function showToast(msg, type = '') {
+        const el = $('toast');
+        el.textContent = msg;
+        el.className = 'toast show' + (type ? ' ' + type : '');
+        clearTimeout(showToast._t);
+        showToast._t = setTimeout(() => el.classList.remove('show'), 3600);
       }
 
-      document.getElementById('cardSharesVal').textContent = String(ana.activeShareCount || 0);
-      document.getElementById('cardSharesSub').textContent = `${(ana.totalShareViews || 0).toLocaleString()} total link view(s)`;
-
-      document.getElementById('cardQueueVal').textContent = `${pq.active || 0} active · ${pq.queued || 0} queued`;
-      document.getElementById('cardQueueSub').textContent = `${pq.completed || 0} done · ${pq.failed || 0} failed`;
-
-      // Storage breakdown stacked bar
-      const origB = Math.max(0, (cap.totalMastersBytes || 0) - (ana.totalTrashBytes || 0));
-      const proxyB = cap.totalProxiesBytes || 0;
-      const trashB = ana.totalTrashBytes || 0;
-      const sumB = Math.max(1, origB + proxyB + trashB);
-      document.getElementById('segOrig').style.width = `${Math.round((origB / sumB) * 100)}%`;
-      document.getElementById('segProxy').style.width = `${Math.round((proxyB / sumB) * 100)}%`;
-      document.getElementById('segTrash').style.width = `${Math.round((trashB / sumB) * 100)}%`;
-      document.getElementById('legOrig').textContent = fmtBytes(cap.totalMastersBytes || 0);
-      document.getElementById('legProxy').textContent = fmtBytes(proxyB);
-      document.getElementById('legTrash').textContent = `${fmtBytes(trashB)} (${ana.totalTrashItems || 0})`;
-
-      document.getElementById('statMediaSplit').textContent = `${(ana.totalPhotosCount || 0).toLocaleString()} photos · ${(ana.totalVideosCount || 0).toLocaleString()} videos`;
-      document.getElementById('statProxyCov').textContent =
-        (ana.legacyHeicProxyCount || 0) > 0
-          ? `${ana.proxyCoveragePct ?? 100}% (${ana.legacyHeicProxyCount} HEIC)`
-          : `${ana.proxyCoveragePct ?? 100}%`;
-      document.getElementById('statGeoCount').textContent = `${(ana.totalGeoTagged || 0).toLocaleString()} mapped`;
-      document.getElementById('statAlbumCount').textContent = `${(ana.totalAlbums || 0).toLocaleString()} albums`;
-
-      // System health
-      document.getElementById('sysRuntime').textContent = `${sys.nodeVersion || 'Node'} · ${sys.platform || ''}`;
-      document.getElementById('sysUptime').textContent = fmtUptime(sys.uptimeSeconds);
-      document.getElementById('sysMem').textContent = `${fmtBytes(sys.rssBytes)} / ${fmtBytes(sys.heapUsedBytes)}`;
-      const caps = sys.capabilities || {};
-      document.getElementById('sysCaps').innerHTML =
-        `<span class="badge ${caps.sharp ? 'green' : 'red'}">sharp ${caps.sharp ? '✓' : '✕'}</span> ` +
-        `<span class="badge ${caps.ffmpeg ? 'green' : 'orange'}">ffmpeg ${caps.ffmpeg ? '✓' : '✕'}</span> ` +
-        `<span class="badge ${caps.nvenc ? 'green' : 'blue'}">${caps.nvenc ? 'NVENC GPU ✓' : 'CPU x264'}</span> ` +
-        `<span class="badge ${caps.heicSupported ? 'green' : 'orange'}">HEIC ${caps.heicSupported ? '✓' : '✕'}</span> ` +
-        `<span class="badge ${caps.hdrTonemap ? 'green' : 'orange'}">HDR ToneMap ${caps.hdrTonemap ? '✓' : '✕'}</span>`;
-
-      // Federated storage nodes
-      const nodes = data.nodes || [];
-      const nodesBox = document.getElementById('nodesBox');
-      if (nodes.length > 0) {
-        nodesBox.classList.remove('hidden');
-        document.getElementById('nodesList').innerHTML = nodes.map((n) => `
-          <div style="display:flex;justify-content:space-between;align-items:center;background:var(--bg);padding:6px 10px;border-radius:8px;border:1px solid var(--border);">
-            <span><strong>${esc(n.id)}</strong> <span style="color:var(--muted)">${esc(n.url)}</span></span>
-            <span>
-              <span class="badge ${n.reachable ? 'green' : 'red'}">${n.reachable ? 'Online' : 'Offline'}</span>
-              ${n.diskFreeBytes !== null ? `<span style="margin-left:6px;color:var(--muted)">${fmtBytes(n.diskFreeBytes)} free</span>` : ''}
-            </span>
-          </div>`).join('');
-      } else {
-        nodesBox.classList.add('hidden');
+      function formatBytes(bytes) {
+        const n = Number(bytes) || 0;
+        if (n <= 0) return '0 B';
+        const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+        const i = Math.min(units.length - 1, Math.floor(Math.log(n) / Math.log(1024)));
+        const v = n / Math.pow(1024, i);
+        return (v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)) + ' ' + units[i];
       }
 
-      const banner = document.getElementById('bannerAlert');
-      if (cap.isFullForNewUsers) {
-        banner.textContent = 'New Sign-Ins Blocked: ' + cap.newSignupBlockReason;
-        banner.classList.remove('hidden');
-      } else {
-        banner.classList.add('hidden');
+      function formatUptime(sec) {
+        const s = Math.max(0, Math.floor(Number(sec) || 0));
+        const d = Math.floor(s / 86400);
+        const h = Math.floor((s % 86400) / 3600);
+        const m = Math.floor((s % 3600) / 60);
+        if (d > 0) return `${d}d ${h}h ${m}m`;
+        if (h > 0) return `${h}h ${m}m`;
+        return `${m}m ${s % 60}s`;
       }
 
-      const billing = data.billing || {};
-      const billingOrders = billing.orders || [];
-      document.getElementById('tabUserCount').textContent = String((cap.users || []).length);
-      document.getElementById('tabBillingCount').textContent =
-        billing.pendingCount > 0 ? `${billing.pendingCount} pending` : String(billingOrders.length);
-      document.getElementById('tabShareCount').textContent = String(shares.length);
-      document.getElementById('tabJobCount').textContent = String(chunked.length + (pq.recentJobs || []).length);
-
-      renderUsersTable(cap.users || []);
-      renderBillingOrdersTable(billing);
-      renderSharesTable(shares);
-      renderJobsTables(chunked, pq.recentJobs || []);
-    }
-
-    function renderUsersTable(users) {
-      const q = document.getElementById('searchInput').value.trim().toLowerCase();
-      const sortMode = document.getElementById('sortSelect').value;
-
-      let filtered = users.filter((u) => {
-        if (!q) return true;
-        return (
-          String(u.displayName || '').toLowerCase().includes(q) ||
-          String(u.email || '').toLowerCase().includes(q) ||
-          String(u.folderName || '').toLowerCase().includes(q)
-        );
-      });
-
-      filtered.sort((a, b) => {
-        if (sortMode === 'pct') return (b.usagePercent || 0) - (a.usagePercent || 0);
-        if (sortMode === 'items') return b.itemCount - a.itemCount;
-        if (sortMode === 'name') return String(a.displayName).localeCompare(String(b.displayName));
-        return b.usedBytes - a.usedBytes;
-      });
-
-      document.getElementById('userCount').textContent = String(filtered.length);
-      const tbody = document.getElementById('usersBody');
-      if (filtered.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:26px;">No matching users or folders.</td></tr>';
-        return;
+      function escHtml(str) {
+        return String(str ?? '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
       }
 
-      tbody.innerHTML = filtered.map((u) => {
-        const badgeCls = u.authType === 'google' ? 'blue' : u.authType === 'api_key' ? 'orange' : 'green';
-        const badgeLabel = u.authType === 'google' ? 'Google' : u.authType === 'api_key' ? 'USER_KEYS' : 'Root';
-        const planLabel = String(u.plan || 'free').toUpperCase();
-        const planBadgeCls = u.plan && u.plan !== 'free' ? 'green' : 'orange';
-        const pct = u.usagePercent !== null ? u.usagePercent : 0;
-        const fillCls = u.isOverQuota || pct >= 95 ? 'danger' : pct >= 80 ? 'warn' : '';
-        const quotaText = u.quotaBytes ? `${fmtBytes(u.usedBytes)} / ${fmtBytes(u.quotaBytes)} (${pct}%)` : `${fmtBytes(u.usedBytes)} / Unlimited`;
-        const reservedNote = u.reservedBytes > 0 ? `<div style="font-size:0.72rem;color:var(--muted);">+${fmtBytes(u.reservedBytes)} in-flight</div>` : '';
-        const walletPill = (u.walletBalanceSen > 0 || u.plan === 'payg')
-          ? ` <span class="badge blue">RM ${(Number(u.walletBalanceSen || 0) / 100).toFixed(2)}</span>`
+      async function apiFetch(path, opts = {}) {
+        const headers = Object.assign({ Accept: 'application/json' }, opts.headers || {});
+        if (adminKey) headers['X-Admin-Key'] = adminKey;
+        if (opts.body && typeof opts.body !== 'string') {
+          headers['Content-Type'] = 'application/json';
+          opts.body = JSON.stringify(opts.body);
+        }
+        const res = await fetch(path, { ...opts, headers, credentials: 'same-origin' });
+        const data = await res.json().catch(() => ({ success: false, error: `HTTP ${res.status}` }));
+        if (res.status === 401 || res.status === 403) {
+          throw Object.assign(new Error(data.error || 'Admin authentication required'), { authError: true });
+        }
+        if (!res.ok || data.success === false) {
+          throw new Error(data.error || `Request failed (${res.status})`);
+        }
+        return data;
+      }
+
+      function setDirty(flag) {
+        configDirty = flag;
+        $('stickySaveBar').classList.toggle('hidden', !(configDirty && activeTab === 'config'));
+      }
+
+      function switchTab(tabName) {
+        activeTab = tabName;
+        document.querySelectorAll('.tab-btn').forEach((btn) => {
+          const on = btn.dataset.tab === tabName;
+          btn.classList.toggle('active', on);
+          btn.setAttribute('aria-selected', on ? 'true' : 'false');
+        });
+        ['overview', 'config', 'users', 'logs'].forEach((t) => {
+          $('tab-' + t).classList.toggle('hidden', t !== tabName);
+        });
+        $('stickySaveBar').classList.toggle('hidden', !(configDirty && activeTab === 'config'));
+      }
+
+      function renderOverview(data) {
+        const srv = data.server || {};
+        const sys = data.system || {};
+        const pq = data.proxyQueue || {};
+        const an = data.analytics || {};
+        const cap = data.capacity || {};
+        const rc = data.runtimeConfig || null;
+
+        // S3 card
+        const s3Badge = $('statS3Badge');
+        if (srv.s3Enabled) {
+          s3Badge.textContent = srv.storageBackend === 's3' ? 'Active (Primary)' : 'Configured';
+          s3Badge.className = 'badge green';
+          $('statS3Val').textContent = srv.s3Bucket || 'S3 Ready';
+          $('statS3Sub').textContent = `${srv.s3Region || 'us-east-1'} · ${srv.s3StreamProxy ? 'VPS Proxy Reads' : 'Direct 302 Reads'}`;
+        } else {
+          s3Badge.textContent = 'Local Disk';
+          s3Badge.className = 'badge muted';
+          $('statS3Val').textContent = 'Disk Mode';
+          $('statS3Sub').textContent = srv.storageDir || 'Local storage directory';
+        }
+
+        // Queue card
+        const pending = (pq.queued || 0) + (pq.active || 0);
+        $('statQueueVal').textContent = `${pending} pending`;
+        $('statQueueSub').textContent = `${pq.completed || 0} done · ${pq.failed || 0} failed · ${pq.concurrency || 1} workers`;
+        const qBadge = $('statQueueBadge');
+        if ((pq.failed || 0) > 0) {
+          qBadge.textContent = `${pq.failed} failed`;
+          qBadge.className = 'badge red';
+        } else if (pending > 0) {
+          qBadge.textContent = `${pq.active || 0} running`;
+          qBadge.className = 'badge accent';
+        } else {
+          qBadge.textContent = 'Idle';
+          qBadge.className = 'badge green';
+        }
+
+        // Storage card
+        $('statStorageVal').textContent = formatBytes(cap.totalUsedBytes || 0);
+        $('statStorageSub').textContent = `${an.totalPhotosCount || 0} photos · ${an.totalVideosCount || 0} videos · ${formatBytes(an.totalTrashBytes || 0)} trash`;
+        const sqlMode = String(sys.sqliteJournalMode || srv.sqliteJournalMode || 'json').toUpperCase();
+        $('statSqliteBadge').textContent = sqlMode === 'JSON' ? 'JSON' : `SQLite ${sqlMode}`;
+        $('statSqliteBadge').className = sqlMode === 'WAL' ? 'badge green' : 'badge amber';
+
+        // Users card
+        const users = cap.users || [];
+        $('statUsersVal').textContent = String(users.length);
+        $('statUsersSub').textContent = `${an.proxyCoveragePct ?? 100}% proxy coverage · ${an.activeShareCount || 0} share links`;
+        $('statNodeBadge').textContent = `${srv.nodeCount || 1} node${(srv.nodeCount || 1) === 1 ? '' : 's'}`;
+
+        // Overrides badge
+        const ovCount = rc ? rc.overrideCount || 0 : 0;
+        $('overrideCountBadge').textContent = ovCount === 0 ? 'All from .env' : `${ovCount} override${ovCount === 1 ? '' : 's'}`;
+        $('overrideCountBadge').className = ovCount > 0 ? 'badge accent' : 'badge muted';
+
+        // System KV list
+        const caps = sys.capabilities || {};
+        const kvRows = [
+          ['Uptime', formatUptime(sys.uptimeSeconds)],
+          ['VPS Memory (RSS / Heap)', `${formatBytes(sys.rssBytes)} / ${formatBytes(sys.heapUsedBytes)}`],
+          ['Node / Platform', `${sys.nodeVersion || '—'} · ${sys.platform || '—'}`],
+          ['SQLite Journal Mode', sqlMode],
+          ['Video Encoder', caps.nvenc ? 'NVENC GPU' : (caps.videoEncoder || 'libx264 (CPU)')],
+          ['HEIC / HDR Support', `${caps.heicSupported ? 'HEIC Yes' : 'HEIC No'} · ${caps.hdrTonemap ? 'HDR ToneMap' : 'SDR'}`],
+        ];
+        $('systemKvList').innerHTML = kvRows
+          .map(([k, v]) => `<div class="kv-row"><span class="kv-key">${escHtml(k)}</span><span class="kv-val">${escHtml(v)}</span></div>`)
+          .join('');
+
+        // Recent media jobs
+        const jobs = pq.recentJobs || [];
+        if (!jobs.length) {
+          $('recentJobsList').innerHTML = '<div class="card-sub">No background media jobs yet.</div>';
+        } else {
+          $('recentJobsList').innerHTML = jobs.slice(0, 8).map((j) => {
+            const cls = j.status === 'failed' ? 'red' : 'green';
+            return `<div class="kv-row">
+              <span class="kv-key">${escHtml(j.fileName || j.masterHash || 'item')}</span>
+              <span class="badge ${cls}">${escHtml(j.status)}${j.durationMs ? ` · ${j.durationMs}ms` : ''}</span>
+            </div>`;
+          }).join('');
+        }
+
+        // Retry hint
+        const retryable = pq.retryableFailedCount || 0;
+        $('retryJobsHint').textContent = retryable > 0
+          ? `${retryable} failed job(s) ready to retry.`
+          : 'No failed jobs currently queued for retry.';
+      }
+
+      function populateConfigForm(rc) {
+        if (!rc || !rc.values) return;
+        const v = rc.values;
+        const s = rc.sources || {};
+
+        $('cfgClientGatewayUrl').value = v.clientGatewayUrl || '';
+        $('cfgClientFallbackUrls').value = Array.isArray(v.clientFallbackGatewayUrls)
+          ? v.clientFallbackGatewayUrls.join('\n')
           : '';
-        const overPill = u.isOverQuota ? ' <span class="badge red">Over Quota</span>' : '';
-        const editBtn = u.authType === 'google'
-          ? `<button class="small primary" onclick="openQuotaModal('${esc(u.id)}')">Manage Quota / Wallet</button>`
-          : '';
-        return `<tr>
-          <td>
-            <div style="font-weight:700;">${esc(u.displayName)} <span class="badge ${badgeCls}">${badgeLabel}</span> <span class="badge ${planBadgeCls}">${esc(planLabel)}</span>${walletPill}${overPill}</div>
-            <div style="font-size:0.78rem;color:var(--muted);">${esc(u.email || 'Node: ' + u.nodeId)}${u.subscriptionExpiresAt ? ' · Exp: ' + new Date(u.subscriptionExpiresAt).toLocaleDateString() : ''}</div>
-          </td>
-          <td><code>${esc(u.folderName)}</code></td>
-          <td>${u.itemCount.toLocaleString()} <span style="color:var(--muted);">· ${u.albumCount || 0} alb</span></td>
-          <td>${fmtBytes(u.mastersBytes)} <span style="color:var(--muted);">· ${fmtBytes(u.proxiesBytes)} · ${fmtBytes(u.trashBytes || 0)}</span></td>
-          <td><span class="badge ${(u.proxyCoveragePct ?? 100) >= 90 ? 'green' : 'orange'}">${u.proxyCoveragePct ?? 100}%</span></td>
-          <td style="min-width:170px;">
-            <div>${quotaText}</div>
-            ${u.quotaBytes ? `<div class="progress-track"><div class="progress-fill ${fillCls}" style="width:${Math.min(100, pct)}%"></div></div>` : ''}
-            ${reservedNote}
-          </td>
-          <td>
-            <div style="display:flex;gap:5px;flex-wrap:wrap;">
-              ${editBtn}
-              <button class="small" onclick="rescanFolder('${esc(u.folderKey)}')">Rescan</button>
-              <button class="small" onclick="triggerBackfill('${esc(u.folderKey)}')">Proxies</button>
+        $('cfgS3Endpoint').value = v.s3Endpoint || '';
+        $('cfgS3Region').value = v.s3Region || 'us-east-1';
+        $('cfgS3Bucket').value = v.s3Bucket || '';
+        $('cfgS3ConfirmVerifyMode').value = v.s3ConfirmVerifyMode === 'stream' ? 'stream' : 'head';
+        $('cfgS3ForcePathStyle').checked = Boolean(v.s3ForcePathStyle);
+        $('cfgS3StreamProxy').checked = Boolean(v.s3StreamProxy);
+        $('cfgS3AccessKeyId').value = '';
+        $('cfgS3SecretAccessKey').value = '';
+        $('s3AccessKeyStatus').textContent = v.hasAccessKey
+          ? `Current key: ${v.accessKeyPreview || 'configured'}`
+          : 'Current key: not set';
+        $('s3SecretStatusBadge').textContent = v.hasSecretKey ? 'Configured (Hidden)' : 'Not Set';
+        $('s3SecretStatusBadge').className = v.hasSecretKey ? 'badge green' : 'badge muted';
+
+        $('cfgDefaultQuotaGb').value = v.defaultUserQuotaBytes > 0
+          ? Math.round((v.defaultUserQuotaBytes / (1024 * 1024 * 1024)) * 100) / 100
+          : 0;
+        $('cfgMaxUploadMb').value = Math.round((v.maxUploadBytes || 0) / (1024 * 1024));
+        $('cfgTranscodeConcurrency').value = v.transcodeConcurrency || 1;
+
+        document.querySelectorAll('[data-source-for]').forEach((badge) => {
+          const key = badge.getAttribute('data-source-for');
+          const isOverride = s[key] === 'override';
+          badge.textContent = isOverride ? 'Dashboard Override' : 'From .env';
+          badge.className = isOverride ? 'badge accent' : 'badge muted';
+        });
+
+        setDirty(false);
+      }
+
+      function collectConfigDraft() {
+        const quotaGb = Number($('cfgDefaultQuotaGb').value);
+        const maxMb = Number($('cfgMaxUploadMb').value);
+        const conc = Number($('cfgTranscodeConcurrency').value);
+        const patch = {
+          clientGatewayUrl: $('cfgClientGatewayUrl').value.trim(),
+          clientFallbackGatewayUrls: $('cfgClientFallbackUrls').value
+            .split(/[\n,]+/)
+            .map((x) => x.trim())
+            .filter(Boolean),
+          s3Endpoint: $('cfgS3Endpoint').value.trim(),
+          s3Region: $('cfgS3Region').value.trim() || 'us-east-1',
+          s3Bucket: $('cfgS3Bucket').value.trim(),
+          s3ConfirmVerifyMode: $('cfgS3ConfirmVerifyMode').value,
+          s3ForcePathStyle: $('cfgS3ForcePathStyle').checked,
+          s3StreamProxy: $('cfgS3StreamProxy').checked,
+          defaultUserQuotaBytes: Number.isFinite(quotaGb) && quotaGb > 0
+            ? Math.round(quotaGb * 1024 * 1024 * 1024)
+            : 0,
+          maxUploadBytes: Number.isFinite(maxMb) && maxMb >= 10
+            ? Math.round(maxMb * 1024 * 1024)
+            : 10 * 1024 * 1024,
+          transcodeConcurrency: Number.isFinite(conc) ? Math.min(8, Math.max(1, Math.floor(conc))) : 1,
+        };
+        const ak = $('cfgS3AccessKeyId').value.trim();
+        const sk = $('cfgS3SecretAccessKey').value.trim();
+        if (ak) patch.s3AccessKeyId = ak;
+        if (sk) patch.s3SecretAccessKey = sk;
+        return patch;
+      }
+
+      function renderUsersTable() {
+        const tbody = $('usersTableBody');
+        const users = (overviewData && overviewData.capacity && overviewData.capacity.users) || [];
+        const q = ($('userSearchInput').value || '').trim().toLowerCase();
+        const filtered = q
+          ? users.filter((u) =>
+              String(u.email || '').toLowerCase().includes(q) ||
+              String(u.name || '').toLowerCase().includes(q) ||
+              String(u.folderKey || '').toLowerCase().includes(q)
+            )
+          : users;
+
+        if (!filtered.length) {
+          tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; color:var(--muted);">No matching users found.</td></tr>';
+          return;
+        }
+
+        tbody.innerHTML = filtered.map((u) => {
+          const used = Number(u.usedBytes) || 0;
+          const quota = Number(u.quotaBytes) || 0;
+          const pct = quota > 0 ? Math.min(100, Math.round((used / quota) * 100)) : 0;
+          const barClass = pct >= 90 ? 'danger' : pct >= 75 ? 'warn' : '';
+          const quotaGbVal = quota > 0 ? Math.round((quota / (1000 * 1000 * 1000)) * 10) / 10 : 0;
+          const targetId = encodeURIComponent(u.id || u.email || u.folderKey || '');
+          const plan = u.plan || 'free';
+          return `<tr>
+            <td>
+              <div style="font-weight:700;">${escHtml(u.email || u.name || u.id || 'User')}</div>
+              <div class="card-sub">${escHtml(u.name || '')}</div>
+            </td>
+            <td><code>${escHtml(u.folderKey || '/')}</code></td>
+            <td>
+              <div style="font-weight:700;">${formatBytes(used)} ${quota > 0 ? `/ ${formatBytes(quota)}` : '(Unlimited)'}</div>
+              ${quota > 0 ? `<div class="bar-track"><div class="bar-fill ${barClass}" style="width:${pct}%"></div></div>` : ''}
+            </td>
+            <td>${u.itemCount || 0}</td>
+            <td>
+              <div class="quota-edit-cell">
+                <input type="number" min="0" step="1" value="${quotaGbVal}" data-quota-gb="${targetId}" title="0 = unlimited" />
+                <select data-quota-plan="${targetId}">
+                  <option value="free" ${plan === 'free' ? 'selected' : ''}>Free</option>
+                  <option value="plus" ${plan === 'plus' ? 'selected' : ''}>Plus</option>
+                  <option value="pro" ${plan === 'pro' ? 'selected' : ''}>Pro</option>
+                  <option value="ultra" ${plan === 'ultra' ? 'selected' : ''}>Ultra</option>
+                  <option value="payg" ${plan === 'payg' ? 'selected' : ''}>PAYG</option>
+                  <option value="unlimited" ${plan === 'unlimited' ? 'selected' : ''}>Unlimited</option>
+                </select>
+                <button type="button" class="primary small" data-save-quota="${targetId}" data-email="${escHtml(u.email || '')}">Save</button>
+              </div>
+            </td>
+          </tr>`;
+        }).join('');
+      }
+
+      function renderLogs(data) {
+        const logs = data.recentErrorLogs || [];
+        $('logCountBadge').textContent = `${logs.length} entr${logs.length === 1 ? 'y' : 'ies'}`;
+        if (!logs.length) {
+          $('errorLogsList').innerHTML = '<div class="card-sub">No recent errors or warnings recorded since startup.</div>';
+          return;
+        }
+        $('errorLogsList').innerHTML = logs.map((entry) => {
+          const isWarn = entry.level === 'warn';
+          const extra = { ...entry };
+          delete extra.ts;
+          delete extra.level;
+          delete extra.msg;
+          const extraStr = Object.keys(extra).length ? ' ' + JSON.stringify(extra) : '';
+          return `<div class="log-item ${isWarn ? 'warn' : ''}">
+            <div class="log-meta">
+              <span class="badge ${isWarn ? 'amber' : 'red'}">${escHtml((entry.level || 'error').toUpperCase())}</span>
+              <span>${escHtml(entry.ts || '')}</span>
             </div>
-          </td>
-        </tr>`;
-      }).join('');
-    }
-
-    function renderBillingOrdersTable(billing) {
-      const orders = (billing && billing.orders) || [];
-      document.getElementById('billingOrderCount').textContent = String(orders.length);
-      document.getElementById('billingProviderLabel').textContent =
-        `Provider: ${billing.provider || 'manual'} · Currency: ${billing.currency || 'USD'} · Approve pending requests to raise user quotas immediately.`;
-      const tbody = document.getElementById('billingOrdersBody');
-      if (!orders.length) {
-        tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:26px;">No subscription orders yet.</td></tr>';
-        return;
+            <div>${escHtml(entry.msg || '')}${escHtml(extraStr)}</div>
+          </div>`;
+        }).join('');
       }
-      tbody.innerHTML = orders.map((o) => {
-        const statusCls = o.status === 'paid' ? 'green' : o.status === 'rejected' ? 'red' : 'orange';
-        const amountStr = o.amountCents > 0 ? `${esc(o.currency || 'USD')} ${(o.amountCents / 100).toFixed(2)}` : 'Free';
-        const isPending = o.status === 'pending_payment' || o.status === 'pending';
-        const actions = isPending
-          ? `<div style="display:flex;gap:5px;">
-               <button class="small primary" onclick="approveBillingOrder('${esc(o.orderId)}')">Approve</button>
-               <button class="small danger" onclick="rejectBillingOrder('${esc(o.orderId)}')">Reject</button>
-             </div>`
-          : `<span style="font-size:0.75rem;color:var(--muted);">${esc(o.note || o.status)}</span>`;
-        return `<tr>
-          <td><code>${esc(o.orderId)}</code></td>
-          <td><div>${esc(o.userEmail || o.userSub || '—')}</div><div style="font-size:0.74rem;color:var(--muted);">${esc(o.provider)}</div></td>
-          <td><strong>${esc(o.planName || o.planId)}</strong> (${esc(o.interval)})<div style="font-size:0.74rem;color:var(--muted);">${fmtBytes(o.quotaBytes)}</div></td>
-          <td>${amountStr}</td>
-          <td><span class="badge ${statusCls}">${esc(o.status)}</span></td>
-          <td>${o.createdAt ? new Date(o.createdAt).toLocaleString() : '—'}</td>
-          <td>${actions}</td>
-        </tr>`;
-      }).join('');
-    }
 
-    async function approveBillingOrder(orderId) {
-      if (!confirm(`Approve order ${orderId} and immediately upgrade this user's storage quota?`)) return;
-      const res = await fetch(`/api/admin/billing/orders/${encodeURIComponent(orderId)}/approve`, {
-        method: 'POST',
-        headers: getHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({}),
-      });
-      const out = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        alert(out.error || 'Failed to approve order');
-        return;
-      }
-      await loadOverview();
-    }
-
-    async function rejectBillingOrder(orderId) {
-      if (!confirm(`Reject order ${orderId}?`)) return;
-      const res = await fetch(`/api/admin/billing/orders/${encodeURIComponent(orderId)}/reject`, {
-        method: 'POST',
-        headers: getHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({}),
-      });
-      const out = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        alert(out.error || 'Failed to reject order');
-        return;
-      }
-      await loadOverview();
-    }
-
-    let quotaModalTargetUser = null;
-
-    function openQuotaModal(userId) {
-      const users = (lastData && lastData.capacity && lastData.capacity.users) || [];
-      const u = users.find((x) => x.id === userId);
-      if (!u) return;
-      quotaModalTargetUser = u;
-      const walletStr = `RM ${(Number(u.walletBalanceSen || 0) / 100).toFixed(2)}`;
-      document.getElementById('quotaModalUserLabel').textContent = `${u.displayName} (${u.email || u.folderName}) · ${fmtBytes(u.usedBytes)} used · Wallet: ${walletStr}`;
-      document.getElementById('quotaModalPlan').value = u.plan || 'free';
-      document.getElementById('quotaModalWalletDeltaInput').value = '';
-      if (u.plan === 'payg') {
-        document.getElementById('quotaModalMode').value = 'payg';
-        document.getElementById('quotaModalGbInput').value = '';
-      } else if (!u.quotaBytes) {
-        document.getElementById('quotaModalMode').value = 'unlimited';
-        document.getElementById('quotaModalGbInput').value = '';
-      } else {
-        document.getElementById('quotaModalMode').value = 'custom_gb';
-        document.getElementById('quotaModalGbInput').value = String(Math.max(1, Math.round(u.quotaBytes / (1024 * 1024 * 1024))));
-      }
-      document.getElementById('quotaModalExpiryInput').value = u.subscriptionExpiresAt ? String(u.subscriptionExpiresAt).slice(0, 10) : '';
-      onQuotaModeChange();
-      document.getElementById('quotaModal').classList.remove('hidden');
-    }
-
-    function closeQuotaModal() {
-      quotaModalTargetUser = null;
-      document.getElementById('quotaModal').classList.add('hidden');
-    }
-
-    function onQuotaModeChange() {
-      const mode = document.getElementById('quotaModalMode').value;
-      document.getElementById('quotaModalGbWrap').style.opacity = mode === 'custom_gb' ? '1' : '0.45';
-      document.getElementById('quotaModalGbInput').disabled = mode !== 'custom_gb';
-    }
-
-    function applyQuotaPreset(preset) {
-      if (preset === 'default') {
-        document.getElementById('quotaModalPlan').value = 'free';
-        document.getElementById('quotaModalMode').value = 'default';
-      } else if (preset === 'plus') {
-        document.getElementById('quotaModalPlan').value = 'plus';
-        document.getElementById('quotaModalMode').value = 'custom_gb';
-        document.getElementById('quotaModalGbInput').value = '200';
-      } else if (preset === 'pro') {
-        document.getElementById('quotaModalPlan').value = 'pro';
-        document.getElementById('quotaModalMode').value = 'custom_gb';
-        document.getElementById('quotaModalGbInput').value = '600';
-      } else if (preset === 'ultra') {
-        document.getElementById('quotaModalPlan').value = 'ultra';
-        document.getElementById('quotaModalMode').value = 'custom_gb';
-        document.getElementById('quotaModalGbInput').value = '2048';
-      } else if (preset === 'payg') {
-        document.getElementById('quotaModalPlan').value = 'payg';
-        document.getElementById('quotaModalMode').value = 'payg';
-      } else if (preset === 'unlimited') {
-        document.getElementById('quotaModalPlan').value = 'custom';
-        document.getElementById('quotaModalMode').value = 'unlimited';
-      }
-      onQuotaModeChange();
-    }
-
-    async function saveUserQuotaModal() {
-      if (!quotaModalTargetUser) return;
-      const mode = document.getElementById('quotaModalMode').value;
-      const plan = document.getElementById('quotaModalPlan').value;
-      const expiryRaw = document.getElementById('quotaModalExpiryInput').value;
-      const walletDeltaRm = Number(document.getElementById('quotaModalWalletDeltaInput').value || 0);
-      const payload = {
-        plan,
-        subscriptionExpiresAt: expiryRaw ? new Date(expiryRaw + 'T23:59:59Z').toISOString() : null,
-      };
-      if (Number.isFinite(walletDeltaRm) && walletDeltaRm !== 0) {
-        payload.walletCreditDeltaSen = Math.round(walletDeltaRm * 100);
-      }
-      if (mode === 'default') {
-        payload.resetToDefault = true;
-      } else if (mode === 'unlimited') {
-        payload.unlimited = true;
-      } else if (mode === 'payg') {
-        payload.plan = 'payg';
-      } else {
-        const gb = Number(document.getElementById('quotaModalGbInput').value);
-        if (!Number.isFinite(gb) || gb <= 0) {
-          alert('Please enter a positive number of GB.');
-          return;
+      async function loadOverview() {
+        try {
+          const data = await apiFetch('/api/admin/overview');
+          overviewData = data;
+          $('loginView').classList.add('hidden');
+          $('appView').classList.remove('hidden');
+          renderOverview(data);
+          if (!configDirty) populateConfigForm(data.runtimeConfig);
+          renderUsersTable();
+          renderLogs(data);
+        } catch (err) {
+          if (err && err.authError) {
+            $('appView').classList.add('hidden');
+            $('loginView').classList.remove('hidden');
+            if (adminKey) {
+              $('loginError').textContent = err.message || 'Invalid Admin Key';
+              $('loginError').classList.remove('hidden');
+            }
+          } else {
+            showToast(err.message || 'Failed to load admin overview', 'error');
+          }
         }
-        payload.quotaBytes = Math.round(gb * 1024 * 1024 * 1024);
       }
 
-      const btn = document.getElementById('quotaModalSaveBtn');
-      btn.disabled = true;
-      btn.textContent = 'Saving…';
-      try {
-        const res = await fetch(`/api/admin/users/${encodeURIComponent(quotaModalTargetUser.id)}/quota`, {
-          method: 'PATCH',
-          headers: getHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify(payload),
-        });
-        const out = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          alert(out.error || 'Failed to update quota');
-          return;
+      async function runS3Test(outEl, useDraft) {
+        outEl.textContent = 'Testing S3 bucket connectivity…';
+        try {
+          const body = useDraft ? collectConfigDraft() : {};
+          const res = await apiFetch('/api/admin/test-s3', { method: 'POST', body });
+          const r = res.result || {};
+          if (r.ok) {
+            outEl.innerHTML = `<span class="badge green">Connected (${r.latencyMs} ms)</span> ${escHtml(r.bucket || '')}`;
+            showToast(`S3 connected in ${r.latencyMs} ms`, 'success');
+          } else {
+            outEl.innerHTML = `<span class="badge red">Failed</span> ${escHtml(r.error || 'Unknown S3 error')}`;
+            showToast(r.error || 'S3 connection failed', 'error');
+          }
+        } catch (err) {
+          outEl.innerHTML = `<span class="badge red">Error</span> ${escHtml(err.message)}`;
+          showToast(err.message, 'error');
         }
-        closeQuotaModal();
+      }
+
+      // Wire events
+      $('loginForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        $('loginError').classList.add('hidden');
+        adminKey = $('adminKeyInput').value.trim();
+        sessionStorage.setItem(STORAGE_KEY, adminKey);
         await loadOverview();
-      } finally {
-        btn.disabled = false;
-        btn.textContent = 'Save Changes';
-      }
-    }
-
-    function renderSharesTable(shares) {
-      const tbody = document.getElementById('sharesBody');
-      if (!shares.length) {
-        tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:26px;">No active public share links.</td></tr>';
-        return;
-      }
-      tbody.innerHTML = shares.map((s) => `<tr>
-        <td>
-          <div style="font-weight:700;">${esc(s.title)}</div>
-          <a href="/s/${encodeURIComponent(s.token)}" target="_blank" style="color:var(--blue);font-size:0.78rem;">/s/${esc(s.token.slice(0, 14))}…</a>
-        </td>
-        <td><code>${esc(s.folderName || '/')}</code><div style="font-size:0.76rem;color:var(--muted);">${esc(s.ownerName || s.ownerEmail || '')}</div></td>
-        <td>${s.itemCount}</td>
-        <td>${s.viewCount || 0}${s.maxViews ? ' / ' + s.maxViews : ''}</td>
-        <td>
-          ${s.hasPasscode ? '<span class="badge purple">Passcode</span> ' : ''}
-          <span class="badge ${s.allowDownload === false ? 'orange' : 'green'}">${s.allowDownload === false ? 'View Only' : 'Download OK'}</span>
-        </td>
-        <td>${new Date(s.expiresAt).toLocaleString()}</td>
-        <td><button class="small danger" onclick="revokeShareAdmin('${esc(s.token)}')">Revoke</button></td>
-      </tr>`).join('');
-    }
-
-    function renderJobsTables(chunked, jobs) {
-      const cBody = document.getElementById('chunkedBody');
-      if (!chunked.length) {
-        cBody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:20px;">No active chunked uploads right now.</td></tr>';
-      } else {
-        cBody.innerHTML = chunked.map((u) => `<tr>
-          <td><strong>${esc(u.fileName)}</strong><div style="font-size:0.75rem;color:var(--muted);">${fmtBytes(u.fileSize)}</div></td>
-          <td><code>${esc(u.folderName)}</code></td>
-          <td>${u.uploadedCount} / ${u.totalChunks}</td>
-          <td style="min-width:140px;">
-            <div>${u.progressPct}% (${fmtBytes(u.receivedBytes)})</div>
-            <div class="progress-track"><div class="progress-fill" style="width:${u.progressPct}%"></div></div>
-          </td>
-          <td>${new Date(u.updatedAt).toLocaleTimeString()}</td>
-          <td><button class="small danger" onclick="abortChunkedAdmin('${esc(u.uploadId)}')">Clean</button></td>
-        </tr>`).join('');
-      }
-
-      const jBody = document.getElementById('jobsBody');
-      if (!jobs.length) {
-        jBody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:20px;">No background proxy jobs recorded since server start.</td></tr>';
-      } else {
-        jBody.innerHTML = jobs.map((j) => `<tr>
-          <td><span class="badge ${j.status === 'completed' ? 'green' : 'red'}">${esc(j.status)}</span></td>
-          <td>${esc(j.fileName)}${j.error ? `<div style="color:var(--red);font-size:0.75rem;">${esc(j.error)}</div>` : ''}</td>
-          <td><code>${esc(j.folderName)}</code></td>
-          <td><span class="badge blue">${esc(j.source)}</span></td>
-          <td>${j.durationMs} ms</td>
-          <td>${new Date(j.finishedAt).toLocaleTimeString()}</td>
-        </tr>`).join('');
-      }
-    }
-
-    async function editUserQuota(sub, label, currentBytes) {
-      const currentGb = currentBytes ? (currentBytes / 1e9).toFixed(1) : '0';
-      const input = window.prompt(`Set storage quota (in GB) for ${label}.\nEnter 0 for default / unlimited:`, currentGb);
-      if (input === null) return;
-      const gb = Number(input);
-      if (!Number.isFinite(gb) || gb < 0) {
-        alert('Please enter a non-negative number of GB.');
-        return;
-      }
-      const res = await fetch('/api/admin/user-quota', {
-        method: 'POST',
-        headers: getHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ sub, quotaGb: gb }),
       });
-      if (!res.ok) {
-        const out = await res.json().catch(() => ({}));
-        alert(out.error || 'Failed to update quota');
-        return;
-      }
-      await loadOverview();
-    }
 
-    async function rescanFolder(folderKey) {
-      const res = await fetch('/api/admin/rescan', {
-        method: 'POST',
-        headers: getHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify(folderKey ? { folderKey } : {}),
+      $('logoutBtn').addEventListener('click', () => {
+        adminKey = '';
+        sessionStorage.removeItem(STORAGE_KEY);
+        $('adminKeyInput').value = '';
+        $('appView').classList.add('hidden');
+        $('loginView').classList.remove('hidden');
       });
-      if (!res.ok) {
-        const out = await res.json().catch(() => ({}));
-        alert(out.error || 'Rescan failed');
-        return;
-      }
-      await loadOverview();
-    }
 
-    async function triggerBackfill(folderKey) {
-      const res = await fetch('/api/admin/generate-missing-proxies', {
-        method: 'POST',
-        headers: getHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify(folderKey ? { folderKey } : {}),
+      $('refreshBtn').addEventListener('click', () => loadOverview());
+
+      document.querySelectorAll('.tab-btn').forEach((btn) => {
+        btn.addEventListener('click', () => switchTab(btn.dataset.tab));
       });
-      const out = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        alert(out.error || 'Proxy backfill failed');
-        return;
-      }
-      alert(`Queued ${out.queuedCount || 0} item(s) for background proxy & visual analysis.`);
-      await loadOverview();
-    }
 
-    async function triggerHeicMigration(folderKey) {
-      const res = await fetch('/api/admin/migrate-heic-proxies', {
-        method: 'POST',
-        headers: getHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ ...(folderKey ? { folderKey } : {}), warmThumbs: true }),
-      });
-      const out = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        alert(out.error || 'HEIC migration failed');
-        return;
-      }
-      alert(
-        `Queued ${out.queuedCount || 0} item(s) (${out.heicQueued || 0} legacy HEIC proxies + ${out.thumbWarmQueued || 0} SSD thumbnails).`
-      );
-      await loadOverview();
-    }
+      // Mark config dirty on any input change
+      $('tab-config').addEventListener('input', () => setDirty(true));
+      $('tab-config').addEventListener('change', () => setDirty(true));
 
-    async function triggerHygieneCleanup() {
-      const res = await fetch('/api/admin/cleanup-hygiene', {
-        method: 'POST',
-        headers: getHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({}),
-      });
-      const out = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        alert(out.error || 'Storage hygiene failed');
-        return;
-      }
-      alert(
-        `Hygiene complete across ${out.scannedFolders || 0} folder(s):\n` +
-        `• Removed ${out.removedTempFiles || 0} stale temp file(s)\n` +
-        `• Removed ${out.removedOrphanThumbs || 0} orphan thumbnail(s)\n` +
-        `• Cleaned ${out.expiredChunkSessions || 0} expired chunk upload(s)\n` +
-        `• Freed ${fmtBytes(out.freedBytes || 0)}`
-      );
-      await loadOverview();
-    }
-
-    async function triggerMetadataBackup() {
-      const btn = document.getElementById('backupMetadataBtn');
-      if (btn) { btn.disabled = true; btn.textContent = 'Backing up…'; }
-      try {
-        const res = await fetch('/api/admin/backups/run', {
-          method: 'POST',
-          headers: getHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({}),
-        });
-        const out = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          alert(out.error || 'Metadata backup failed');
-          return;
+      $('discardConfigBtn').addEventListener('click', () => {
+        if (overviewData && overviewData.runtimeConfig) {
+          populateConfigForm(overviewData.runtimeConfig);
         }
-        alert(
-          `Metadata snapshot saved to /storage/.photohub-backups/${out.snapshotName}\n` +
-          `• Files backed up: ${out.fileCount || 0} (${fmtBytes(out.totalBytes || 0)})\n` +
-          `• Retention: last ${out.keepCount || 14} snapshot(s)`
-        );
-      } finally {
-        if (btn) { btn.disabled = false; btn.textContent = 'Backup Metadata'; }
-      }
-    }
+      });
 
-    async function downloadMetadataBackupZip() {
-      const btn = document.getElementById('downloadBackupBtn');
-      if (btn) { btn.disabled = true; btn.textContent = 'Preparing ZIP…'; }
-      try {
-        const res = await fetch('/api/admin/backups/download', {
-          method: 'GET',
-          headers: getHeaders(),
-        });
-        if (!res.ok) {
-          const out = await res.json().catch(() => ({}));
-          alert(out.error || 'Could not download backup ZIP');
-          return;
+      $('saveConfigBtn').addEventListener('click', async () => {
+        const btn = $('saveConfigBtn');
+        btn.disabled = true;
+        try {
+          const patch = collectConfigDraft();
+          const res = await apiFetch('/api/admin/config', { method: 'PATCH', body: patch });
+          if (overviewData) overviewData.runtimeConfig = res.config;
+          populateConfigForm(res.config);
+          showToast('Configuration saved & applied live!', 'success');
+          await loadOverview();
+        } catch (err) {
+          showToast(err.message || 'Could not save config', 'error');
+        } finally {
+          btn.disabled = false;
         }
-        const blob = await res.blob();
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `photohub-metadata-backup-${new Date().toISOString().slice(0, 10)}.zip`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 4000);
-      } finally {
-        if (btn) { btn.disabled = false; btn.textContent = 'Download Backup (.zip)'; }
-      }
-    }
-
-    async function revokeShareAdmin(token) {
-      if (!confirm('Revoke this public share link immediately?')) return;
-      const res = await fetch(`/api/admin/shares/${encodeURIComponent(token)}`, {
-        method: 'DELETE',
-        headers: getHeaders(),
       });
-      if (!res.ok) {
-        const out = await res.json().catch(() => ({}));
-        alert(out.error || 'Could not revoke share');
-        return;
-      }
-      await loadOverview();
-    }
 
-    async function abortChunkedAdmin(uploadId) {
-      const res = await fetch(`/api/admin/chunked-uploads/${encodeURIComponent(uploadId)}`, {
-        method: 'DELETE',
-        headers: getHeaders(),
+      const RESET_GROUPS = {
+        gateway: ['clientGatewayUrl', 'clientFallbackGatewayUrls'],
+        s3: ['s3Endpoint', 's3Region', 's3Bucket', 's3ForcePathStyle', 's3StreamProxy', 's3ConfirmVerifyMode', 's3AccessKeyId', 's3SecretAccessKey'],
+        quotas: ['defaultUserQuotaBytes', 'maxUploadBytes', 'transcodeConcurrency'],
+      };
+
+      document.querySelectorAll('[data-reset-group]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const group = btn.getAttribute('data-reset-group');
+          const keys = RESET_GROUPS[group] || [];
+          try {
+            const res = await apiFetch('/api/admin/config/reset', { method: 'POST', body: { keys } });
+            populateConfigForm(res.config);
+            showToast('Reverted section to .env defaults', 'success');
+            await loadOverview();
+          } catch (err) {
+            showToast(err.message, 'error');
+          }
+        });
       });
-      if (!res.ok) {
-        const out = await res.json().catch(() => ({}));
-        alert(out.error || 'Could not clean upload');
-        return;
+
+      $('resetAllConfigBtn').addEventListener('click', async () => {
+        if (!confirm('Reset all dashboard overrides and revert cleanly to .env defaults?')) return;
+        try {
+          const res = await apiFetch('/api/admin/config/reset', { method: 'POST', body: {} });
+          populateConfigForm(res.config);
+          showToast('All overrides cleared — reverted to .env', 'success');
+          await loadOverview();
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      });
+
+      $('overviewTestS3Btn').addEventListener('click', () => runS3Test($('overviewS3TestOut'), false));
+      $('configTestS3Btn').addEventListener('click', () => runS3Test($('configS3TestOut'), true));
+
+      $('userSearchInput').addEventListener('input', () => renderUsersTable());
+
+      $('usersTableBody').addEventListener('click', async (e) => {
+        const btn = e.target.closest('[data-save-quota]');
+        if (!btn) return;
+        const id = btn.getAttribute('data-save-quota');
+        const email = btn.getAttribute('data-email') || '';
+        const gbInput = document.querySelector(`[data-quota-gb="${id}"]`);
+        const planSelect = document.querySelector(`[data-quota-plan="${id}"]`);
+        const gb = Number(gbInput ? gbInput.value : 0);
+        const plan = planSelect ? planSelect.value : 'free';
+        btn.disabled = true;
+        try {
+          await apiFetch(`/api/admin/users/${id}/quota`, {
+            method: 'PATCH',
+            body: {
+              email: email || undefined,
+              plan,
+              unlimited: gb <= 0 || plan === 'unlimited',
+              quotaGb: gb > 0 ? gb : undefined,
+            },
+          });
+          showToast('User quota updated immediately', 'success');
+          await loadOverview();
+        } catch (err) {
+          showToast(err.message || 'Quota update failed', 'error');
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      $('retryFailedJobsBtn').addEventListener('click', async () => {
+        try {
+          const res = await apiFetch('/api/admin/retry-failed-jobs', { method: 'POST', body: {} });
+          showToast(`Re-queued ${res.requeuedCount || 0} failed media job(s)`, 'success');
+          await loadOverview();
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      });
+
+      $('genProxiesBtn').addEventListener('click', async () => {
+        try {
+          const res = await apiFetch('/api/admin/generate-missing-proxies', { method: 'POST', body: {} });
+          showToast(`Queued ${res.queuedCount || 0} missing proxy job(s)`, 'success');
+          await loadOverview();
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      });
+
+      async function triggerHeicMigration() {
+        try {
+          const res = await apiFetch('/api/admin/migrate-heic-proxies', { method: 'POST', body: {} });
+          showToast(`Queued ${res.queuedCount || 0} HEIC migration job(s)`, 'success');
+          await loadOverview();
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
       }
-      await loadOverview();
-    }
 
-    function exportUsersCsv() {
-      if (!lastData || !lastData.capacity) return;
-      const rows = [
-        ['DisplayName', 'Email', 'AuthType', 'Folder', 'Items', 'Albums', 'OriginalsBytes', 'ProxiesBytes', 'TrashBytes', 'UsedBytes', 'QuotaBytes', 'ProxyCoveragePct'],
-      ];
-      for (const u of lastData.capacity.users || []) {
-        rows.push([
-          u.displayName,
-          u.email || '',
-          u.authType,
-          u.folderName,
-          u.itemCount,
-          u.albumCount || 0,
-          u.mastersBytes,
-          u.proxiesBytes,
-          u.trashBytes || 0,
-          u.usedBytes,
-          u.quotaBytes || 'Unlimited',
-          u.proxyCoveragePct ?? 100,
-        ]);
+      async function triggerHygieneCleanup() {
+        try {
+          await apiFetch('/api/admin/cleanup-hygiene', { method: 'POST', body: {} });
+          showToast('Storage hygiene completed', 'success');
+          await loadOverview();
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
       }
-      const csv = rows.map((r) => r.map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',')).join('\n');
-      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `photohub-storage-report-${new Date().toISOString().slice(0, 10)}.csv`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 4000);
-    }
 
-    document.getElementById('loginForm').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const val = document.getElementById('adminKeyInput').value.trim();
-      if (!val) return;
-      sessionStorage.setItem(STORAGE_KEY, val);
-      await loadOverview();
-      if (!sessionStorage.getItem(STORAGE_KEY)) {
-        document.getElementById('loginError').textContent = 'Invalid ADMIN_KEY.';
-        document.getElementById('loginError').classList.remove('hidden');
-      }
-    });
+      $('heicMigrateBtn').addEventListener('click', triggerHeicMigration);
+      $('hygieneBtn').addEventListener('click', triggerHygieneCleanup);
 
-    document.querySelectorAll('.tab-btn').forEach((btn) => {
-      btn.addEventListener('click', () => switchAdminTab(btn.dataset.tab));
-    });
+      $('runBackupBtn').addEventListener('click', async () => {
+        try {
+          await apiFetch('/api/admin/backups/run', { method: 'POST', body: {} });
+          showToast('Metadata backup snapshot created', 'success');
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      });
 
-    document.getElementById('refreshBtn').addEventListener('click', loadOverview);
-    document.getElementById('rescanAllBtn').addEventListener('click', () => rescanFolder(null));
-    document.getElementById('cleanupHygieneBtn').addEventListener('click', triggerHygieneCleanup);
-    document.getElementById('backupMetadataBtn').addEventListener('click', triggerMetadataBackup);
-    document.getElementById('downloadBackupBtn').addEventListener('click', downloadMetadataBackupZip);
-    document.getElementById('genProxiesAllBtn').addEventListener('click', () => triggerBackfill(null));
-    document.getElementById('exportCsvBtn').addEventListener('click', exportUsersCsv);
-    document.getElementById('logoutBtn').addEventListener('click', () => {
-      sessionStorage.removeItem(STORAGE_KEY);
-      showLogin('');
-    });
-    document.getElementById('searchInput').addEventListener('input', () => {
-      if (lastData) renderUsersTable(lastData.capacity.users || []);
-    });
-    document.getElementById('sortSelect').addEventListener('change', () => {
-      if (lastData) renderUsersTable(lastData.capacity.users || []);
-    });
+      $('dlBackupBtn').addEventListener('click', async () => {
+        try {
+          const res = await fetch('/api/admin/backups/download', {
+            headers: adminKey ? { 'X-Admin-Key': adminKey } : {},
+            credentials: 'same-origin',
+          });
+          if (!res.ok) throw new Error(`Backup download failed (${res.status})`);
+          const blob = await res.blob();
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = 'photohub-metadata-backup.zip';
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 5000);
+          showToast('Downloading backup zip…', 'success');
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      });
 
-    loadOverview();
+      // Boot
+      loadOverview();
+    })();
   </script>
 </body>
 </html>

@@ -1129,9 +1129,87 @@ async function abortMultipartUpload({
   };
 }
 
+let s3RuntimeGeneration = 1;
+
+function resetS3RuntimeState() {
+  s3RuntimeGeneration += 1;
+  return s3RuntimeGeneration;
+}
+
+/**
+ * Runs a live HeadBucket request against the provided (active or unsaved draft) S3 config
+ * and returns latency in ms or the exact S3 error message.
+ */
+async function testS3Connection(s3Config, { timeoutMs = 10000 } = {}) {
+  if (!isS3Configured(s3Config)) {
+    return {
+      ok: false,
+      status: 0,
+      latencyMs: 0,
+      endpoint: (s3Config && s3Config.endpoint) || '',
+      bucket: (s3Config && s3Config.bucket) || '',
+      region: (s3Config && s3Config.region) || 'us-east-1',
+      error: 'S3 is not configured (bucket, accessKeyId, and secretAccessKey are required).',
+    };
+  }
+
+  const startedAt = Date.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await signedS3Fetch({
+      s3Config,
+      method: 'HEAD',
+      objectKey: '',
+      signal: controller.signal,
+    });
+    const latencyMs = Date.now() - startedAt;
+    if (res.ok) {
+      return {
+        ok: true,
+        status: res.status,
+        latencyMs,
+        endpoint: s3Config.endpoint || `https://s3.${s3Config.region || 'us-east-1'}.amazonaws.com`,
+        bucket: s3Config.bucket,
+        region: s3Config.region || 'us-east-1',
+        error: null,
+      };
+    }
+    const bodySnippet = await res.text().catch(() => '');
+    return {
+      ok: false,
+      status: res.status,
+      latencyMs,
+      endpoint: s3Config.endpoint || `https://s3.${s3Config.region || 'us-east-1'}.amazonaws.com`,
+      bucket: s3Config.bucket,
+      region: s3Config.region || 'us-east-1',
+      error: `HeadBucket failed (HTTP ${res.status})${bodySnippet ? `: ${bodySnippet.slice(0, 180)}` : ''}`,
+    };
+  } catch (err) {
+    const latencyMs = Date.now() - startedAt;
+    const msg =
+      err && err.name === 'AbortError'
+        ? `HeadBucket timed out after ${timeoutMs} ms`
+        : (err && err.message) || 'S3 connection failed';
+    return {
+      ok: false,
+      status: 0,
+      latencyMs,
+      endpoint: s3Config.endpoint || '',
+      bucket: s3Config.bucket || '',
+      region: s3Config.region || 'us-east-1',
+      error: msg,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 module.exports = {
   isS3Configured,
   isPrimaryS3Backend,
+  resetS3RuntimeState,
+  testS3Connection,
   stripNonBmpChars,
   buildS3ObjectKey,
   buildS3ProxyKey,

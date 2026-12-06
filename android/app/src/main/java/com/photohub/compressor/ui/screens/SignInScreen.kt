@@ -8,7 +8,9 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.AutoAwesome
@@ -38,6 +40,7 @@ import com.photohub.compressor.ui.theme.PhotoHubAmber
 import com.photohub.compressor.ui.theme.PhotoHubMint
 import com.photohub.compressor.ui.theme.PhotoHubOrange
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SignInScreen(
     settingsState: AppSettingsState,
@@ -66,15 +69,21 @@ fun SignInScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(bgBrush)
-            .systemBarsPadding()
-            .padding(horizontal = 28.dp, vertical = 28.dp)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .imePadding(),
+        contentAlignment = Alignment.TopCenter
     ) {
         Column(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = 560.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp, vertical = 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.SpaceBetween
+            verticalArrangement = Arrangement.spacedBy(24.dp)
         ) {
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(12.dp))
 
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -82,7 +91,7 @@ fun SignInScreen(
             ) {
                 SunnyMascot(
                     mood = if (isAuthenticating) MascotMood.UPLOADING else MascotMood.HAPPY,
-                    size = 132.dp,
+                    size = 124.dp,
                     modifier = Modifier.scale(heroScale)
                 )
 
@@ -93,7 +102,10 @@ fun SignInScreen(
                     color = MaterialTheme.colorScheme.onBackground
                 )
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     WarmStatChip(text = "Backup", tint = PhotoHubOrange, icon = Icons.Rounded.CloudUpload)
                     WarmStatChip(text = "Compress", tint = PhotoHubAmber, icon = Icons.Rounded.AutoAwesome)
                     WarmStatChip(text = "Free", tint = PhotoHubMint, icon = Icons.Rounded.Verified)
