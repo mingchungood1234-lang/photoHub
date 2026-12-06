@@ -114,9 +114,13 @@ async function createApp(configOverrides = {}) {
   const pendingS3UploadStore = new PendingS3UploadStore(config.dataDir);
   await pendingS3UploadStore.init();
 
+  const storagePoolService = new StoragePoolService(config.dataDir);
+  await storagePoolService.init();
+
   const contextService = createContextService(config, {
     userDirectory,
     quotaReservationService,
+    storagePoolService,
   });
   await contextService.init();
 
@@ -131,9 +135,6 @@ async function createApp(configOverrides = {}) {
 
   const billingService = new BillingService({ config, userDirectory });
   await billingService.init();
-
-  const storagePoolService = new StoragePoolService(config.dataDir);
-  await storagePoolService.init();
 
   configureProxyService(config.videoTranscode);
   const queueConcurrency =

@@ -8,16 +8,27 @@
 function createStoragePoolController({ config, storagePoolService, contextService, userDirectory }) {
   function resolveCallerIdentity(req) {
     const uc = req.userContext || {};
-    const userId = String(uc.userSub || uc.userEmail || uc.folderName || 'default').trim();
+    const sub = uc.sub || uc.userSub || '';
+    const emailRaw = uc.email || uc.userEmail || '';
+    const userId = String(sub || emailRaw || uc.folderName || 'default').trim();
     const userRec =
-      (uc.userSub && userDirectory && userDirectory.getBySub(uc.userSub)) ||
-      (uc.userEmail && userDirectory && userDirectory.getByEmail(uc.userEmail)) ||
+      (sub && userDirectory && userDirectory.getBySub(sub)) ||
+      (emailRaw && userDirectory && userDirectory.getByEmail(emailRaw)) ||
       null;
+    const displayName =
+      (userRec && userRec.name) ||
+      uc.name ||
+      uc.userName ||
+      emailRaw ||
+      uc.folderName ||
+      'User';
     return {
       userId,
-      name: (userRec && userRec.name) || uc.userName || uc.userEmail || uc.folderName || 'User',
-      email: (userRec && userRec.email) || uc.userEmail || '',
+      name: displayName,
+      displayName,
+      email: (userRec && userRec.email) || emailRaw || '',
       folderName: uc.folderName || '',
+      apiKey: uc.apiKey || null,
     };
   }
 
@@ -31,21 +42,36 @@ function createStoragePoolController({ config, storagePoolService, contextServic
     return Math.max(0, Number(usage.usedBytes) || 0);
   }
 
-  function resolveEffectiveUserQuota(userId, email, folderName) {
+  function resolveEffectiveUserQuota(userId, email, folderName, apiKey = null) {
+    // Use the exact same quota source of truth as GET /api/whoami, GET /api/me, and Plan & Storage.
+    if (contextService && typeof contextService.getQuotaBytesForContext === 'function') {
+      const resolved = contextService.getQuotaBytesForContext({
+        sub: userId || null,
+        email: email || null,
+        folderName: folderName || null,
+        apiKey: apiKey || null,
+      });
+      if (Number.isFinite(resolved) && resolved > 0) {
+        return Math.floor(resolved);
+      }
+    }
     const userRec =
       (userId && userDirectory && userDirectory.getBySub(userId)) ||
       (email && userDirectory && userDirectory.getByEmail(email)) ||
       null;
+    if (userRec && userRec.quotaBytesOverride !== undefined && userRec.quotaBytesOverride !== null && Number(userRec.quotaBytesOverride) > 0) {
+      return Number(userRec.quotaBytesOverride);
+    }
     if (userRec && userRec.quotaBytes && Number(userRec.quotaBytes) > 0) {
       return Number(userRec.quotaBytes);
-    }
-    if (config.freeTierQuotaBytes && config.freeTierQuotaBytes > 0) {
-      return config.freeTierQuotaBytes;
     }
     if (config.defaultQuotaBytes && config.defaultQuotaBytes > 0) {
       return config.defaultQuotaBytes;
     }
-    return 20 * 1024 * 1024 * 1024; // 20 GiB default
+    if (config.freeTierQuotaBytes && config.freeTierQuotaBytes > 0) {
+      return config.freeTierQuotaBytes;
+    }
+    return 0;
   }
 
   async function buildPoolPayload(caller) {
@@ -54,16 +80,25 @@ function createStoragePoolController({ config, storagePoolService, contextServic
     const activePool = memberPool || ownedPool;
 
     if (!activePool) {
-      const yourUsed = await resolveUserUsageBytes(caller.folderName);
-      const yourQuota = resolveEffectiveUserQuota(caller.userId, caller.email, caller.folderName);
+      const selfUsedBytes = await resolveUserUsageBytes(caller.folderName);
+      const totalQuotaBytes = resolveEffectiveUserQuota(caller.userId, caller.email, caller.folderName, caller.apiKey);
+      const poolUsedBytes = selfUsedBytes;
+      const poolFreeBytes = Math.max(0, totalQuotaBytes - poolUsedBytes);
+      const maxAllocatableCapBytes = Math.max(0, totalQuotaBytes - selfUsedBytes);
       return {
         role: 'owner',
         ownerId: caller.userId,
-        ownerName: caller.name,
+        ownerName: caller.displayName,
         ownerEmail: caller.email,
-        totalQuotaBytes: yourQuota,
-        totalUsedBytes: yourUsed,
-        yourUsedBytes: yourUsed,
+        totalQuotaBytes,
+        selfUsedBytes,
+        othersUsedBytes: 0,
+        poolUsedBytes,
+        poolFreeBytes,
+        maxAllocatableCapBytes,
+        // Legacy aliases kept for backwards compatibility
+        totalUsedBytes: poolUsedBytes,
+        yourUsedBytes: selfUsedBytes,
         otherMembersUsedBytes: 0,
         personalCapBytes: null,
         members: [],
@@ -73,7 +108,12 @@ function createStoragePoolController({ config, storagePoolService, contextServic
 
     const isOwner = activePool.ownerId === caller.userId;
     const ownerUsed = await resolveUserUsageBytes(activePool.ownerFolder || (isOwner ? caller.folderName : ''));
-    const ownerQuota = resolveEffectiveUserQuota(activePool.ownerId, activePool.ownerEmail, activePool.ownerFolder);
+    const totalQuotaBytes = resolveEffectiveUserQuota(
+      activePool.ownerId,
+      activePool.ownerEmail,
+      activePool.ownerFolder,
+      isOwner ? caller.apiKey : null
+    );
 
     let totalMembersUsed = 0;
     const membersOut = [];
@@ -82,31 +122,56 @@ function createStoragePoolController({ config, storagePoolService, contextServic
       totalMembersUsed += mUsed;
       membersOut.push({
         userId: m.userId,
-        name: m.name,
-        email: m.email,
+        displayName: m.name || m.email || 'Member',
+        name: m.name || m.email || 'Member',
+        email: m.email || '',
         usedBytes: mUsed,
         personalCapBytes: m.personalCapBytes ?? null,
         joinedAt: m.joinedAt,
       });
     }
 
-    const totalUsedBytes = ownerUsed + totalMembersUsed;
+    const poolUsedBytes = ownerUsed + totalMembersUsed;
     const selfMember = membersOut.find((m) => m.userId === caller.userId) || null;
-    const yourUsedBytes = isOwner ? ownerUsed : (selfMember ? selfMember.usedBytes : 0);
-    const otherMembersUsedBytes = Math.max(0, totalUsedBytes - yourUsedBytes);
+    const selfUsedBytes = isOwner ? ownerUsed : (selfMember ? selfMember.usedBytes : 0);
+    const othersUsedBytes = Math.max(0, poolUsedBytes - selfUsedBytes);
+    const poolFreeBytes = Math.max(0, totalQuotaBytes - poolUsedBytes);
+    const maxAllocatableCapBytes = Math.max(0, totalQuotaBytes - selfUsedBytes);
+
+    // Privacy gate: for role === 'member', NEVER return members array or other users' emails/names!
+    if (!isOwner) {
+      return {
+        role: 'member',
+        totalQuotaBytes,
+        selfUsedBytes,
+        othersUsedBytes,
+        poolUsedBytes,
+        poolFreeBytes,
+        maxAllocatableCapBytes,
+        totalUsedBytes: poolUsedBytes,
+        yourUsedBytes: selfUsedBytes,
+        otherMembersUsedBytes: othersUsedBytes,
+        personalCapBytes: selfMember ? selfMember.personalCapBytes : null,
+      };
+    }
 
     return {
-      role: isOwner ? 'owner' : 'member',
+      role: 'owner',
       ownerId: activePool.ownerId,
       ownerName: activePool.ownerName,
       ownerEmail: activePool.ownerEmail,
-      totalQuotaBytes: ownerQuota,
-      totalUsedBytes,
-      yourUsedBytes,
-      otherMembersUsedBytes,
-      personalCapBytes: selfMember ? selfMember.personalCapBytes : null,
+      totalQuotaBytes,
+      selfUsedBytes,
+      othersUsedBytes,
+      poolUsedBytes,
+      poolFreeBytes,
+      maxAllocatableCapBytes,
+      totalUsedBytes: poolUsedBytes,
+      yourUsedBytes: selfUsedBytes,
+      otherMembersUsedBytes: othersUsedBytes,
+      personalCapBytes: null,
       members: membersOut,
-      activeInvites: isOwner ? storagePoolService.listActiveInvitesForOwner(caller.userId) : [],
+      activeInvites: storagePoolService.listActiveInvitesForOwner(caller.userId),
     };
   }
 
@@ -125,12 +190,28 @@ function createStoragePoolController({ config, storagePoolService, contextServic
       try {
         const caller = resolveCallerIdentity(req);
         const body = req.body || {};
+        const hasCap = body.personalCapBytes !== null && body.personalCapBytes !== undefined;
+        let validatedCap = null;
+        if (hasCap) {
+          const livePool = await buildPoolPayload(caller);
+          const cap = Number(body.personalCapBytes);
+          const maxAllowedBytes = livePool.poolFreeBytes;
+          if (!Number.isFinite(cap) || cap <= 0 || cap > maxAllowedBytes) {
+            return res.status(400).json({
+              success: false,
+              error: 'CAP_EXCEEDS_AVAILABLE_STORAGE',
+              maxAllowedBytes,
+            });
+          }
+          validatedCap = Math.round(cap);
+        }
+
         const invite = await storagePoolService.createInvite({
           ownerId: caller.userId,
-          ownerName: caller.name,
+          ownerName: caller.displayName,
           ownerEmail: caller.email,
           ownerFolder: caller.folderName,
-          personalCapBytes: body.personalCapBytes ?? null,
+          personalCapBytes: validatedCap,
           expiresInHours: body.expiresInHours ?? 48,
         });
         const baseUrl = (config.clientGatewayUrl || config.publicUrl || 'https://page.mingchun.us.ci').replace(/\/+$/, '');
@@ -155,7 +236,7 @@ function createStoragePoolController({ config, storagePoolService, contextServic
         const { pool: rawPool, member } = await storagePoolService.joinByToken({
           token,
           userId: caller.userId,
-          name: caller.name,
+          name: caller.displayName,
           email: caller.email,
           folderName: caller.folderName,
         });
@@ -165,14 +246,6 @@ function createStoragePoolController({ config, storagePoolService, contextServic
           member.personalCapBytes && member.personalCapBytes > 0
             ? Math.min(ownerQuotaBytes, member.personalCapBytes)
             : ownerQuotaBytes;
-
-        // Reflect upgraded quota in UserDirectory so /api/whoami immediately sees it
-        if (userDirectory && caller.email) {
-          await userDirectory.setQuotaOverride({
-            email: caller.email,
-            quotaBytes: newQuotaBytes,
-          }).catch(() => {});
-        }
 
         const pool = await buildPoolPayload(caller);
         return res.json({
@@ -193,13 +266,32 @@ function createStoragePoolController({ config, storagePoolService, contextServic
       try {
         const caller = resolveCallerIdentity(req);
         const memberUserId = decodeURIComponent(String(req.params.userId || '').trim());
-        const personalCapBytes = req.body && req.body.personalCapBytes !== undefined
-          ? req.body.personalCapBytes
-          : null;
+        const hasCap =
+          req.body &&
+          req.body.personalCapBytes !== undefined &&
+          req.body.personalCapBytes !== null;
+
+        let validatedCap = null;
+        if (hasCap) {
+          const livePool = await buildPoolPayload(caller);
+          const targetMember = (livePool.members || []).find((m) => m.userId === memberUserId);
+          const memberCurrentUsedBytes = targetMember ? Math.max(0, Number(targetMember.usedBytes) || 0) : 0;
+          const maxAllowedBytes = livePool.poolFreeBytes + memberCurrentUsedBytes;
+          const cap = Number(req.body.personalCapBytes);
+          if (!Number.isFinite(cap) || cap <= 0 || cap > maxAllowedBytes) {
+            return res.status(400).json({
+              success: false,
+              error: 'CAP_EXCEEDS_AVAILABLE_STORAGE',
+              maxAllowedBytes,
+            });
+          }
+          validatedCap = Math.round(cap);
+        }
+
         const member = await storagePoolService.updateMemberCap({
           ownerId: caller.userId,
           memberUserId,
-          personalCapBytes,
+          personalCapBytes: validatedCap,
         });
         const pool = await buildPoolPayload(caller);
         return res.json({ success: true, member, pool });

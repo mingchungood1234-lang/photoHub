@@ -20,6 +20,7 @@ function createAccountRoutes({ authController, accountController }) {
   router.post('/auth/sessions/revoke', authController.revokeSessions);
   router.get('/storage', accountController.getStorage);
   router.get('/whoami', accountController.getWhoAmI);
+  router.get('/me', accountController.getWhoAmI);
   router.delete('/account', accountController.deleteAccount);
   router.post('/account/delete', accountController.deleteAccount);
 

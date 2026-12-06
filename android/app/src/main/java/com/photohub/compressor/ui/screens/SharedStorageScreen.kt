@@ -44,7 +44,20 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
-private const val BYTES_PER_GB = 1024L * 1024L * 1024L
+// Match Android Formatter.formatFileSize() and backend gbToBytes() (SI base-10: 1 GB = 1,000,000,000 B)
+private const val BYTES_PER_GB = 1_000_000_000L
+private val PoolSelfTerracotta = Color(0xFFD96B27)
+private val PoolOthersSlateBlue = Color(0xFF4A7C9B)
+private val PoolFreeWarmSand = Color(0xFFEFE6DC)
+
+private fun formatStorageSize(context: android.content.Context, bytes: Long): String =
+    Formatter.formatFileSize(context, bytes.coerceAtLeast(0L))
+
+private fun parseCapGbInputToBytes(raw: String): Long? {
+    val value = raw.trim().toDoubleOrNull() ?: return null
+    if (!value.isFinite() || value <= 0.0) return null
+    return (value * BYTES_PER_GB.toDouble()).toLong().coerceAtLeast(1L)
+}
 
 internal fun extractInviteTokenFromInput(raw: String): String {
     val trimmed = raw.trim()
@@ -100,7 +113,30 @@ fun SharedStorageSheet(
             try {
                 pool = apiClient.getStoragePool()
             } catch (err: Exception) {
-                errorMessage = err.localizedMessage ?: "Could not load shared storage pool."
+                // Fallback to live /api/whoami quota if no pool exists yet
+                val me = runCatching { apiClient.whoami() }.getOrNull()
+                val st = me?.storage
+                if (st != null && (st.effectiveLimitBytes ?: 0L) > 0L) {
+                    val totalQuota = st.effectiveLimitBytes ?: 0L
+                    val used = st.usedBytes.coerceAtLeast(0L)
+                    val free = (totalQuota - used).coerceAtLeast(0L)
+                    pool = StoragePoolInfo(
+                        role = "owner",
+                        ownerId = me.email ?: me.userFolder ?: "owner",
+                        ownerName = me.name ?: me.email ?: "You",
+                        ownerEmail = me.email ?: "",
+                        totalQuotaBytes = totalQuota,
+                        selfUsedBytes = used,
+                        othersUsedBytes = 0L,
+                        poolUsedBytes = used,
+                        poolFreeBytes = free,
+                        maxAllocatableCapBytes = free,
+                        personalCapBytes = null,
+                        members = emptyList()
+                    )
+                } else {
+                    errorMessage = err.localizedMessage ?: "Could not load shared storage pool."
+                }
             } finally {
                 isLoading = false
             }
@@ -212,11 +248,7 @@ fun SharedStorageSheet(
                 } else {
                     val activePool = pool
                     if (activePool != null) {
-                        // Combined pool progress card
-                        val totalQuota = activePool.totalQuotaBytes.coerceAtLeast(1L)
-                        val totalFrac = (activePool.totalUsedBytes.toFloat() / totalQuota.toFloat()).coerceIn(0f, 1f)
-                        val yourFrac = (activePool.yourUsedBytes.toFloat() / totalQuota.toFloat()).coerceIn(0f, 1f)
-
+                        // Combined multi-color segmented storage card
                         Surface(
                             shape = RoundedCornerShape(18.dp),
                             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
@@ -233,7 +265,7 @@ fun SharedStorageSheet(
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
                                     Text(
-                                        text = if (activePool.isMember) "${activePool.ownerName}'s Pool" else "Your Storage Pool",
+                                        text = if (activePool.isMember) "Shared Storage Pool" else "Your Storage Pool",
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.ExtraBold,
                                         modifier = Modifier.weight(1f),
@@ -241,66 +273,43 @@ fun SharedStorageSheet(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = "${Formatter.formatFileSize(context, activePool.totalUsedBytes)} / ${Formatter.formatFileSize(context, activePool.totalQuotaBytes)}",
+                                        text = "${formatStorageSize(context, activePool.poolUsedBytes)} / ${formatStorageSize(context, activePool.totalQuotaBytes)}",
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.Bold,
-                                        color = PhotoHubOrange,
+                                        color = PoolSelfTerracotta,
                                         maxLines = 1,
                                         softWrap = false
                                     )
                                 }
 
-                                // Stacked progress bar (Your usage + Other members)
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(10.dp)
-                                        .clip(CircleShape)
-                                        .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxHeight()
-                                            .fillMaxWidth(totalFrac)
-                                            .clip(CircleShape)
-                                            .background(PhotoHubAmber)
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxHeight()
-                                            .fillMaxWidth(yourFrac)
-                                            .clip(CircleShape)
-                                            .background(PhotoHubOrange)
-                                    )
-                                }
+                                SegmentedPoolStorageBar(
+                                    selfUsedBytes = activePool.selfUsedBytes,
+                                    othersUsedBytes = activePool.othersUsedBytes,
+                                    poolFreeBytes = activePool.poolFreeBytes,
+                                    totalQuotaBytes = activePool.totalQuotaBytes
+                                )
 
                                 FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Text(
-                                        text = "Your usage: ${Formatter.formatFileSize(context, activePool.yourUsedBytes)}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = PhotoHubOrange,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        softWrap = false
+                                    PoolLegendChip(
+                                        color = PoolSelfTerracotta,
+                                        label = "You · ${formatStorageSize(context, activePool.selfUsedBytes)}"
                                     )
-                                    Text(
-                                        text = "Other members: ${Formatter.formatFileSize(context, activePool.otherMembersUsedBytes)}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        softWrap = false
+                                    PoolLegendChip(
+                                        color = PoolOthersSlateBlue,
+                                        label = "Other members · ${formatStorageSize(context, activePool.othersUsedBytes)}"
+                                    )
+                                    PoolLegendChip(
+                                        color = PoolFreeWarmSand,
+                                        label = "Free · ${formatStorageSize(context, activePool.poolFreeBytes)}",
+                                        hasBorder = true
                                     )
                                     activePool.personalCapBytes?.let { cap ->
-                                        Text(
-                                            text = "Your cap: ${Formatter.formatFileSize(context, cap)}",
-                                            style = MaterialTheme.typography.labelSmall,
+                                        PoolLegendChip(
                                             color = PhotoHubMint,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1,
-                                            softWrap = false
+                                            label = "Your cap · ${formatStorageSize(context, cap)}"
                                         )
                                     }
                                 }
@@ -352,6 +361,7 @@ fun SharedStorageSheet(
                             } else {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     activePool.members.forEach { member ->
+                                        val initial = member.displayName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "M"
                                         Surface(
                                             shape = RoundedCornerShape(14.dp),
                                             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
@@ -364,36 +374,79 @@ fun SharedStorageSheet(
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                                             ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(38.dp)
+                                                        .clip(CircleShape)
+                                                        .background(PoolOthersSlateBlue.copy(alpha = 0.18f)),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Text(
+                                                        text = initial,
+                                                        style = MaterialTheme.typography.titleSmall,
+                                                        fontWeight = FontWeight.ExtraBold,
+                                                        color = PoolOthersSlateBlue
+                                                    )
+                                                }
                                                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                                     Text(
-                                                        text = member.name,
+                                                        text = member.displayName,
                                                         style = MaterialTheme.typography.bodyMedium,
                                                         fontWeight = FontWeight.Bold,
                                                         maxLines = 1,
                                                         overflow = TextOverflow.Ellipsis
                                                     )
-                                                    val capText = member.personalCapBytes?.let {
-                                                        "Cap: ${Formatter.formatFileSize(context, it)}"
-                                                    } ?: "Unlimited"
-                                                    Text(
-                                                        text = "${Formatter.formatFileSize(context, member.usedBytes)} used · $capText",
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
-                                                    )
+                                                    if (member.email.isNotBlank()) {
+                                                        Text(
+                                                            text = member.email,
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    }
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = "${formatStorageSize(context, member.usedBytes)} used",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = PoolOthersSlateBlue,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            maxLines = 1,
+                                                            softWrap = false
+                                                        )
+                                                        member.personalCapBytes?.let { cap ->
+                                                            Surface(
+                                                                shape = CircleShape,
+                                                                color = PhotoHubOrange.copy(alpha = 0.14f)
+                                                            ) {
+                                                                Text(
+                                                                    text = "Cap ${formatStorageSize(context, cap)}",
+                                                                    style = MaterialTheme.typography.labelSmall,
+                                                                    color = PhotoHubOrange,
+                                                                    fontWeight = FontWeight.Bold,
+                                                                    maxLines = 1,
+                                                                    softWrap = false,
+                                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                                                )
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                                 TextButton(
                                                     onClick = {
                                                         editCapMember = member
                                                         editCapInputGb = member.personalCapBytes?.let {
-                                                            (it / BYTES_PER_GB).toString()
+                                                            String.format(java.util.Locale.US, "%.1f", it.toDouble() / BYTES_PER_GB.toDouble())
+                                                                .removeSuffix(".0")
                                                         } ?: ""
                                                     },
                                                     modifier = Modifier.widthIn(min = 0.dp),
                                                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
                                                 ) {
-                                                    Text("Cap", maxLines = 1, softWrap = false)
+                                                    Text("Edit Cap", maxLines = 1, softWrap = false)
                                                 }
                                                 TextButton(
                                                     onClick = { removeConfirmMember = member },
@@ -408,7 +461,7 @@ fun SharedStorageSheet(
                                 }
                             }
                         } else {
-                            // FRIEND / MEMBER VIEW
+                            // FRIEND / MEMBER VIEW (zero other users' names/emails exposed)
                             Button(
                                 onClick = { showLeaveConfirm = true },
                                 enabled = !isBusy,
@@ -432,15 +485,31 @@ fun SharedStorageSheet(
         }
     }
 
-    // Invite Friend cap picker dialog
+    // Invite Friend cap picker dialog with live free-space validation
     if (showInviteCapDialog) {
+        val maxShareableBytes = pool?.poolFreeBytes ?: 0L
+        val maxShareableStr = formatStorageSize(context, maxShareableBytes)
+        val parsedCustomCap = if (selectedCapPresetGb == -1) parseCapGbInputToBytes(customCapGbInput) else null
+        val candidateCapBytes = when (selectedCapPresetGb) {
+            null -> null
+            -1 -> parsedCustomCap
+            else -> selectedCapPresetGb!!.toLong() * BYTES_PER_GB
+        }
+        val inviteCapError: String? = when {
+            selectedCapPresetGb == null -> null
+            selectedCapPresetGb == -1 && customCapGbInput.isBlank() -> "Enter a cap in GB or choose Unlimited"
+            candidateCapBytes == null || candidateCapBytes <= 0L -> "Cap must be greater than 0 GB"
+            candidateCapBytes > maxShareableBytes -> "Cannot exceed your available free space ($maxShareableStr)"
+            else -> null
+        }
+
         AlertDialog(
             onDismissRequest = { if (!isBusy) showInviteCapDialog = false },
             title = { Text("Invite Friend to Storage Pool", fontWeight = FontWeight.ExtraBold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "Choose an optional storage limit for this friend (their photos remain 100% private):",
+                        text = "Choose Unlimited (Shared Pool) or set a per-friend storage cap:",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -459,30 +528,39 @@ fun SharedStorageSheet(
                     if (selectedCapPresetGb == -1) {
                         OutlinedTextField(
                             value = customCapGbInput,
-                            onValueChange = { customCapGbInput = it.filter { c -> c.isDigit() } },
+                            onValueChange = { customCapGbInput = it.filter { c -> c.isDigit() || c == '.' } },
                             label = { Text("Custom Cap (GB)") },
+                            isError = inviteCapError != null,
                             singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                             modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    Text(
+                        text = "Available to share: up to $maxShareableStr",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    inviteCapError?.let { err ->
+                        Text(
+                            text = err,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = PhotoHubRed,
+                            fontWeight = FontWeight.SemiBold
                         )
                     }
                 }
             },
             confirmButton = {
                 Button(
-                    enabled = !isBusy,
+                    enabled = !isBusy && inviteCapError == null,
                     colors = ButtonDefaults.buttonColors(containerColor = PhotoHubOrange),
                     onClick = {
-                        val capBytes = when (selectedCapPresetGb) {
-                            null -> null
-                            -1 -> customCapGbInput.toLongOrNull()?.takeIf { it > 0L }?.times(BYTES_PER_GB)
-                            else -> selectedCapPresetGb!!.toLong() * BYTES_PER_GB
-                        }
                         isBusy = true
                         errorMessage = null
                         scope.launch {
                             try {
-                                val invite = apiClient.createStoragePoolInvite(personalCapBytes = capBytes)
+                                val invite = apiClient.createStoragePoolInvite(personalCapBytes = candidateCapBytes)
                                 val shareUrl = "https://page.mingchun.us.ci/join-storage?token=${Uri.encode(invite.token)}"
                                 showInviteCapDialog = false
                                 infoMessage = "Invite link created! Share it with your friend."
@@ -495,6 +573,7 @@ fun SharedStorageSheet(
                                     )
                                 }
                                 context.startActivity(Intent.createChooser(sendIntent, "Share Storage Invite"))
+                                refreshPool()
                             } catch (err: Exception) {
                                 errorMessage = err.localizedMessage ?: "Could not create invite."
                             } finally {
@@ -503,7 +582,7 @@ fun SharedStorageSheet(
                         }
                     }
                 ) {
-                    Text(if (isBusy) "Creating…" else "Share Invite Link", fontWeight = FontWeight.Bold)
+                    Text(if (isBusy) "Creating…" else "Create Invite", fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
@@ -514,40 +593,64 @@ fun SharedStorageSheet(
         )
     }
 
-    // Edit member cap dialog
+    // Edit member cap dialog with live validation against (poolFreeBytes + member.usedBytes)
     editCapMember?.let { member ->
+        val maxMemberCapBytes = (pool?.poolFreeBytes ?: 0L) + member.usedBytes
+        val maxMemberCapStr = formatStorageSize(context, maxMemberCapBytes)
+        val trimmedInput = editCapInputGb.trim()
+        val parsedBytes = if (trimmedInput.isEmpty()) null else parseCapGbInputToBytes(trimmedInput)
+        val editCapError: String? = when {
+            trimmedInput.isEmpty() -> null // Unlimited
+            parsedBytes == null || parsedBytes <= 0L -> "Cap must be greater than 0 GB"
+            parsedBytes > maxMemberCapBytes -> "Cannot exceed your available free space ($maxMemberCapStr)"
+            else -> null
+        }
+
         AlertDialog(
             onDismissRequest = { if (!isBusy) editCapMember = null },
-            title = { Text("Edit Cap for ${member.name}", fontWeight = FontWeight.ExtraBold) },
+            title = { Text("Edit Cap for ${member.displayName}", fontWeight = FontWeight.ExtraBold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "Enter a storage cap in GB, or leave blank for Unlimited.",
+                        text = "Enter a custom cap in GB, or leave blank for Unlimited (Shared Pool).",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     OutlinedTextField(
                         value = editCapInputGb,
-                        onValueChange = { editCapInputGb = it.filter { c -> c.isDigit() } },
+                        onValueChange = { editCapInputGb = it.filter { c -> c.isDigit() || c == '.' } },
                         label = { Text("Cap (GB, blank = Unlimited)") },
+                        isError = editCapError != null,
                         singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         modifier = Modifier.fillMaxWidth()
                     )
+                    Text(
+                        text = "Available to share: up to $maxMemberCapStr",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    editCapError?.let { err ->
+                        Text(
+                            text = err,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = PhotoHubRed,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             },
             confirmButton = {
                 Button(
-                    enabled = !isBusy,
+                    enabled = !isBusy && editCapError == null,
                     colors = ButtonDefaults.buttonColors(containerColor = PhotoHubOrange),
                     onClick = {
-                        val capBytes = editCapInputGb.toLongOrNull()?.takeIf { it > 0L }?.times(BYTES_PER_GB)
                         isBusy = true
                         scope.launch {
                             try {
-                                pool = apiClient.updateMemberCap(member.userId, capBytes)
+                                pool = apiClient.updateMemberCap(member.userId, parsedBytes)
                                 editCapMember = null
-                                infoMessage = "Updated cap for ${member.name}."
+                                infoMessage = "Updated cap for ${member.displayName}."
                             } catch (err: Exception) {
                                 errorMessage = err.localizedMessage ?: "Failed to update cap."
                             } finally {
@@ -556,7 +659,7 @@ fun SharedStorageSheet(
                         }
                     }
                 ) {
-                    Text("Save Cap", fontWeight = FontWeight.Bold)
+                    Text("Save", fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
@@ -664,7 +767,7 @@ fun SharedStorageSheet(
                     colors = ButtonDefaults.buttonColors(containerColor = PhotoHubOrange),
                     onClick = {
                         val token = extractInviteTokenFromInput(manualInviteInput)
-                        val fallbackOldQuota = settings.current.serverStorage?.effectiveLimitBytes ?: (10L * BYTES_PER_GB)
+                        val fallbackOldQuota = settings.current.serverStorage?.effectiveLimitBytes ?: 0L
                         val currentUsed = settings.current.serverStorage?.usedBytes ?: 0L
                         isBusy = true
                         errorMessage = null
@@ -675,7 +778,7 @@ fun SharedStorageSheet(
                                 onDismiss()
                                 onJoinedUpgrade(
                                     res.oldQuotaBytes.takeIf { it > 0L } ?: fallbackOldQuota,
-                                    res.newQuotaBytes.takeIf { it > 0L } ?: (100L * BYTES_PER_GB),
+                                    res.newQuotaBytes,
                                     currentUsed,
                                     res.ownerName
                                 )
@@ -783,14 +886,14 @@ fun JoinStoragePoolSheet(
                     onClick = {
                         isJoining = true
                         errorMessage = null
-                        val fallbackOldQuota = settings.current.serverStorage?.effectiveLimitBytes ?: (10L * BYTES_PER_GB)
+                        val fallbackOldQuota = settings.current.serverStorage?.effectiveLimitBytes ?: 0L
                         val currentUsed = settings.current.serverStorage?.usedBytes ?: 0L
                         scope.launch {
                             try {
                                 val res = apiClient.joinStoragePool(token)
                                 onJoinedUpgrade(
                                     res.oldQuotaBytes.takeIf { it > 0L } ?: fallbackOldQuota,
-                                    res.newQuotaBytes.takeIf { it > 0L } ?: (100L * BYTES_PER_GB),
+                                    res.newQuotaBytes,
                                     currentUsed,
                                     res.ownerName
                                 )
@@ -1078,5 +1181,83 @@ fun StorageUpgradedCelebrationOverlay(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SegmentedPoolStorageBar(
+    selfUsedBytes: Long,
+    othersUsedBytes: Long,
+    poolFreeBytes: Long,
+    totalQuotaBytes: Long
+) {
+    val denom = totalQuotaBytes.coerceAtLeast(selfUsedBytes + othersUsedBytes + poolFreeBytes).coerceAtLeast(1L).toFloat()
+    val selfWeight = (selfUsedBytes.toFloat() / denom).coerceIn(0f, 1f)
+    val othersWeight = (othersUsedBytes.toFloat() / denom).coerceIn(0f, (1f - selfWeight).coerceAtLeast(0f))
+    val freeWeight = (1f - selfWeight - othersWeight).coerceAtLeast(0f)
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(12.dp)
+            .clip(CircleShape)
+            .background(PoolFreeWarmSand)
+    ) {
+        if (selfWeight > 0.002f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .weight(selfWeight)
+                    .background(PoolSelfTerracotta)
+            )
+        }
+        if (othersWeight > 0.002f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .weight(othersWeight)
+                    .background(PoolOthersSlateBlue)
+            )
+        }
+        if (freeWeight > 0.002f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .weight(freeWeight)
+                    .background(PoolFreeWarmSand)
+            )
+        }
+    }
+}
+
+@Composable
+private fun PoolLegendChip(
+    color: Color,
+    label: String,
+    hasBorder: Boolean = false
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(9.dp)
+                .clip(CircleShape)
+                .background(color)
+                .then(
+                    if (hasBorder) {
+                        Modifier.background(color)
+                    } else Modifier
+                )
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false
+        )
     }
 }

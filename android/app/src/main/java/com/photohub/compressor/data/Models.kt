@@ -656,23 +656,30 @@ data class PhotoMapResponse(
 
 data class StoragePoolMember(
     val userId: String,
-    val name: String,
+    val displayName: String,
     val email: String,
     val usedBytes: Long,
     val personalCapBytes: Long?,
     val joinedAt: String?
 ) {
+    val name: String get() = displayName
+
     companion object {
-        fun fromJson(obj: JSONObject): StoragePoolMember = StoragePoolMember(
-            userId = obj.optString("userId"),
-            name = obj.optString("name").ifBlank { obj.optString("email", "Member") },
-            email = obj.optString("email"),
-            usedBytes = obj.optLong("usedBytes", 0L).coerceAtLeast(0L),
-            personalCapBytes = if (obj.has("personalCapBytes") && !obj.isNull("personalCapBytes")) {
-                obj.optLong("personalCapBytes", 0L).takeIf { it > 0L }
-            } else null,
-            joinedAt = obj.optString("joinedAt").takeIf { it.isNotBlank() }
-        )
+        fun fromJson(obj: JSONObject): StoragePoolMember {
+            val resolvedName = obj.optString("displayName")
+                .ifBlank { obj.optString("name") }
+                .ifBlank { obj.optString("email", "Member") }
+            return StoragePoolMember(
+                userId = obj.optString("userId"),
+                displayName = resolvedName,
+                email = obj.optString("email"),
+                usedBytes = obj.optLong("usedBytes", 0L).coerceAtLeast(0L),
+                personalCapBytes = if (obj.has("personalCapBytes") && !obj.isNull("personalCapBytes")) {
+                    obj.optLong("personalCapBytes", 0L).takeIf { it > 0L }
+                } else null,
+                joinedAt = obj.optString("joinedAt").takeIf { it.isNotBlank() }
+            )
+        }
     }
 }
 
@@ -706,9 +713,11 @@ data class StoragePoolInfo(
     val ownerName: String,
     val ownerEmail: String,
     val totalQuotaBytes: Long,
-    val totalUsedBytes: Long,
-    val yourUsedBytes: Long,
-    val otherMembersUsedBytes: Long,
+    val selfUsedBytes: Long,
+    val othersUsedBytes: Long,
+    val poolUsedBytes: Long,
+    val poolFreeBytes: Long,
+    val maxAllocatableCapBytes: Long,
     val personalCapBytes: Long?,
     val members: List<StoragePoolMember>
 ) {
@@ -723,18 +732,55 @@ data class StoragePoolInfo(
                     membersArr.optJSONObject(i)?.let { members.add(StoragePoolMember.fromJson(it)) }
                 }
             }
+            val totalQuota = when {
+                obj.has("totalQuotaBytes") -> obj.optLong("totalQuotaBytes", 0L)
+                obj.has("total_quota_bytes") -> obj.optLong("total_quota_bytes", 0L)
+                else -> 0L
+            }.coerceAtLeast(0L)
+            val selfUsed = when {
+                obj.has("selfUsedBytes") -> obj.optLong("selfUsedBytes", 0L)
+                obj.has("self_used_bytes") -> obj.optLong("self_used_bytes", 0L)
+                else -> obj.optLong("yourUsedBytes", 0L)
+            }.coerceAtLeast(0L)
+            val othersUsed = when {
+                obj.has("othersUsedBytes") -> obj.optLong("othersUsedBytes", 0L)
+                obj.has("others_used_bytes") -> obj.optLong("others_used_bytes", 0L)
+                else -> obj.optLong("otherMembersUsedBytes", 0L)
+            }.coerceAtLeast(0L)
+            val poolUsed = when {
+                obj.has("poolUsedBytes") -> obj.optLong("poolUsedBytes", selfUsed + othersUsed)
+                obj.has("pool_used_bytes") -> obj.optLong("pool_used_bytes", selfUsed + othersUsed)
+                else -> obj.optLong("totalUsedBytes", selfUsed + othersUsed)
+            }.coerceAtLeast(0L)
+            val poolFree = when {
+                obj.has("poolFreeBytes") -> obj.optLong("poolFreeBytes", 0L)
+                obj.has("pool_free_bytes") -> obj.optLong("pool_free_bytes", 0L)
+                else -> (totalQuota - poolUsed)
+            }.coerceAtLeast(0L)
+            val maxAlloc = when {
+                obj.has("maxAllocatableCapBytes") -> obj.optLong("maxAllocatableCapBytes", 0L)
+                obj.has("max_allocatable_cap_bytes") -> obj.optLong("max_allocatable_cap_bytes", 0L)
+                else -> (totalQuota - selfUsed)
+            }.coerceAtLeast(0L)
+            val capBytes = when {
+                obj.has("personalCapBytes") && !obj.isNull("personalCapBytes") ->
+                    obj.optLong("personalCapBytes", 0L).takeIf { it > 0L }
+                obj.has("personal_cap_bytes") && !obj.isNull("personal_cap_bytes") ->
+                    obj.optLong("personal_cap_bytes", 0L).takeIf { it > 0L }
+                else -> null
+            }
             return StoragePoolInfo(
                 role = obj.optString("role", "owner"),
                 ownerId = obj.optString("ownerId"),
-                ownerName = obj.optString("ownerName", "Owner"),
+                ownerName = obj.optString("ownerName", "Shared Pool"),
                 ownerEmail = obj.optString("ownerEmail"),
-                totalQuotaBytes = obj.optLong("totalQuotaBytes", 0L).coerceAtLeast(0L),
-                totalUsedBytes = obj.optLong("totalUsedBytes", 0L).coerceAtLeast(0L),
-                yourUsedBytes = obj.optLong("yourUsedBytes", 0L).coerceAtLeast(0L),
-                otherMembersUsedBytes = obj.optLong("otherMembersUsedBytes", 0L).coerceAtLeast(0L),
-                personalCapBytes = if (obj.has("personalCapBytes") && !obj.isNull("personalCapBytes")) {
-                    obj.optLong("personalCapBytes", 0L).takeIf { it > 0L }
-                } else null,
+                totalQuotaBytes = totalQuota,
+                selfUsedBytes = selfUsed,
+                othersUsedBytes = othersUsed,
+                poolUsedBytes = poolUsed,
+                poolFreeBytes = poolFree,
+                maxAllocatableCapBytes = maxAlloc,
+                personalCapBytes = capBytes,
                 members = members
             )
         }

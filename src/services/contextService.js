@@ -30,7 +30,10 @@ function formatBytesShort(bytes) {
  * Coordinates per-user storage folders, HashIndex instances, base URL resolution,
  * capacity limits for new user signups, and per-user storage reporting.
  */
-function createContextService(config, { userDirectory = null, quotaReservationService = null } = {}) {
+function createContextService(
+  config,
+  { userDirectory = null, quotaReservationService = null, storagePoolService = null } = {}
+) {
   const folderContexts = new Map(); // folderName -> { folderName, storageDir, hashIndex }
   const pendingFolderInits = new Map();
 
@@ -287,7 +290,7 @@ function createContextService(config, { userDirectory = null, quotaReservationSe
     };
   }
 
-  function getQuotaBytesForContext(userCtx) {
+  function getDirectQuotaBytesForContext(userCtx) {
     const freeFallback =
       Number(config.defaultQuotaBytes) > 0
         ? Math.max(0, Number(config.defaultQuotaBytes) || 0)
@@ -351,6 +354,34 @@ function createContextService(config, { userDirectory = null, quotaReservationSe
 
     // 3. Free-tier quota default (20 GiB)
     return freeFallback;
+  }
+
+  function getQuotaBytesForContext(userCtx) {
+    if (storagePoolService && userCtx) {
+      const candidateIds = [userCtx.sub, userCtx.email, userCtx.folderName]
+        .map((v) => String(v || '').trim())
+        .filter(Boolean);
+      for (const cid of candidateIds) {
+        const pool = storagePoolService.findPoolByMember(cid);
+        if (pool) {
+          const ownerQuotaBytes = getDirectQuotaBytesForContext({
+            sub: pool.ownerId || null,
+            email: pool.ownerEmail || null,
+            folderName: pool.ownerFolder || null,
+          });
+          const member = (pool.members || []).find((m) => m.userId === cid);
+          const cap = member && member.personalCapBytes ? Number(member.personalCapBytes) : 0;
+          if (ownerQuotaBytes === 0) {
+            return cap > 0 ? Math.floor(cap) : 0;
+          }
+          if (cap > 0) {
+            return Math.min(ownerQuotaBytes, Math.floor(cap));
+          }
+          return ownerQuotaBytes;
+        }
+      }
+    }
+    return getDirectQuotaBytesForContext(userCtx);
   }
 
   async function getDiskSpaceInfo(targetDir = config.storageDir) {

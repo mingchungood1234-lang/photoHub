@@ -9529,6 +9529,7 @@ test('80. Admin runtime config live updates clientGatewayUrl & s3StreamProxy, ma
 test('81. Android App Links /.well-known/assetlinks.json (HTTP 200, zero redirects), /join-storage fallback, and /api/storage-pool invite/join/cap/remove flow', async (t) => {
   const ctx = await startTestServer({
     userKeys: 'owner_key:owner_folder,friend_key:friend_folder',
+    defaultQuotaGb: 0,
     defaultFreeQuotaGb: 100,
     androidAppLinkSha256Fingerprints: 'AA:BB:CC:11,DD:EE:FF:22',
   });
@@ -9597,4 +9598,190 @@ test('81. Android App Links /.well-known/assetlinks.json (HTTP 200, zero redirec
   assert.equal(removeRes.status, 200);
   const removeJson = await removeRes.json();
   assert.equal(removeJson.pool.members.length, 0);
+});
+
+test('82. Shared Storage Pool enforces live CAP_EXCEEDS_AVAILABLE_STORAGE validation and hides other members emails from role=member', async (t) => {
+  const ctx = await startTestServer({
+    userKeys: 'owner_k:owner_dir,friend1_k:friend1_dir,friend2_k:friend2_dir',
+    defaultQuotaGb: 0,
+    defaultFreeQuotaGb: 1, // 1 GiB pool
+  });
+  t.after(() => ctx.cleanup());
+
+  const ownerHeaders = { 'X-Api-Key': 'owner_k', 'Content-Type': 'application/json' };
+  const f1Headers = { 'X-Api-Key': 'friend1_k', 'Content-Type': 'application/json' };
+  const f2Headers = { 'X-Api-Key': 'friend2_k', 'Content-Type': 'application/json' };
+
+  const oneGiB = 1024 * 1024 * 1024;
+
+  // 1. Invite cap > poolFreeBytes returns HTTP 400 CAP_EXCEEDS_AVAILABLE_STORAGE
+  const overInviteRes = await ctx.request('/api/storage-pool/invites', {
+    method: 'POST',
+    headers: ownerHeaders,
+    body: JSON.stringify({ personalCapBytes: oneGiB + 1024 }),
+  });
+  assert.equal(overInviteRes.status, 400);
+  const overInviteJson = await overInviteRes.json();
+  assert.equal(overInviteJson.error, 'CAP_EXCEEDS_AVAILABLE_STORAGE');
+  assert.equal(overInviteJson.maxAllowedBytes, oneGiB);
+
+  // 2. Cap <= 0 also returns HTTP 400 CAP_EXCEEDS_AVAILABLE_STORAGE
+  const zeroInviteRes = await ctx.request('/api/storage-pool/invites', {
+    method: 'POST',
+    headers: ownerHeaders,
+    body: JSON.stringify({ personalCapBytes: 0 }),
+  });
+  assert.equal(zeroInviteRes.status, 400);
+  const zeroInviteJson = await zeroInviteRes.json();
+  assert.equal(zeroInviteJson.error, 'CAP_EXCEEDS_AVAILABLE_STORAGE');
+
+  // 3. Create two valid invites and join friend1 & friend2
+  const inv1 = await (await ctx.request('/api/storage-pool/invites', {
+    method: 'POST',
+    headers: ownerHeaders,
+    body: JSON.stringify({ personalCapBytes: 512 * 1024 * 1024 }),
+  })).json();
+  const inv2 = await (await ctx.request('/api/storage-pool/invites', {
+    method: 'POST',
+    headers: ownerHeaders,
+    body: JSON.stringify({ personalCapBytes: 256 * 1024 * 1024 }),
+  })).json();
+
+  assert.equal((await ctx.request('/api/storage-pool/join', {
+    method: 'POST',
+    headers: f1Headers,
+    body: JSON.stringify({ token: inv1.invite.token }),
+  })).status, 200);
+  assert.equal((await ctx.request('/api/storage-pool/join', {
+    method: 'POST',
+    headers: f2Headers,
+    body: JSON.stringify({ token: inv2.invite.token }),
+  })).status, 200);
+
+  // 4. Owner updating member cap > poolFreeBytes + memberUsedBytes returns HTTP 400 CAP_EXCEEDS_AVAILABLE_STORAGE
+  const ownerPool = await (await ctx.request('/api/storage-pool', { headers: { 'X-Api-Key': 'owner_k' } })).json();
+  assert.equal(ownerPool.pool.role, 'owner');
+  assert.equal(ownerPool.pool.members.length, 2);
+  assert.equal(ownerPool.pool.poolFreeBytes, oneGiB);
+  assert.equal(ownerPool.pool.maxAllocatableCapBytes, oneGiB);
+  const f1Id = ownerPool.pool.members[0].userId;
+
+  const overCapUpdate = await ctx.request(`/api/storage-pool/members/${encodeURIComponent(f1Id)}`, {
+    method: 'PATCH',
+    headers: ownerHeaders,
+    body: JSON.stringify({ personalCapBytes: oneGiB * 2 }),
+  });
+  assert.equal(overCapUpdate.status, 400);
+  const overCapJson = await overCapUpdate.json();
+  assert.equal(overCapJson.error, 'CAP_EXCEEDS_AVAILABLE_STORAGE');
+
+  // 5. Member (role === 'member') GET /api/storage-pool hides members array and other users' names/emails
+  const memberPoolRes = await ctx.request('/api/storage-pool', { headers: { 'X-Api-Key': 'friend1_k' } });
+  assert.equal(memberPoolRes.status, 200);
+  const memberPoolJson = await memberPoolRes.json();
+  assert.equal(memberPoolJson.pool.role, 'member');
+  assert.equal(memberPoolJson.pool.members, undefined);
+  assert.equal(memberPoolJson.pool.ownerEmail, undefined);
+  assert.equal(memberPoolJson.pool.ownerName, undefined);
+  const memberPoolStr = JSON.stringify(memberPoolJson);
+  assert.ok(!memberPoolStr.includes('friend2_dir'), 'Member response must not expose other member identities');
+  assert.ok(!memberPoolStr.includes('owner_dir'), 'Member response must not expose owner identity');
+  assert.equal(memberPoolJson.pool.totalQuotaBytes, oneGiB);
+  assert.equal(memberPoolJson.pool.personalCapBytes, 512 * 1024 * 1024);
+
+  // 6. Verify DEFAULT_QUOTA_GB=10 matches GET /api/me and GET /api/storage-pool identically (never 20 GiB)
+  const ctx10 = await startTestServer({
+    userKeys: 'u10_k:u10_dir',
+    defaultQuotaGb: 10,
+  });
+  t.after(() => ctx10.cleanup());
+  const me10 = await (await ctx10.request('/api/me', { headers: { 'X-Api-Key': 'u10_k' } })).json();
+  const pool10 = await (await ctx10.request('/api/storage-pool', { headers: { 'X-Api-Key': 'u10_k' } })).json();
+  assert.equal(me10.storage.quotaBytes, 10_000_000_000);
+  assert.equal(pool10.pool.totalQuotaBytes, me10.storage.quotaBytes);
+  assert.equal(pool10.pool.poolFreeBytes, 10_000_000_000);
+});
+
+test('83. Pool owned by a 10 GB user stays strictly 10 GB after a second 10 GB user joins and updates live to 50 GB when owner quota changes', async (t) => {
+  let activeProfile = { sub: 'sub-pool-owner-10', email: 'owner10@example.com', name: 'Owner Ten' };
+  const ctx = await startTestServer({
+    publicUrl: 'https://pool83.photohub.test',
+    adminKey: 'pool-quota-admin-key',
+    googleClientId: 'pool-client-id',
+    googleClientSecret: 'pool-client-secret',
+    authSessionSecret: 'pool-session-secret-0123456789abcdef',
+    defaultQuotaGb: 10, // 10,000,000,000 bytes per user
+    exchangeGoogleCodeForProfile: async () => activeProfile,
+  });
+  t.after(() => ctx.cleanup());
+
+  async function oauthSignIn(profile) {
+    activeProfile = profile;
+    const verifier = `pkce_pool_${profile.sub}_verifier_at_least_32_characters_long`;
+    const challenge = crypto.createHash('sha256').update(verifier, 'utf8').digest('base64url');
+    const startRes = await ctx.request(
+      `/api/auth/google/start?code_challenge=${encodeURIComponent(challenge)}&redirect_uri=${encodeURIComponent('photohub://auth/callback')}`,
+      { redirect: 'manual' }
+    );
+    const state = new URL(startRes.headers.location).searchParams.get('state');
+    const cbRes = await ctx.request(
+      `/api/auth/google/callback?code=mock_code&state=${encodeURIComponent(state)}`,
+      { redirect: 'manual' }
+    );
+    const appCode = new URL(cbRes.headers.location).searchParams.get('code');
+    const exRes = await ctx.request('/api/auth/exchange', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: appCode, codeVerifier: verifier }),
+    });
+    assert.equal(exRes.status, 200);
+    return (await exRes.json()).token;
+  }
+
+  const ownerToken = await oauthSignIn({ sub: 'sub-pool-owner-10', email: 'owner10@example.com', name: 'Owner Ten' });
+  const friendToken = await oauthSignIn({ sub: 'sub-pool-friend-10', email: 'friend10@example.com', name: 'Friend Ten' });
+
+  const ownerHeaders = { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' };
+  const friendHeaders = { Authorization: `Bearer ${friendToken}`, 'Content-Type': 'application/json' };
+
+  // 1. Before invite: owner pool total === owner's 10 GB quota
+  const ownerPoolBefore = await (await ctx.request('/api/storage-pool', { headers: ownerHeaders })).json();
+  const ownerMeBefore = await (await ctx.request('/api/me', { headers: ownerHeaders })).json();
+  assert.equal(ownerMeBefore.storage.quotaBytes, 10_000_000_000);
+  assert.equal(ownerPoolBefore.pool.totalQuotaBytes, 10_000_000_000);
+
+  // 2. Invite & join a second 10 GB user -> pool stays strictly 10 GB (never 20 GB)
+  const { invite } = await (await ctx.request('/api/storage-pool/invites', {
+    method: 'POST',
+    headers: ownerHeaders,
+    body: JSON.stringify({ personalCapBytes: null }),
+  })).json();
+  assert.equal(
+    (await ctx.request('/api/storage-pool/join', {
+      method: 'POST',
+      headers: friendHeaders,
+      body: JSON.stringify({ token: invite.token }),
+    })).status,
+    200
+  );
+
+  const ownerPoolAfterJoin = await (await ctx.request('/api/storage-pool', { headers: ownerHeaders })).json();
+  const friendPoolAfterJoin = await (await ctx.request('/api/storage-pool', { headers: friendHeaders })).json();
+  assert.equal(ownerPoolAfterJoin.pool.totalQuotaBytes, 10_000_000_000);
+  assert.equal(friendPoolAfterJoin.pool.totalQuotaBytes, 10_000_000_000);
+
+  // 3. Admin updates owner quota from 10 GB -> 50 GB -> GET /api/storage-pool & GET /api/me immediately report 50 GB for both owner & friend
+  const quotaUpdateRes = await ctx.request(`/api/admin/users/${encodeURIComponent('sub-pool-owner-10')}/quota`, {
+    method: 'PATCH',
+    headers: { 'X-Admin-Key': 'pool-quota-admin-key', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'owner10@example.com', quotaGb: 50, plan: 'pro' }),
+  });
+  assert.equal(quotaUpdateRes.status, 200);
+
+  const ownerPool50 = await (await ctx.request('/api/storage-pool', { headers: ownerHeaders })).json();
+  const friendPool50 = await (await ctx.request('/api/storage-pool', { headers: friendHeaders })).json();
+  const friendMe50 = await (await ctx.request('/api/me', { headers: friendHeaders })).json();
+  assert.equal(ownerPool50.pool.totalQuotaBytes, 50_000_000_000);
+  assert.equal(friendPool50.pool.totalQuotaBytes, 50_000_000_000);
+  assert.equal(friendMe50.storage.quotaBytes, 50_000_000_000);
 });
