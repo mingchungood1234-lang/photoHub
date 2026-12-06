@@ -653,7 +653,10 @@
         link.className = 'popover-item';
         link.href = '/admin';
         link.setAttribute('role', 'menuitem');
-        link.textContent = '🛡️ Admin Dashboard';
+        link.innerHTML =
+          '<span class="popover-icon" aria-hidden="true">' +
+          '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>' +
+          '</span><span class="popover-label">Admin Dashboard</span>';
         anchor.insertAdjacentElement('afterend', link);
       }
     }
@@ -2894,21 +2897,22 @@
     const searchActive = isServerSearchMode();
     const vidCount = state.photos.filter(isVideoPhoto).length;
     const photoCount = state.photos.length - vidCount;
+    const plural = (n, singular, pluralWord) => `${n} ${n === 1 ? singular : pluralWord}`;
     $('galleryCountsText').textContent = isTrashView
-      ? `${state.trashPhotos.length} item(s) in Trash`
+      ? `${plural(state.trashPhotos.length, 'item', 'items')} in Trash`
       : isProtectedView
-        ? `${items.length} protected original(s)`
+        ? `${plural(items.length, 'protected original', 'protected originals')}`
         : isFavoriteView
-          ? `${items.length} favorite(s)`
+          ? `${plural(items.length, 'favorite', 'favorites')}`
           : isAlbumsView && state.activeAlbum
-            ? `${state.activeAlbum.name} · ${items.length} item(s)`
+            ? `${state.activeAlbum.name} · ${plural(items.length, 'item', 'items')}`
             : isMapView
-              ? `${items.length} mapped photo(s)`
+              ? `${plural(items.length, 'mapped photo', 'mapped photos')}`
               : searchActive
                 ? state.isSearchingServer && state.serverSearchQuery !== state.searchQuery.trim()
                   ? `Searching full library for "${state.searchQuery.trim()}"…`
-                  : `${state.serverSearchQuery === state.searchQuery.trim() ? state.serverSearchTotal : items.length} match(es) for "${state.searchQuery.trim()}"`
-                : `${state.totalPhotos} total · ${photoCount} photos · ${vidCount} videos${state.protectedCount > 0 ? ` · ${state.protectedCount} protected` : ''}`;
+                  : `${plural(state.serverSearchQuery === state.searchQuery.trim() ? state.serverSearchTotal : items.length, 'match', 'matches')} for "${state.searchQuery.trim()}"`
+                : `${state.totalPhotos} total · ${plural(photoCount, 'photo', 'photos')} · ${plural(vidCount, 'video', 'videos')}${state.protectedCount > 0 ? ` · ${state.protectedCount} protected` : ''}`;
 
     const container = $('galleryTimeline');
     container.innerHTML = '';
@@ -3036,7 +3040,7 @@
           if (state.isSelectionMode || e.shiftKey) {
             if (!state.isSelectionMode) {
               state.isSelectionMode = true;
-              $('selectModeBtn').textContent = 'Done';
+              ($('selectModeLabel') || $('selectModeBtn')).textContent = 'Done';
             }
             if (e.shiftKey && state.lastSelectedIndex >= 0 && state.lastSelectedIndex < state.visibleFlatPhotos.length) {
               const start = Math.min(state.lastSelectedIndex, idx);
@@ -3601,7 +3605,7 @@
       state.selectedHashes.clear();
       state.lastSelectedIndex = -1;
     }
-    $('selectModeBtn').textContent = state.isSelectionMode ? 'Done' : 'Select';
+    ($('selectModeLabel') || $('selectModeBtn')).textContent = state.isSelectionMode ? 'Done' : 'Select Photos';
     updateSelectionBar();
     renderGallery();
   }
@@ -8039,8 +8043,8 @@
     if ($('sortOrderBtn')) {
       $('sortOrderBtn').addEventListener('click', () => {
         state.sortOrder = state.sortOrder === 'newest' ? 'oldest' : 'newest';
-        $('sortOrderBtn').textContent =
-          state.sortOrder === 'newest' ? '↕ Sort: Newest First' : '↕ Sort: Oldest First';
+        ($('sortOrderLabel') || $('sortOrderBtn')).textContent =
+          state.sortOrder === 'newest' ? 'Sort: Newest First' : 'Sort: Oldest First';
         closeAllPopovers();
         renderGallery();
       });
@@ -8236,7 +8240,7 @@
     $('selectAllProtectedBtn').addEventListener('click', () => {
       if (!state.isSelectionMode) {
         state.isSelectionMode = true;
-        $('selectModeBtn').textContent = 'Done';
+        ($('selectModeLabel') || $('selectModeBtn')).textContent = 'Done';
       }
       for (const p of state.visibleFlatPhotos) {
         if (p.keepOriginalOnDevice) state.selectedHashes.add(p.hash.toLowerCase());

@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/web/styles.css?v=31" />
+  <link rel="stylesheet" href="/web/styles.css?v=32" />
 </head>
 <body>
   <!-- Animated Sunny Boot Splash Screen -->
@@ -116,10 +116,25 @@
               <div class="storage-meter-sub" id="storageSplitLabel">Full Quality · Previews</div>
             </div>
             <div class="popover-divider"></div>
-            <button type="button" class="popover-item" id="popoverThemeBtn" role="menuitem">🌗 Switch Light / Dark Theme</button>
-            <button type="button" class="popover-item" id="popoverAccountBtn" role="menuitem">⚙️ Account &amp; Devices</button>
+            <button type="button" class="popover-item" id="popoverThemeBtn" role="menuitem">
+              <span class="popover-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+              </span>
+              <span class="popover-label">Switch Light / Dark Theme</span>
+            </button>
+            <button type="button" class="popover-item" id="popoverAccountBtn" role="menuitem">
+              <span class="popover-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+              </span>
+              <span class="popover-label">Account &amp; Devices</span>
+            </button>
             <div class="popover-divider"></div>
-            <button type="button" class="popover-item popover-item--danger" id="navSignOutBtn" role="menuitem">Sign Out</button>
+            <button type="button" class="popover-item popover-item--danger" id="navSignOutBtn" role="menuitem">
+              <span class="popover-icon popover-icon--danger" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+              </span>
+              <span class="popover-label">Sign Out</span>
+            </button>
           </div>
         </div>
       </div>
@@ -409,13 +424,24 @@
               </button>
               <div class="dropdown-popover more-popover hidden" id="galleryMoreMenu" role="menu">
                 <div class="popover-section-label">Filters</div>
-                <button type="button" class="popover-item" data-secondary-filter="video" role="menuitem">🎬 Videos</button>
+                <button type="button" class="popover-item" data-secondary-filter="video" role="menuitem">
+                  <span class="popover-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18"/><line x1="7" y1="2" x2="7" y2="22"/><line x1="17" y1="2" x2="17" y2="22"/><line x1="2" y1="12" x2="22" y2="12"/><line x1="2" y1="7" x2="7" y2="7"/><line x1="2" y1="17" x2="7" y2="17"/><line x1="17" y1="17" x2="22" y2="17"/><line x1="17" y1="7" x2="22" y2="7"/></svg>
+                  </span>
+                  <span class="popover-label">Videos</span>
+                </button>
                 <button type="button" class="popover-item" data-secondary-filter="protected" id="protectedFilterBtn" role="menuitem">
-                  <span>🛡 Protected Originals</span>
+                  <span class="popover-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+                  </span>
+                  <span class="popover-label">Protected Originals</span>
                   <span id="protectedCountBadge" class="pill-count pill-count--mint hidden">0</span>
                 </button>
                 <button type="button" class="popover-item" data-secondary-filter="trash" id="trashFilterBtn" role="menuitem">
-                  <span>🗑 Trash</span>
+                  <span class="popover-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>
+                  </span>
+                  <span class="popover-label">Trash</span>
                   <span id="trashCountBadge" class="pill-count hidden">0</span>
                 </button>
                 <div class="popover-divider"></div>
@@ -428,13 +454,13 @@
                   aria-label="Sync Now — check cloud for new files"
                 >
                   <span class="sync-item-icon" aria-hidden="true">
-                    <svg class="refresh-svg sync-svg-refresh" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                    <svg class="refresh-svg sync-svg-refresh" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
                       <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
                       <path d="M3 3v5h5" />
                       <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
                       <path d="M16 16h5v5" />
                     </svg>
-                    <svg class="sync-svg-check hidden" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                    <svg class="sync-svg-check hidden" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
                       <polyline points="20 6 9 17 4 12" />
                     </svg>
                   </span>
@@ -444,19 +470,39 @@
                   </span>
                 </button>
                 <div class="popover-divider"></div>
-                <button type="button" class="popover-item" id="selectModeBtn" role="menuitem">☑ Select Photos</button>
-                <button type="button" class="popover-item" id="sortOrderBtn" role="menuitem">↕ Sort: Newest First</button>
+                <button type="button" class="popover-item" id="selectModeBtn" role="menuitem">
+                  <span class="popover-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+                  </span>
+                  <span class="popover-label" id="selectModeLabel">Select Photos</span>
+                </button>
+                <button type="button" class="popover-item" id="sortOrderBtn" role="menuitem">
+                  <span class="popover-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m21 16-4 4-4-4"/><path d="M17 20V4"/><path d="m3 8 4-4 4 4"/><path d="M7 4v16"/></svg>
+                  </span>
+                  <span class="popover-label" id="sortOrderLabel">Sort: Newest First</span>
+                </button>
                 <div class="popover-group-row">
-                  <span class="muted-text" style="font-size:0.74rem;font-weight:700;">Group</span>
-                  <div class="segmented-control segmented-control--sm" id="groupingControl">
+                  <span class="popover-group-label">Group</span>
+                  <div class="segmented-control segmented-control--sm popover-segmented" id="groupingControl">
                     <button type="button" class="seg-btn is-active" data-group="day">Day</button>
                     <button type="button" class="seg-btn" data-group="month">Month</button>
                     <button type="button" class="seg-btn" data-group="year">Year</button>
                   </div>
                 </div>
                 <div class="popover-divider"></div>
-                <button type="button" class="popover-item" id="cleanupBtn" role="menuitem">✨ Clean Up Photos</button>
-                <button type="button" class="popover-item" id="manageSharesBtn" role="menuitem">🔗 Shared Links</button>
+                <button type="button" class="popover-item" id="cleanupBtn" role="menuitem">
+                  <span class="popover-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/></svg>
+                  </span>
+                  <span class="popover-label">Clean Up Photos</span>
+                </button>
+                <button type="button" class="popover-item" id="manageSharesBtn" role="menuitem">
+                  <span class="popover-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+                  </span>
+                  <span class="popover-label">Shared Links</span>
+                </button>
               </div>
             </div>
           </div>
@@ -1027,6 +1073,6 @@
     </div>
   </footer>
 
-  <script src="/web/app.js?v=32" defer></script>
+  <script src="/web/app.js?v=33" defer></script>
 </body>
 </html>
