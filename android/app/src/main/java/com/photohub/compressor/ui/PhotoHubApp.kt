@@ -60,9 +60,30 @@ fun PhotoHubApp() {
     }
 
     var selectedTab by remember { mutableIntStateOf(0) }
+    var showReplayOnboarding by remember { mutableStateOf(false) }
     val compressVm: CompressViewModel = viewModel()
     val serverVm: ServerGalleryViewModel = viewModel()
     val settingsVm: SettingsViewModel = viewModel()
+
+    if (showReplayOnboarding) {
+        OnboardingScreen(
+            initialMode = settingsState.backupStorageMode,
+            isReplay = true,
+            onComplete = { chosenMode ->
+                settings.setBackupStorageMode(chosenMode)
+                if (chosenMode == com.photohub.compressor.data.BackupStorageMode.BACKUP_ONLY) {
+                    bgManager.clearAllStagedItems()
+                }
+                showReplayOnboarding = false
+            },
+            onOpenCloudGallery = {
+                showReplayOnboarding = false
+                selectedTab = 1
+            },
+            onDismissReplay = { showReplayOnboarding = false }
+        )
+        return
+    }
 
     LaunchedEffect(settingsState.isSignedIn) {
         authManager.refreshGatewayRouteAndStorage()
@@ -132,7 +153,10 @@ fun PhotoHubApp() {
                 when (tab) {
                     0 -> CompressScreen(viewModel = compressVm, settings = settings, bgManager = bgManager)
                     1 -> ServerGalleryScreen(viewModel = serverVm, syncManager = syncManager)
-                    2 -> SettingsScreen(viewModel = settingsVm)
+                    2 -> SettingsScreen(
+                        viewModel = settingsVm,
+                        onReplayTutorial = { showReplayOnboarding = true }
+                    )
                 }
             }
         }

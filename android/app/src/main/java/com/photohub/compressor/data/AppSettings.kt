@@ -85,6 +85,8 @@ data class AppSettingsState(
     val userPlan: String = "free",
     val backupStorageMode: BackupStorageMode = BackupStorageMode.OPTIMIZE_STORAGE,
     val hasCompletedOnboarding: Boolean = false,
+    val hasSeenTrashPrePrompt: Boolean = false,
+    val hasCompletedTestRun: Boolean = false,
     val proxyFormat: ProxyFormat = ProxyFormat.HEIC,
     val proxyMaxPixelSize: Int = 0,
     val proxyQuality: Float = 0.72f,
@@ -96,7 +98,8 @@ data class AppSettingsState(
     val candidateSortMode: CandidateSortMode = CandidateSortMode.LARGEST_VIDEOS_FIRST,
     val cachedServerSpaceSavedBytes: Long = 0L,
     val cachedServerProxiedCount: Int = 0,
-    val serverGatewayUrl: String = ""
+    val serverGatewayUrl: String = "",
+    val customServerUrl: String = ""
 ) {
     val uploadMode: UploadMode
         get() = if (serverS3Enabled) UploadMode.S3_PRESIGNED else UploadMode.DIRECT_VPS
@@ -120,8 +123,12 @@ data class AppSettingsState(
         get() = backupStorageMode == BackupStorageMode.BACKUP_ONLY
 
     val gatewayUrl: String?
-        get() = validateServerGatewayUrl(serverGatewayUrl)
+        get() = normalizeUrl(customServerUrl, defaultScheme = "https")
+            ?: validateServerGatewayUrl(serverGatewayUrl)
             ?: normalizeUrl(BuildConfig.PHOTOHUB_GATEWAY_URL, defaultScheme = "https")
+
+    val isUsingCustomServer: Boolean
+        get() = normalizeUrl(customServerUrl, defaultScheme = "https") != null
 
     val normalizedBaseUrl: String?
         get() = normalizeUrl(assignedServerUrl, defaultScheme = "http") ?: gatewayUrl
@@ -196,6 +203,8 @@ class AppSettings private constructor(context: Context) {
     private object PrefKeys {
         const val BACKUP_STORAGE_MODE = "backupStorageMode"
         const val HAS_COMPLETED_ONBOARDING = "hasCompletedOnboarding"
+        const val HAS_SEEN_TRASH_PRE_PROMPT = "hasSeenTrashPrePrompt"
+        const val HAS_COMPLETED_TEST_RUN = "hasCompletedTestRun"
         const val SERVER_S3_ENABLED = "serverS3Enabled"
         const val USER_PLAN = "userPlan"
         const val PROXY_FORMAT = "proxyFormat"
@@ -210,6 +219,7 @@ class AppSettings private constructor(context: Context) {
         const val CACHED_SERVER_SPACE_SAVED = "cachedServerSpaceSavedBytes"
         const val CACHED_SERVER_PROXIED_COUNT = "cachedServerProxiedCount"
         const val SERVER_GATEWAY_URL = "photohub_server_gateway_url"
+        const val CUSTOM_SERVER_URL = "photohub_custom_server_url"
         const val LAST_CLIENT_CONFIG_SYNC_MS = "photohub_last_client_config_sync_ms"
     }
 
@@ -238,6 +248,8 @@ class AppSettings private constructor(context: Context) {
             prefs.getString(PrefKeys.BACKUP_STORAGE_MODE, BackupStorageMode.OPTIMIZE_STORAGE.rawValue)
         ),
         hasCompletedOnboarding = prefs.getBoolean(PrefKeys.HAS_COMPLETED_ONBOARDING, false),
+        hasSeenTrashPrePrompt = prefs.getBoolean(PrefKeys.HAS_SEEN_TRASH_PRE_PROMPT, false),
+        hasCompletedTestRun = prefs.getBoolean(PrefKeys.HAS_COMPLETED_TEST_RUN, false),
         proxyFormat = ProxyFormat.fromRaw(prefs.getString(PrefKeys.PROXY_FORMAT, ProxyFormat.HEIC.rawValue)),
         proxyMaxPixelSize = prefs.getInt(PrefKeys.PROXY_MAX_PX, 0),
         proxyQuality = prefs.getFloat(PrefKeys.PROXY_QUALITY, 0.72f),
@@ -253,7 +265,8 @@ class AppSettings private constructor(context: Context) {
         candidateSortMode = CandidateSortMode.fromRaw(
             prefs.getString(PrefKeys.SORT_MODE, CandidateSortMode.LARGEST_VIDEOS_FIRST.rawValue)
         ),
-        serverGatewayUrl = prefs.getString(PrefKeys.SERVER_GATEWAY_URL, "").orEmpty().trim().trimEnd('/')
+        serverGatewayUrl = prefs.getString(PrefKeys.SERVER_GATEWAY_URL, "").orEmpty().trim().trimEnd('/'),
+        customServerUrl = prefs.getString(PrefKeys.CUSTOM_SERVER_URL, "").orEmpty().trim().trimEnd('/')
     )
 
     fun applyGoogleSession(
@@ -433,6 +446,29 @@ class AppSettings private constructor(context: Context) {
                 cachedServerProxiedCount = 0
             )
         }
+    }
+
+    fun setCustomServerUrl(raw: String): Boolean {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) {
+            prefs.edit().remove(PrefKeys.CUSTOM_SERVER_URL).apply()
+            _state.update { it.copy(customServerUrl = "") }
+            return true
+        }
+        val normalized = AppSettingsState.normalizeUrl(trimmed, defaultScheme = "https") ?: return false
+        prefs.edit().putString(PrefKeys.CUSTOM_SERVER_URL, normalized).apply()
+        _state.update { it.copy(customServerUrl = normalized) }
+        return true
+    }
+
+    fun markTrashPrePromptSeen() {
+        prefs.edit().putBoolean(PrefKeys.HAS_SEEN_TRASH_PRE_PROMPT, true).apply()
+        _state.update { it.copy(hasSeenTrashPrePrompt = true) }
+    }
+
+    fun markTestRunCompleted() {
+        prefs.edit().putBoolean(PrefKeys.HAS_COMPLETED_TEST_RUN, true).apply()
+        _state.update { it.copy(hasCompletedTestRun = true) }
     }
 
     fun setBackupStorageMode(mode: BackupStorageMode) {

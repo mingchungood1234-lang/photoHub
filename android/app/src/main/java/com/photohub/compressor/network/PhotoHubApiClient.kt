@@ -2505,6 +2505,39 @@ class PhotoHubApiClient(
         }
     }
 
+    data class BillingStatusSummary(
+        val planId: String,
+        val planName: String,
+        val status: String,
+        val quotaBytes: Long?,
+        val usedBytes: Long?,
+        val provider: String?
+    )
+
+    suspend fun fetchBillingStatus(): BillingStatusSummary? = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url(makeUrl("/api/billing/status"))
+                .applyAuth()
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching null
+                val json = JSONObject(resp.body?.string().orEmpty())
+                val planObj = json.optJSONObject("plan")
+                val storageObj = json.optJSONObject("storage")
+                BillingStatusSummary(
+                    planId = json.optString("planId").ifBlank { planObj?.optString("id").orEmpty().ifBlank { "free" } },
+                    planName = planObj?.optString("name").orEmpty().ifBlank { json.optString("planName").ifBlank { "Free" } },
+                    status = json.optString("status").ifBlank { "active" },
+                    quotaBytes = storageObj?.let { if (it.has("quotaBytes") && !it.isNull("quotaBytes")) it.optLong("quotaBytes") else null },
+                    usedBytes = storageObj?.let { if (it.has("usedBytes") && !it.isNull("usedBytes")) it.optLong("usedBytes") else null },
+                    provider = json.optString("provider").takeIf { it.isNotBlank() }
+                )
+            }
+        }.getOrNull()
+    }
+
     suspend fun deleteAccount() = withContext(Dispatchers.IO) {
         val payload = JSONObject().apply { put("confirm", "DELETE") }.toString()
         val req = Request.Builder()

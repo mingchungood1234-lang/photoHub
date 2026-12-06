@@ -46,6 +46,7 @@ data class DuplicateCleanerUiState(
     val selectedDeleteIds: Set<String> = emptySet(),
     val thumbnails: Map<String, Bitmap> = emptyMap(),
     val trashPromptRequest: TrashPromptRequest? = null,
+    val pendingTrashQueue: List<List<String>> = emptyList(),
     val completedRemovedCount: Int = 0,
     val completedFreedBytes: Long = 0L,
     val statusMessage: String? = null,
@@ -72,6 +73,9 @@ data class CompressUiState(
     val inspectionBusyId: String? = null,
     val shareFileReady: java.io.File? = null,
     val pendingDeleteIds: List<String> = emptyList(),
+    val pendingTrashQueue: List<List<String>> = emptyList(),
+    val activeTrashBatchIndex: Int = 0,
+    val totalTrashBatches: Int = 0,
     val trashPromptRequest: TrashPromptRequest? = null,
     val isAwaitingDeleteConfirmation: Boolean = false,
     val deleteErrorAlertMessage: String? = null,
@@ -618,10 +622,10 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
                         onTrashConfirmed(silentlyDeleted, silent = true)
                     }
                     if (remaining.isNotEmpty()) {
-                        triggerTrashConfirmation(remaining)
+                        openStagedCleanupPreview()
                     }
                 } else {
-                    triggerTrashConfirmation(pendingIds)
+                    openStagedCleanupPreview()
                 }
             } else if (failures > 0 && _uiState.value.statusBanner == null) {
                 val msg = if (backupOnly) {
@@ -798,13 +802,71 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(completedCount = it.completedCount + 1) }
     }
 
+    /**
+     * Enforces the strict 4-step Pre-Trash Verification Gate before any URI can enter
+     * the Review sheet or a MediaStore.createTrashRequest() batch:
+     *  1. Server upload succeeded and SHA-256 / ETag verified (staged with valid masterSha256).
+     *  2. Server asset record confirmed saved (verifiedAtMs > 0).
+     *  3. Local compressed proxy written to MediaStore and verified readable (> 0 bytes).
+     *  4. LocalProxyTracker has persisted the local-to-server proxy mapping.
+     */
+    private fun filterVerifiedForTrash(
+        stagedItems: List<StagedCleanupItem>,
+        onlyIds: Set<String>? = null
+    ): List<StagedCleanupItem> {
+        val excludedIds = tracker.allKeepOriginalAlwaysIds()
+        val filteredStaged = if (onlyIds != null) {
+            stagedItems.filter { it.id in onlyIds }
+        } else {
+            stagedItems
+        }
+        val inputs = filteredStaged.map { item ->
+            val proxyId = tracker.trackedProxyAssetId(item.masterSha256)
+            val proxyReadableBytes = mediaService.verifyLocalProxyReadableBytes(proxyId)
+            PreTrashVerificationInput(
+                assetId = item.id,
+                serverUploadChecksumVerified = item.masterSha256.isNotBlank(),
+                serverAssetConfirmed = item.verifiedAtMs > 0L,
+                localProxyUri = proxyId,
+                localProxyReadableBytes = proxyReadableBytes,
+                trackerMappingPersisted = tracker.hasPersistedProxyMapping(item.masterSha256)
+            )
+        }
+        val eligibleIds = TrashBatchPlanner.filterEligibleForReview(inputs, excludedIds)
+            .map { it.assetId }
+            .toSet()
+        return filteredStaged.filter { it.id in eligibleIds }
+    }
+
+    fun keepOriginalAlways(assetId: String) {
+        tracker.markKeepOriginalAlways(assetId)
+        bgManager.removeStagedItems(setOf(assetId))
+        _uiState.update { prev ->
+            val updatedPreview = prev.cleanupPreviewItems
+                ?.filterNot { it.id == assetId }
+                ?.takeIf { it.isNotEmpty() }
+            prev.copy(
+                cleanupPreviewItems = updatedPreview,
+                pendingDeleteIds = prev.pendingDeleteIds.filterNot { it == assetId },
+                candidates = prev.candidates.filterNot { it.id == assetId },
+                statusBanner = "Marked as Keep Original Always · This photo won't be suggested for cleanup."
+            )
+        }
+    }
+
     fun openStagedCleanupPreview() {
         val staged = bgManager.state.value.stagedItems
         if (staged.isEmpty()) return
         _uiState.update { it.copy(isLoadingCleanupPreview = true) }
         viewModelScope.launch(Dispatchers.IO) {
+            val excludedIds = tracker.allKeepOriginalAlwaysIds()
+            val excludedStagedIds = staged.filter { it.id in excludedIds }.map { it.id }.toSet()
+            if (excludedStagedIds.isNotEmpty()) {
+                bgManager.removeStagedItems(excludedStagedIds)
+            }
+
             val liveIds = mediaService.fetchLiveAssetIds(staged.map { it.id }).map { it.toString() }.toSet()
-            val liveStaged = staged.filter { it.id in liveIds }
+            val liveStaged = staged.filter { it.id in liveIds && it.id !in excludedIds }
             if (liveStaged.isEmpty()) {
                 bgManager.clearAllStagedItems()
                 withContext(Dispatchers.Main) {
@@ -812,8 +874,23 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
                 }
                 return@launch
             }
-            val previews = liveStaged.mapIndexed { idx, item ->
-                val bmp = if (idx < 24) {
+
+            val verifiedStaged = filterVerifiedForTrash(liveStaged)
+            if (verifiedStaged.isEmpty()) {
+                withContext(Dispatchers.Main) {
+                    _uiState.update {
+                        it.copy(
+                            isLoadingCleanupPreview = false,
+                            cleanupPreviewItems = null,
+                            statusBanner = "No items passed the 4-step backup & local proxy verification gate yet."
+                        )
+                    }
+                }
+                return@launch
+            }
+
+            val previews = verifiedStaged.mapIndexed { idx, item ->
+                val bmp = if (idx < 30) {
                     runCatching {
                         mediaService.loadThumbnail(android.net.Uri.parse(item.id), sizePx = 180)
                     }.getOrNull()
@@ -842,61 +919,87 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(cleanupPreviewItems = null, isLoadingCleanupPreview = false) }
     }
 
-    fun confirmCleanupPreviewAndDelete() {
+    fun confirmCleanupPreviewAndDelete(selectedIds: List<String>? = null) {
         val items = _uiState.value.cleanupPreviewItems ?: return
+        val chosen = if (selectedIds != null) {
+            val selectedSet = selectedIds.toSet()
+            items.filter { it.id in selectedSet }
+        } else {
+            items
+        }
         _uiState.update { it.copy(cleanupPreviewItems = null) }
-        val ids = items.map { it.id }
-        val totalSaved = items.sumOf { it.savedBytes.coerceAtLeast(0L) }
+        if (chosen.isEmpty()) return
+        val ids = chosen.map { it.id }
+        val totalSaved = chosen.sumOf { it.savedBytes.coerceAtLeast(0L) }
         _uiState.update {
             it.copy(
                 pendingDeleteIds = ids,
-                totalSavedBytes = if (it.totalSavedBytes == 0L) totalSaved else it.totalSavedBytes
+                totalSavedBytes = totalSaved
             )
         }
         triggerTrashConfirmation(ids)
     }
 
     fun triggerStagedOvernightCleanupPrompt() {
-        val staged = bgManager.state.value.stagedItems
-        if (staged.isEmpty()) return
-        val liveIds = mediaService.fetchLiveAssetIds(staged.map { it.id }).map { it.toString() }
-        if (liveIds.isEmpty()) {
-            bgManager.clearAllStagedItems()
-            return
-        }
-        val savedTotal = if (_uiState.value.totalSavedBytes == 0L) bgManager.state.value.stagedSavedBytes else _uiState.value.totalSavedBytes
-        _uiState.update {
-            it.copy(
-                pendingDeleteIds = liveIds,
-                totalSavedBytes = savedTotal
-            )
-        }
-        triggerTrashConfirmation(liveIds)
+        openStagedCleanupPreview()
     }
 
     fun handleNotificationOpenCleanup() {
         bgManager.consumeOpenCleanupFlag()
         if (_uiState.value.isProcessing) return
-        val pending = _uiState.value.pendingDeleteIds
-        if (pending.isNotEmpty()) {
-            triggerTrashConfirmation(pending)
-        } else if (bgManager.state.value.stagedItems.isNotEmpty()) {
-            triggerStagedOvernightCleanupPrompt()
+        if (bgManager.state.value.stagedItems.isNotEmpty() || _uiState.value.pendingDeleteIds.isNotEmpty()) {
+            openStagedCleanupPreview()
         }
     }
 
     fun triggerTrashConfirmation(targetIds: List<String>) {
         if (targetIds.isEmpty() || _uiState.value.isAwaitingDeleteConfirmation) return
-        val savedStr = Formatter.formatFileSize(context, _uiState.value.totalSavedBytes.coerceAtLeast(0L))
+        _uiState.update { it.copy(isAwaitingDeleteConfirmation = true) }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val staged = bgManager.state.value.stagedItems
+            val verifiedItems = filterVerifiedForTrash(staged, onlyIds = targetIds.toSet())
+            val verifiedIds = verifiedItems.map { it.id }
+            if (verifiedIds.isEmpty()) {
+                withContext(Dispatchers.Main) {
+                    _uiState.update {
+                        it.copy(
+                            isAwaitingDeleteConfirmation = false,
+                            statusBanner = "Skipped cleanup: items must pass 4-step backup & proxy verification first."
+                        )
+                    }
+                }
+                return@launch
+            }
+
+            val chunks = TrashBatchPlanner.chunkForTrashRequest(verifiedIds)
+            val firstBatch = chunks.first()
+            val remainingChunks = chunks.drop(1)
+
+            withContext(Dispatchers.Main) {
+                _uiState.update {
+                    it.copy(
+                        pendingTrashQueue = remainingChunks,
+                        activeTrashBatchIndex = 1,
+                        totalTrashBatches = chunks.size
+                    )
+                }
+                launchTrashBatch(firstBatch, batchIndex = 1, totalBatches = chunks.size)
+            }
+        }
+    }
+
+    private fun launchTrashBatch(batchIds: List<String>, batchIndex: Int, totalBatches: Int) {
+        val batchPrefix = if (totalBatches > 1) "Batch $batchIndex of $totalBatches · " else ""
         _uiState.update {
             it.copy(
                 isAwaitingDeleteConfirmation = true,
-                statusBanner = "Backed up & SHA-256 verified! Confirm Android Trash popup to remove ${targetIds.size} original photo(s) (~$savedStr)."
+                statusBanner = "${batchPrefix}Confirm Android Trash popup to move ${batchIds.size} verified original(s) to Trash (30 days)."
             )
         }
 
         try {
-            when (val res = mediaService.prepareTrashOrDeleteOriginals(targetIds)) {
+            when (val res = mediaService.prepareTrashOrDeleteOriginals(batchIds)) {
                 is TrashOrDeleteRequestResult.DeletedImmediately -> {
                     onTrashConfirmed(res.deletedIds)
                 }
@@ -915,6 +1018,9 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
             _uiState.update {
                 it.copy(
                     isAwaitingDeleteConfirmation = false,
+                    pendingTrashQueue = emptyList(),
+                    activeTrashBatchIndex = 0,
+                    totalTrashBatches = 0,
                     deleteErrorAlertMessage = err.localizedMessage ?: "Failed to trigger Trash confirmation."
                 )
             }
@@ -930,16 +1036,26 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
         val stagedSaved = bgManager.state.value.stagedItems
             .filter { it.id in deletedSet }
             .sumOf { it.savedBytes.coerceAtLeast(0L) }
-        val freed = if (_uiState.value.totalSavedBytes > 0L) _uiState.value.totalSavedBytes else stagedSaved
+        val freed = if (stagedSaved > 0L) stagedSaved else _uiState.value.totalSavedBytes
 
+        // Persist progress immediately after each confirmed chunk
         bgManager.removeStagedItems(deletedSet)
         val freedStr = Formatter.formatFileSize(context, freed.coerceAtLeast(0L))
+
+        val nextQueue = _uiState.value.pendingTrashQueue
+        val nextBatch = nextQueue.firstOrNull()
+        val remainingQueue = if (nextQueue.isNotEmpty()) nextQueue.drop(1) else emptyList()
+        val nextBatchIndex = _uiState.value.activeTrashBatchIndex + 1
+        val totalBatches = _uiState.value.totalTrashBatches
 
         _uiState.update { prev ->
             val remainingPending = prev.pendingDeleteIds.filterNot { it in deletedSet }
             prev.copy(
-                isAwaitingDeleteConfirmation = false,
+                isAwaitingDeleteConfirmation = nextBatch != null,
                 trashPromptRequest = null,
+                pendingTrashQueue = remainingQueue,
+                activeTrashBatchIndex = if (nextBatch != null) nextBatchIndex else 0,
+                totalTrashBatches = if (nextBatch != null) totalBatches else 0,
                 candidates = prev.candidates.filterNot { it.id in deletedSet },
                 pendingDeleteIds = remainingPending,
                 recentlyDeletedNoticeCount = if (silent) prev.recentlyDeletedNoticeCount else prev.recentlyDeletedNoticeCount + deletedSet.size,
@@ -949,6 +1065,8 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
                         "Verified & silently freed $freedStr across ${deletedSet.size} original(s)."
                     silent ->
                         "Silently deleted ${deletedSet.size} original(s). ${remainingPending.size} remain."
+                    nextBatch != null ->
+                        "Batch ${nextBatchIndex - 1} of $totalBatches moved to Trash · Preparing next ${nextBatch.size} item(s)…"
                     remainingPending.isEmpty() ->
                         "Verified & moved ${deletedSet.size} original(s) ($freedStr) to Trash (30 days)."
                     else ->
@@ -956,43 +1074,52 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
                 }
             )
         }
+
+        if (nextBatch != null) {
+            launchTrashBatch(nextBatch, batchIndex = nextBatchIndex, totalBatches = totalBatches)
+        }
     }
 
     fun onTrashCancelled(targetIds: List<String>) {
         val targetSet = targetIds.toSet()
-        bgManager.removeStagedItems(targetSet)
+        // Keep items staged in BackgroundBackupManager as BackedUpPendingCleanup so the user
+        // can retry freeing space anytime without re-uploading!
         _uiState.update { prev ->
             prev.copy(
                 isAwaitingDeleteConfirmation = false,
                 trashPromptRequest = null,
-                pendingDeleteIds = prev.pendingDeleteIds.filterNot { it in targetSet },
+                pendingTrashQueue = emptyList(),
+                activeTrashBatchIndex = 0,
+                totalTrashBatches = 0,
                 candidates = prev.candidates.map {
                     if (it.id in targetSet) {
                         it.copy(
-                            state = PhotoCompressionState.Skipped("Backed up (SHA-256) · Kept on phone"),
+                            state = PhotoCompressionState.Skipped("BackedUpPendingCleanup"),
                             isSelected = false
                         )
                     } else {
                         it
                     }
                 },
-                statusBanner = "Originals kept on phone (safely backed up on server)."
+                statusBanner = "Backed up · Pending cleanup. Tap Free Up Space anytime to retry."
             )
         }
     }
 
     fun dismissPendingDeleteAfterError() {
         val pendingSet = _uiState.value.pendingDeleteIds.toSet()
-        bgManager.removeStagedItems(pendingSet)
         _uiState.update { prev ->
             prev.copy(
                 isAwaitingDeleteConfirmation = false,
                 pendingDeleteIds = emptyList(),
+                pendingTrashQueue = emptyList(),
+                activeTrashBatchIndex = 0,
+                totalTrashBatches = 0,
                 deleteErrorAlertMessage = null,
                 candidates = prev.candidates.map {
                     if (it.id in pendingSet) {
                         it.copy(
-                            state = PhotoCompressionState.Skipped("Backed up (SHA-256) · Original kept"),
+                            state = PhotoCompressionState.Skipped("BackedUpPendingCleanup"),
                             isSelected = false
                         )
                     } else {
@@ -1103,13 +1230,26 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
         if (targets.isEmpty() || current.isDeleting) return
 
         val targetIds = targets.map { it.id }
+        val chunks = TrashBatchPlanner.chunkForTrashRequest(targetIds)
+        if (chunks.isEmpty()) return
+        val firstBatch = chunks.first()
+        val remainingChunks = chunks.drop(1)
         _duplicateCleanerState.update {
-            it.copy(isDeleting = true, errorMessage = null, statusMessage = null)
+            it.copy(
+                isDeleting = true,
+                pendingTrashQueue = remainingChunks,
+                errorMessage = null,
+                statusMessage = null
+            )
         }
 
+        launchDuplicateTrashBatch(firstBatch)
+    }
+
+    private fun launchDuplicateTrashBatch(batchIds: List<String>) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                when (val res = mediaService.prepareTrashOrDeleteOriginals(targetIds)) {
+                when (val res = mediaService.prepareTrashOrDeleteOriginals(batchIds)) {
                     is TrashOrDeleteRequestResult.DeletedImmediately -> {
                         withContext(Dispatchers.Main) {
                             onDuplicateTrashConfirmed(res.deletedIds)
@@ -1130,6 +1270,7 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
                 _duplicateCleanerState.update {
                     it.copy(
                         isDeleting = false,
+                        pendingTrashQueue = emptyList(),
                         errorMessage = err.localizedMessage ?: "Could not remove duplicate photos."
                     )
                 }
@@ -1159,10 +1300,15 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
             if (remaining.size >= 2) grp.copy(items = remaining) else null
         } ?: emptyList()
 
+        val nextQueue = prev.pendingTrashQueue
+        val nextBatch = nextQueue.firstOrNull()
+        val remainingQueue = if (nextQueue.isNotEmpty()) nextQueue.drop(1) else emptyList()
+
         _duplicateCleanerState.update {
             it.copy(
-                isDeleting = false,
+                isDeleting = nextBatch != null,
                 trashPromptRequest = null,
+                pendingTrashQueue = remainingQueue,
                 selectedDeleteIds = it.selectedDeleteIds - deletedSet,
                 completedRemovedCount = it.completedRemovedCount + deletedSet.size,
                 completedFreedBytes = it.completedFreedBytes + freedBytes,
@@ -1176,8 +1322,12 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
                 candidates = it.candidates.filterNot { c -> c.id in deletedSet },
                 recentlyDeletedNoticeCount = it.recentlyDeletedNoticeCount + deletedSet.size,
                 recentlyDeletedNoticeBytes = it.recentlyDeletedNoticeBytes + freedBytes,
-                statusBanner = "Removed ${deletedSet.size} duplicate photo(s) (~$freedStr freed)."
+                statusBanner = "Moved ${deletedSet.size} duplicate photo(s) to Trash (~$freedStr freed)."
             )
+        }
+
+        if (nextBatch != null) {
+            launchDuplicateTrashBatch(nextBatch)
         }
     }
 
@@ -1186,7 +1336,8 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
             it.copy(
                 isDeleting = false,
                 trashPromptRequest = null,
-                statusMessage = "Removal cancelled — no duplicates were deleted."
+                pendingTrashQueue = emptyList(),
+                statusMessage = "Removal cancelled — no duplicates were moved to Trash."
             )
         }
     }

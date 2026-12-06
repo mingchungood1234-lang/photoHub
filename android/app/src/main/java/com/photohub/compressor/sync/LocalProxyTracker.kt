@@ -92,6 +92,7 @@ class LocalProxyTracker private constructor(context: Context) {
         .filter { it.isNotBlank() }
         .toMutableSet()
     private val pendingProtectionSyncMasters = loadSet(KEY_PENDING_PROTECTION_SYNC)
+    private val keepOriginalAlwaysIds = loadSet(KEY_KEEP_ORIGINAL_ALWAYS_IDS)
     private val masterSizeBytesByHash = loadLongMap(KEY_MASTER_SIZE_BYTES)
     private val proxySizeBytesByAsset = loadLongMap(KEY_PROXY_SIZE_BYTES)
     private val _reconciledSpaceSavedBytes = MutableStateFlow(prefs.getLong(KEY_RECONCILED_SAVED_BYTES, 0L))
@@ -103,6 +104,41 @@ class LocalProxyTracker private constructor(context: Context) {
 
     fun isKnownProxy(assetId: String): Boolean = synchronized(lock) {
         assetIds.contains(assetId)
+    }
+
+    fun markKeepOriginalAlways(assetId: String) {
+        val clean = assetId.trim()
+        if (clean.isEmpty()) return
+        synchronized(lock) {
+            if (keepOriginalAlwaysIds.add(clean)) {
+                saveSet(KEY_KEEP_ORIGINAL_ALWAYS_IDS, keepOriginalAlwaysIds)
+            }
+        }
+    }
+
+    fun isKeptOriginalAlways(assetId: String): Boolean = synchronized(lock) {
+        keepOriginalAlwaysIds.contains(assetId.trim())
+    }
+
+    fun allKeepOriginalAlwaysIds(): Set<String> = synchronized(lock) {
+        HashSet(keepOriginalAlwaysIds)
+    }
+
+    fun hasPersistedProxyMapping(masterHash: String): Boolean {
+        val norm = masterHash.trim().lowercase()
+        if (norm.isEmpty()) return false
+        return synchronized(lock) {
+            val proxyAssetId = masterToAssetId[norm]
+            !proxyAssetId.isNullOrBlank() && assetToMaster[proxyAssetId]?.equals(norm, ignoreCase = true) == true
+        }
+    }
+
+    fun trackedProxyAssetId(forMasterHash: String): String? {
+        val norm = forMasterHash.trim().lowercase()
+        if (norm.isEmpty()) return null
+        return synchronized(lock) {
+            masterToAssetId[norm]?.takeIf { it.isNotBlank() }
+        }
     }
 
     fun allTrackedProxyAssetToMaster(): Map<String, String> = synchronized(lock) {
@@ -920,6 +956,7 @@ class LocalProxyTracker private constructor(context: Context) {
         private const val KEY_RESTORED_ASSET_TO_MASTER = "photohub_restored_asset_to_master"
         private const val KEY_UPLOADED_ORIGINAL_MASTER_TO_ASSET = "photohub_uploaded_original_master_to_asset"
         private const val KEY_PENDING_PROTECTION_SYNC = "photohub_pending_protection_sync_masters"
+        private const val KEY_KEEP_ORIGINAL_ALWAYS_IDS = "photohub_keep_original_always_ids"
         private const val KEY_MASTER_SIZE_BYTES = "photohub_proxy_master_size_bytes"
         private const val KEY_PROXY_SIZE_BYTES = "photohub_proxy_local_size_bytes"
         private const val KEY_RECONCILED_SAVED_BYTES = "photohub_reconciled_space_saved_bytes"

@@ -1,14 +1,20 @@
 package com.photohub.compressor.ui.screens
 
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CloudUpload
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -22,6 +28,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.photohub.compressor.auth.GoogleAuthManager
+import com.photohub.compressor.data.AppSettings
 import com.photohub.compressor.data.AppSettingsState
 import com.photohub.compressor.ui.components.GradientPrimaryButton
 import com.photohub.compressor.ui.components.MascotMood
@@ -96,8 +103,14 @@ fun SignInScreen(
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                var showAdvancedServer by remember { mutableStateOf(false) }
+                var customUrlInput by remember(settingsState.customServerUrl) {
+                    mutableStateOf(settingsState.customServerUrl)
+                }
+                var customUrlFeedback by remember { mutableStateOf<String?>(null) }
+
                 GradientPrimaryButton(
                     text = if (isAuthenticating) "Signing in…" else "Continue with Google",
                     icon = Icons.Rounded.AccountCircle,
@@ -114,6 +127,105 @@ fun SignInScreen(
                         color = MaterialTheme.colorScheme.error,
                         textAlign = TextAlign.Center
                     )
+                }
+
+                // Expandable Self-Hosted / Custom Server (Advanced) toggle (collapsed by default)
+                TextButton(onClick = { showAdvancedServer = !showAdvancedServer }) {
+                    Text(
+                        text = "Self-Hosted / Custom Server (Advanced)",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Icon(
+                        imageVector = if (showAdvancedServer) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                AnimatedVisibility(visible = showAdvancedServer) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = customUrlInput,
+                                onValueChange = {
+                                    customUrlInput = it
+                                    customUrlFeedback = null
+                                },
+                                label = { Text("Custom Server URL") },
+                                placeholder = { Text("https://photos.yourdomain.com") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        AppSettings.getInstance(context).setCustomServerUrl("")
+                                        customUrlInput = ""
+                                        customUrlFeedback = "Reset to default cloud server."
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Reset Default")
+                                }
+                                Button(
+                                    onClick = {
+                                        val ok = AppSettings.getInstance(context).setCustomServerUrl(customUrlInput)
+                                        customUrlFeedback = if (ok) {
+                                            "Custom server saved."
+                                        } else {
+                                            "Enter a valid https:// server URL."
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Apply")
+                                }
+                            }
+                            customUrlFeedback?.let { msg ->
+                                Text(
+                                    text = msg,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+
+                settingsState.gatewayUrl?.trimEnd('/')?.takeIf { it.isNotBlank() }?.let { gw ->
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TextButton(
+                            onClick = {
+                                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("$gw/privacy"))) }
+                            }
+                        ) {
+                            Text("Privacy Policy", style = MaterialTheme.typography.labelSmall)
+                        }
+                        Text("·", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        TextButton(
+                            onClick = {
+                                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("$gw/terms"))) }
+                            }
+                        ) {
+                            Text("Terms of Service", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
                 }
             }
         }

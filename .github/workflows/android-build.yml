@@ -50,7 +50,7 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Run unit tests and build Debug APK
+      - name: Run Play unit tests and build Debug APKs (Play + Direct)
         working-directory: android
         env:
           PHOTOHUB_GATEWAY_URL: ${{ vars.PHOTOHUB_GATEWAY_URL }}
@@ -60,9 +60,9 @@ jobs:
           set +e
           chmod +x gradlew || true
           if [ -x ./gradlew ]; then
-            ./gradlew testDebugUnitTest assembleDebug --no-daemon --stacktrace --console=plain 2>&1 | tee gradle-build.log
+            ./gradlew :app:testPlayDebugUnitTest :app:assemblePlayDebug :app:assembleDirectDebug --no-daemon --stacktrace --console=plain 2>&1 | tee gradle-build.log
           else
-            gradle testDebugUnitTest assembleDebug --no-daemon --stacktrace --console=plain 2>&1 | tee gradle-build.log
+            gradle :app:testPlayDebugUnitTest :app:assemblePlayDebug :app:assembleDirectDebug --no-daemon --stacktrace --console=plain 2>&1 | tee gradle-build.log
           fi
           BUILD_RC=${PIPESTATUS[0]}
           set -e
@@ -83,9 +83,46 @@ jobs:
             exit "$BUILD_RC"
           fi
 
-      - name: Upload Debug APK artifact
+      - name: Build signed Release AAB (Play) and Release APK (Direct)
+        if: ${{ github.event_name != 'pull_request' && secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        working-directory: android
+        env:
+          PHOTOHUB_GATEWAY_URL: ${{ vars.PHOTOHUB_GATEWAY_URL }}
+          PHOTOHUB_PINNED_CERT_SHA256: ${{ vars.PHOTOHUB_PINNED_CERT_SHA256 }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_FILE="$(mktemp /tmp/photohub-release-XXXXXX.jks)"
+          trap 'rm -f "$KEYSTORE_FILE"' EXIT
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+          export ANDROID_KEYSTORE_PATH="$KEYSTORE_FILE"
+          chmod +x gradlew || true
+          ./gradlew :app:bundlePlayRelease :app:assembleDirectRelease --no-daemon --stacktrace --console=plain
+
+      - name: Upload Debug APKs artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PhotoHubCompressor-debug-apk
-          path: android/app/build/outputs/apk/debug/*.apk
+          name: PhotoHubCompressor-debug-apks
+          path: |
+            android/app/build/outputs/apk/play/debug/*.apk
+            android/app/build/outputs/apk/direct/debug/*.apk
+          retention-days: 30
+
+      - name: Upload Release Play AAB artifact
+        if: ${{ github.event_name != 'pull_request' && secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhotoHubCompressor-play-release-aab
+          path: android/app/build/outputs/bundle/playRelease/*.aab
+          retention-days: 30
+
+      - name: Upload Release Direct APK artifact
+        if: ${{ github.event_name != 'pull_request' && secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhotoHubCompressor-direct-release-apk
+          path: android/app/build/outputs/apk/direct/release/*.apk
           retention-days: 30

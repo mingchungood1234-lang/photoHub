@@ -20,6 +20,7 @@ import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Size
 import androidx.core.content.ContextCompat
+import com.photohub.compressor.BuildConfig
 import com.photohub.compressor.data.PhotoCandidate
 import com.photohub.compressor.data.PhotoCompressionState
 import com.photohub.compressor.data.ServerPhoto
@@ -97,15 +98,18 @@ class MediaLibraryService(private val context: Context) {
         ) == PackageManager.PERMISSION_GRANTED
     }
 
-    fun hasAllFilesAccess(): Boolean = when {
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> Environment.isExternalStorageManager()
-        Build.VERSION.SDK_INT <= Build.VERSION_CODES.P ->
-            ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
-        else -> false
+    fun hasAllFilesAccess(): Boolean {
+        if (!BuildConfig.ALLOW_ALL_FILES_ACCESS) return false
+        return when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> Environment.isExternalStorageManager()
+            Build.VERSION.SDK_INT <= Build.VERSION_CODES.P ->
+                ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+            else -> false
+        }
     }
 
     fun canSilentlyDeleteOriginals(): Boolean =
-        hasAllFilesAccess() && currentAccessLevel() != MediaAccessLevel.DENIED
+        BuildConfig.ALLOW_ALL_FILES_ACCESS && hasAllFilesAccess() && currentAccessLevel() != MediaAccessLevel.DENIED
 
     fun canWriteGallery(): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -1212,6 +1216,7 @@ class MediaLibraryService(private val context: Context) {
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            // Always use 30-day system Trash on Android 11+ (API 30+) for safety across Play & Direct flavors
             val pi: PendingIntent = MediaStore.createTrashRequest(context.contentResolver, uris, true)
             return TrashOrDeleteRequestResult.NeedsSystemConfirmation(
                 intentSender = pi.intentSender,
@@ -1430,6 +1435,27 @@ class MediaLibraryService(private val context: Context) {
         }.getOrDefault(null to null)
     }
 
+    fun verifyLocalProxyReadableBytes(proxyAssetId: String?): Long {
+        if (proxyAssetId.isNullOrBlank()) return 0L
+        return runCatching {
+            val uri = Uri.parse(proxyAssetId)
+            val queriedSize = context.contentResolver.query(
+                uri,
+                arrayOf(MediaStore.MediaColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getLong(0) else 0L
+            } ?: 0L
+            if (queriedSize > 0L) return@runCatching queriedSize
+            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                val len = afd.length
+                if (len > 0L) len else 0L
+            } ?: 0L
+        }.getOrDefault(0L)
+    }
+
     suspend fun findLatestImageCandidate(tracker: LocalProxyTracker): PhotoCandidate? = withContext(Dispatchers.IO) {
         scanCandidates(tracker = tracker, maxResults = 1, maxInspect = 30).firstOrNull()
     }
@@ -1526,4 +1552,50 @@ sealed class CompressedProxyDeleteResult {
         val alreadyDeletedIds: List<String>,
         val remainingIds: List<String>
     ) : CompressedProxyDeleteResult()
+}
+
+data class PreTrashVerificationInput(
+    val assetId: String,
+    val serverUploadChecksumVerified: Boolean,
+    val serverAssetConfirmed: Boolean,
+    val localProxyUri: String?,
+    val localProxyReadableBytes: Long,
+    val trackerMappingPersisted: Boolean,
+    val isExcludedKeepOriginalAlways: Boolean = false
+)
+
+object TrashBatchPlanner {
+    const val TRASH_BATCH_SIZE: Int = 30
+
+    /**
+     * Strict 4-step pre-trash verification gate:
+     * 1. Server upload succeeded and checksum/ETag is verified.
+     * 2. Server asset ID / record is confirmed saved.
+     * 3. Local compressed proxy was written to MediaStore and verified readable (> 0 bytes).
+     * 4. LocalProxyTracker has persisted the local-to-server proxy mapping.
+     */
+    fun passesFourStepVerificationGate(input: PreTrashVerificationInput): Boolean {
+        if (input.assetId.isBlank()) return false
+        if (input.isExcludedKeepOriginalAlways) return false
+        return input.serverUploadChecksumVerified &&
+            input.serverAssetConfirmed &&
+            !input.localProxyUri.isNullOrBlank() &&
+            input.localProxyReadableBytes > 0L &&
+            input.trackerMappingPersisted
+    }
+
+    fun filterEligibleForReview(
+        inputs: List<PreTrashVerificationInput>,
+        excludedIds: Set<String>
+    ): List<PreTrashVerificationInput> =
+        inputs.filter { it.assetId !in excludedIds && passesFourStepVerificationGate(it) }
+
+    fun chunkForTrashRequest(
+        uris: List<String>,
+        batchSize: Int = TRASH_BATCH_SIZE
+    ): List<List<String>> {
+        val clean = uris.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (clean.isEmpty()) return emptyList()
+        return clean.chunked(batchSize.coerceAtLeast(1))
+    }
 }

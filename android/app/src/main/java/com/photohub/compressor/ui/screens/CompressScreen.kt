@@ -123,11 +123,33 @@ fun CompressScreen(
         viewModel.clearShareFileReady()
     }
 
+    var pendingPrePromptIds by remember { mutableStateOf<List<String>?>(null) }
+
     uiState.cleanupPreviewItems?.let { previewItems ->
-        CleanupPreviewConfirmDialog(
+        ReviewBeforeFreeingSpaceSheet(
             items = previewItems,
             onDismiss = { viewModel.dismissCleanupPreview() },
-            onConfirm = { viewModel.confirmCleanupPreviewAndDelete() }
+            onKeepAlways = { assetId -> viewModel.keepOriginalAlways(assetId) },
+            onConfirmSelected = { selectedIds ->
+                if (!settingsState.hasSeenTrashPrePrompt) {
+                    pendingPrePromptIds = selectedIds
+                } else {
+                    viewModel.confirmCleanupPreviewAndDelete(selectedIds)
+                }
+            }
+        )
+    }
+
+    pendingPrePromptIds?.let { selectedIds ->
+        TrashPrePromptDialog(
+            onContinue = {
+                settings.markTrashPrePromptSeen()
+                pendingPrePromptIds = null
+                viewModel.confirmCleanupPreviewAndDelete(selectedIds)
+            },
+            onDismiss = {
+                pendingPrePromptIds = null
+            }
         )
     }
 
@@ -1226,48 +1248,85 @@ private fun GalleryProxyInspectionDialog(
     )
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun CleanupPreviewConfirmDialog(
+private fun ReviewBeforeFreeingSpaceSheet(
     items: List<com.photohub.compressor.viewmodel.CleanupPreviewItem>,
     onDismiss: () -> Unit,
-    onConfirm: () -> Unit
+    onKeepAlways: (String) -> Unit,
+    onConfirmSelected: (List<String>) -> Unit
 ) {
     val context = LocalContext.current
-    val totalBytes = items.sumOf { it.savedBytes.coerceAtLeast(0L) }
-    val totalStr = Formatter.formatFileSize(context, totalBytes)
+    var checkedIds by remember(items) {
+        mutableStateOf(items.map { it.id }.toSet())
+    }
+    val selectedItems = items.filter { it.id in checkedIds }
+    val selectedCount = selectedItems.size
+    val selectedBytes = selectedItems.sumOf { it.savedBytes.coerceAtLeast(0L) }
+    val selectedStr = Formatter.formatFileSize(context, selectedBytes)
 
-    AlertDialog(
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        title = {
+        containerColor = MaterialTheme.colorScheme.surface
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Icon(Icons.Rounded.Verified, null, tint = PhotoHubMint, modifier = Modifier.size(22.dp))
-                Text("Free ~$totalStr Safely", fontWeight = FontWeight.ExtraBold)
-            }
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    "These ${items.size} original(s) are SHA-256 verified on your cloud server and safe to remove from your phone:",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    text = "Review Before Freeing Space",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.ExtraBold
                 )
-                androidx.compose.foundation.lazy.LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    items(items.take(24).size) { idx ->
-                        val item = items[idx]
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier.width(68.dp)
+            }
+
+            Text(
+                text = "Move $selectedCount backed-up original${if (selectedCount == 1) "" else "s"} to Trash · Free up $selectedStr",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = PhotoHubOrange
+            )
+
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 340.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(items.size, key = { items[it].id }) { idx ->
+                    val item = items[idx]
+                    val isChecked = item.id in checkedIds
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
+                            Checkbox(
+                                checked = isChecked,
+                                onCheckedChange = { checked ->
+                                    checkedIds = if (checked) checkedIds + item.id else checkedIds - item.id
+                                }
+                            )
+
                             Box(
                                 modifier = Modifier
-                                    .size(64.dp)
-                                    .clip(RoundedCornerShape(12.dp))
+                                    .size(48.dp)
+                                    .clip(RoundedCornerShape(10.dp))
                                     .background(MaterialTheme.colorScheme.surfaceVariant),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -1281,44 +1340,145 @@ private fun CleanupPreviewConfirmDialog(
                                 } else {
                                     Icon(Icons.Rounded.Photo, null, tint = PhotoHubOrange)
                                 }
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .padding(4.dp)
-                                        .size(16.dp)
-                                        .clip(CircleShape)
-                                        .background(PhotoHubMint),
-                                    contentAlignment = Alignment.Center
+                            }
+
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = item.filename,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Icon(Icons.Rounded.Check, null, tint = Color.White, modifier = Modifier.size(11.dp))
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = PhotoHubMint.copy(alpha = 0.16f)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.CheckCircle,
+                                                contentDescription = null,
+                                                tint = PhotoHubMint,
+                                                modifier = Modifier.size(11.dp)
+                                            )
+                                            Text(
+                                                text = "Backed Up",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = PhotoHubMint,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = Formatter.formatFileSize(context, item.savedBytes.coerceAtLeast(0L)),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
                                 }
                             }
-                            Spacer(modifier = Modifier.height(3.dp))
-                            Text(
-                                text = Formatter.formatFileSize(context, item.savedBytes.coerceAtLeast(0L)),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1
-                            )
+
+                            TextButton(
+                                onClick = {
+                                    checkedIds = checkedIds - item.id
+                                    onKeepAlways(item.id)
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = "Keep Always",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
                         }
                     }
                 }
-                if (items.size > 24) {
-                    Text(
-                        "+ ${items.size - 24} more verified item(s)",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = PhotoHubOrange,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
             }
+
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "Originals move to your phone's Trash for 30 days and stay downloadable anytime in your Server Gallery.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(12.dp)
+                )
+            }
+
+            Button(
+                onClick = { onConfirmSelected(selectedItems.map { it.id }) },
+                enabled = selectedCount > 0,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = PhotoHubOrange)
+            ) {
+                Text(
+                    text = "Move $selectedCount Original${if (selectedCount == 1) "" else "s"} to Trash",
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Not Now", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun TrashPrePromptDialog(
+    onContinue: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                Icons.Rounded.VerifiedUser,
+                contentDescription = null,
+                tint = PhotoHubMint,
+                modifier = Modifier.size(28.dp)
+            )
+        },
+        title = {
+            Text(
+                text = "One Quick Confirmation from Android",
+                fontWeight = FontWeight.ExtraBold,
+                textAlign = TextAlign.Center
+            )
+        },
+        text = {
+            Text(
+                text = "Next, Android will ask permission to move your backed-up originals to Trash. Your full-resolution files are already safely stored on your server, and compressed copies remain in your gallery.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         },
         confirmButton = {
             Button(
-                onClick = onConfirm,
+                onClick = onContinue,
                 colors = ButtonDefaults.buttonColors(containerColor = PhotoHubOrange)
             ) {
-                Text("Free Space (${items.size})", fontWeight = FontWeight.Bold)
+                Text("Got it, Continue", fontWeight = FontWeight.Bold)
             }
         },
         dismissButton = {

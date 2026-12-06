@@ -43,7 +43,10 @@ import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsScreen(viewModel: SettingsViewModel) {
+fun SettingsScreen(
+    viewModel: SettingsViewModel,
+    onReplayTutorial: () -> Unit = {}
+) {
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val settingsState by viewModel.settings.state.collectAsStateWithLifecycle()
@@ -234,71 +237,153 @@ fun SettingsScreen(viewModel: SettingsViewModel) {
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
                     val storage = settingsState.serverStorage
-                    if (storage != null) {
-                        val tint = when {
-                            storage.usageFraction >= 0.9f -> PhotoHubRed
-                            storage.usageFraction >= 0.75f -> PhotoHubOrange
-                            else -> PhotoHubMint
+                    var billingStatus by remember { mutableStateOf<PhotoHubApiClient.BillingStatusSummary?>(null) }
+                    var showBillingHookDialog by remember { mutableStateOf(false) }
+                    LaunchedEffect(settingsState.isSignedIn, settingsState.normalizedBaseUrl) {
+                        if (settingsState.isSignedIn) {
+                            billingStatus = PhotoHubApiClient(context, viewModel.settings).fetchBillingStatus()
                         }
-                        Row(verticalAlignment = Alignment.Bottom, modifier = Modifier.fillMaxWidth()) {
-                            Text(
-                                text = Formatter.formatFileSize(context, storage.usedBytes),
-                                style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.ExtraBold
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            val limit = storage.effectiveLimitBytes
-                            Text(
-                                text = if (limit != null) "/ ${Formatter.formatFileSize(context, limit)}" else "used",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.weight(1f)
-                            )
-                            if (limit != null) {
+                    }
+
+                    if (showBillingHookDialog) {
+                        AlertDialog(
+                            onDismissRequest = { showBillingHookDialog = false },
+                            title = { Text("Upgrade Plan", fontWeight = FontWeight.ExtraBold) },
+                            text = {
                                 Text(
-                                    text = "${(storage.usageFraction * 100f).roundToInt()}%",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = tint,
-                                    fontWeight = FontWeight.ExtraBold
+                                    if (!BuildConfig.ALLOW_ALL_FILES_ACCESS) {
+                                        "In-app plan upgrades via Google Play Billing are coming soon. Your current tier is ${billingStatus?.planName ?: settingsState.planDisplayName}."
+                                    } else {
+                                        "Manage or upgrade your storage tier on the photoHub web dashboard."
+                                    }
                                 )
-                            }
-                        }
+                            },
+                            confirmButton = {
+                                TextButton(onClick = {
+                                    showBillingHookDialog = false
+                                    if (BuildConfig.ALLOW_ALL_FILES_ACCESS) {
+                                        settingsState.gatewayUrl?.trimEnd('/')?.takeIf { it.isNotBlank() }?.let { gw ->
+                                            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(gw))) }
+                                        }
+                                    }
+                                }) {
+                                    Text(if (!BuildConfig.ALLOW_ALL_FILES_ACCESS) "OK" else "Open Web Billing")
+                                }
+                            },
+                            dismissButton = if (BuildConfig.ALLOW_ALL_FILES_ACCESS) {
+                                {
+                                    TextButton(onClick = { showBillingHookDialog = false }) { Text("Cancel") }
+                                }
+                            } else null
+                        )
+                    }
 
-                        if (storage.effectiveLimitBytes != null) {
-                            LinearProgressIndicator(
-                                progress = { storage.usageFraction },
-                                color = tint,
-                                trackColor = tint.copy(alpha = 0.15f),
-                                modifier = Modifier.fillMaxWidth().height(8.dp)
-                            )
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            storage.remainingBytes?.let { rem ->
-                                WarmStatChip(
-                                    text = "${Formatter.formatFileSize(context, rem)} free",
-                                    tint = PhotoHubMint,
-                                    icon = Icons.Rounded.CheckCircle
-                                )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column {
+                                    Text(
+                                        text = "Plan & Storage",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = "Tier: ${billingStatus?.planName ?: settingsState.planDisplayName}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = { showBillingHookDialog = true },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    modifier = Modifier.height(34.dp)
+                                ) {
+                                    Text(
+                                        text = "Upgrade Plan",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
                             }
-                            Spacer(modifier = Modifier.weight(1f))
-                            storage.itemCount?.let { count ->
+
+                            if (storage != null) {
+                                val tint = when {
+                                    storage.usageFraction >= 0.9f -> PhotoHubRed
+                                    storage.usageFraction >= 0.75f -> PhotoHubOrange
+                                    else -> PhotoHubMint
+                                }
+                                Row(verticalAlignment = Alignment.Bottom, modifier = Modifier.fillMaxWidth()) {
+                                    Text(
+                                        text = Formatter.formatFileSize(context, storage.usedBytes),
+                                        style = MaterialTheme.typography.titleLarge,
+                                        fontWeight = FontWeight.ExtraBold
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    val limit = storage.effectiveLimitBytes ?: billingStatus?.quotaBytes
+                                    Text(
+                                        text = if (limit != null) "/ ${Formatter.formatFileSize(context, limit)}" else "used",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (limit != null) {
+                                        Text(
+                                            text = "${(storage.usageFraction * 100f).roundToInt()}%",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = tint,
+                                            fontWeight = FontWeight.ExtraBold
+                                        )
+                                    }
+                                }
+
+                                if (storage.effectiveLimitBytes != null) {
+                                    LinearProgressIndicator(
+                                        progress = { storage.usageFraction },
+                                        color = tint,
+                                        trackColor = tint.copy(alpha = 0.15f),
+                                        modifier = Modifier.fillMaxWidth().height(8.dp)
+                                    )
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    storage.remainingBytes?.let { rem ->
+                                        WarmStatChip(
+                                            text = "${Formatter.formatFileSize(context, rem)} free",
+                                            tint = PhotoHubMint,
+                                            icon = Icons.Rounded.CheckCircle
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.weight(1f))
+                                    storage.itemCount?.let { count ->
+                                        Text(
+                                            "$count items",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            } else {
                                 Text(
-                                    "$count items",
-                                    style = MaterialTheme.typography.labelMedium,
+                                    text = if (uiState.isTestingConnection) "Checking storage…" else "Tap Refresh to check cloud storage",
+                                    style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                         }
-                    } else {
-                        Text(
-                            text = if (uiState.isTestingConnection) "Checking storage…" else "Tap Refresh to check cloud storage",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
                     }
 
                     Row(
@@ -650,10 +735,129 @@ fun SettingsScreen(viewModel: SettingsViewModel) {
                     ) {
                         Text("Version", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
                         Text(
-                            text = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                            text = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · ${if (BuildConfig.ALLOW_ALL_FILES_ACCESS) "Direct" else "Play"}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    }
+
+                    // Expandable Self-Hosted / Custom Server (Advanced) toggle (collapsed by default)
+                    var showCustomServerSection by remember { mutableStateOf(false) }
+                    var customServerInput by remember(settingsState.customServerUrl) {
+                        mutableStateOf(settingsState.customServerUrl)
+                    }
+                    var customServerMsg by remember { mutableStateOf<String?>(null) }
+
+                    TextButton(
+                        onClick = { showCustomServerSection = !showCustomServerSection },
+                        contentPadding = PaddingValues(horizontal = 0.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = "Self-Hosted / Custom Server (Advanced)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Icon(
+                            imageVector = if (showCustomServerSection) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+
+                    AnimatedVisibility(visible = showCustomServerSection) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = customServerInput,
+                                onValueChange = {
+                                    customServerInput = it
+                                    customServerMsg = null
+                                },
+                                label = { Text("Custom Server URL") },
+                                placeholder = { Text("https://photos.yourdomain.com") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        viewModel.settings.setCustomServerUrl("")
+                                        customServerInput = ""
+                                        customServerMsg = "Reset to default cloud endpoint."
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Reset Default")
+                                }
+                                Button(
+                                    onClick = {
+                                        val ok = viewModel.settings.setCustomServerUrl(customServerInput)
+                                        customServerMsg = if (ok) {
+                                            "Saved. Sign out & back in to switch servers."
+                                        } else {
+                                            "Enter a valid https:// server URL."
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Save")
+                                }
+                            }
+                            customServerMsg?.let { msg ->
+                                Text(
+                                    text = msg,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+
+                    Surface(
+                        onClick = onReplayTutorial,
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(
+                                Icons.Rounded.AutoStories,
+                                contentDescription = null,
+                                tint = PhotoHubOrange,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "How PhotoHub Works / Replay Tutorial",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "Review safety steps or run a 1-photo test anytime",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Icon(
+                                Icons.Rounded.ChevronRight,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
                     }
 
                     settingsState.gatewayUrl?.trimEnd('/')?.takeIf { it.isNotBlank() }?.let { gw ->

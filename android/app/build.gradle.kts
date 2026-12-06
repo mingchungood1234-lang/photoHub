@@ -12,6 +12,16 @@ val pinnedHashesProp = (project.findProperty("photohub.pinnedCertSha256") as? St
     ?: System.getenv("PHOTOHUB_PINNED_CERT_SHA256")?.trim()
     ?: ""
 
+val releaseKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")?.trim()?.ifEmpty { null }
+val releaseKeystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")?.trim()?.ifEmpty { null }
+val releaseKeyAlias = System.getenv("ANDROID_KEY_ALIAS")?.trim()?.ifEmpty { null }
+val releaseKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")?.trim()?.ifEmpty { null }
+val hasReleaseKeystore = releaseKeystorePath != null &&
+    file(releaseKeystorePath).exists() &&
+    !releaseKeystorePassword.isNullOrEmpty() &&
+    !releaseKeyAlias.isNullOrEmpty() &&
+    !releaseKeyPassword.isNullOrEmpty()
+
 android {
     namespace = "com.photohub.compressor"
     compileSdk = 37
@@ -28,9 +38,38 @@ android {
         buildConfigField("String", "PHOTOHUB_PINNED_CERT_SHA256", "\"${pinnedHashesProp.replace("\"", "\\\"")}\"")
     }
 
+    flavorDimensions += "distribution"
+    productFlavors {
+        create("play") {
+            dimension = "distribution"
+            buildConfigField("boolean", "ALLOW_ALL_FILES_ACCESS", "false")
+        }
+        create("direct") {
+            dimension = "distribution"
+            buildConfigField("boolean", "ALLOW_ALL_FILES_ACCESS", "true")
+        }
+    }
+
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            create("release") {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = if (hasReleaseKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

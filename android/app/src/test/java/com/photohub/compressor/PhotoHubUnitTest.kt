@@ -6,8 +6,10 @@ import com.photohub.compressor.data.*
 import com.photohub.compressor.media.MediaLibraryService
 import com.photohub.compressor.media.OrderedCommitGate
 import com.photohub.compressor.media.PhotoBackupPipeline
+import com.photohub.compressor.media.PreTrashVerificationInput
 import com.photohub.compressor.media.ProxyGenerator
 import com.photohub.compressor.media.ShareUtils
+import com.photohub.compressor.media.TrashBatchPlanner
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
@@ -551,5 +553,81 @@ class PhotoHubUnitTest {
             keepOriginalOnDevice = false
         )
         assertEquals(ServerPhoto.parseDateMs("2024-06-15T14:30:00.000Z"), photo.parsedCreationDateMs)
+    }
+
+    @Test
+    fun `trash batch planner chunks URIs into batches of 30 for 0, 1, 30, 31, and 75 items`() {
+        assertEquals(30, TrashBatchPlanner.TRASH_BATCH_SIZE)
+
+        assertTrue(TrashBatchPlanner.chunkForTrashRequest(emptyList()).isEmpty())
+
+        val one = TrashBatchPlanner.chunkForTrashRequest(listOf("uri://1"))
+        assertEquals(1, one.size)
+        assertEquals(listOf(1), one.map { it.size })
+
+        val thirty = TrashBatchPlanner.chunkForTrashRequest((1..30).map { "uri://$it" })
+        assertEquals(1, thirty.size)
+        assertEquals(listOf(30), thirty.map { it.size })
+
+        val thirtyOne = TrashBatchPlanner.chunkForTrashRequest((1..31).map { "uri://$it" })
+        assertEquals(2, thirtyOne.size)
+        assertEquals(listOf(30, 1), thirtyOne.map { it.size })
+
+        val seventyFive = TrashBatchPlanner.chunkForTrashRequest((1..75).map { "uri://$it" })
+        assertEquals(3, seventyFive.size)
+        assertEquals(listOf(30, 30, 15), seventyFive.map { it.size })
+        assertEquals((1..75).map { "uri://$it" }, seventyFive.flatten())
+    }
+
+    @Test
+    fun `four-step pre-trash verification gate blocks any item missing a required check`() {
+        val valid = PreTrashVerificationInput(
+            assetId = "content://media/external/images/media/101",
+            serverUploadChecksumVerified = true,
+            serverAssetConfirmed = true,
+            localProxyUri = "content://media/external/images/media/901",
+            localProxyReadableBytes = 148_200L,
+            trackerMappingPersisted = true
+        )
+        assertTrue(TrashBatchPlanner.passesFourStepVerificationGate(valid))
+
+        assertFalse(TrashBatchPlanner.passesFourStepVerificationGate(valid.copy(assetId = "  ")))
+        assertFalse(TrashBatchPlanner.passesFourStepVerificationGate(valid.copy(serverUploadChecksumVerified = false)))
+        assertFalse(TrashBatchPlanner.passesFourStepVerificationGate(valid.copy(serverAssetConfirmed = false)))
+        assertFalse(TrashBatchPlanner.passesFourStepVerificationGate(valid.copy(localProxyUri = null)))
+        assertFalse(TrashBatchPlanner.passesFourStepVerificationGate(valid.copy(localProxyReadableBytes = 0L)))
+        assertFalse(TrashBatchPlanner.passesFourStepVerificationGate(valid.copy(localProxyReadableBytes = -1L)))
+        assertFalse(TrashBatchPlanner.passesFourStepVerificationGate(valid.copy(trackerMappingPersisted = false)))
+        assertFalse(TrashBatchPlanner.passesFourStepVerificationGate(valid.copy(isExcludedKeepOriginalAlways = true)))
+    }
+
+    @Test
+    fun `review eligibility filter removes unverified items and keep-original-always excluded IDs`() {
+        val verifiedKeepAlways = PreTrashVerificationInput(
+            assetId = "content://media/external/images/media/1",
+            serverUploadChecksumVerified = true,
+            serverAssetConfirmed = true,
+            localProxyUri = "content://media/external/images/media/901",
+            localProxyReadableBytes = 120_000L,
+            trackerMappingPersisted = true
+        )
+        val verifiedEligible = verifiedKeepAlways.copy(
+            assetId = "content://media/external/images/media/2",
+            localProxyUri = "content://media/external/images/media/902"
+        )
+        val unverifiedZeroByteProxy = verifiedKeepAlways.copy(
+            assetId = "content://media/external/images/media/3",
+            localProxyReadableBytes = 0L
+        )
+
+        val eligible = TrashBatchPlanner.filterEligibleForReview(
+            inputs = listOf(
+                verifiedKeepAlways,
+                verifiedEligible,
+                unverifiedZeroByteProxy
+            ),
+            excludedIds = setOf("content://media/external/images/media/1")
+        ).map { it.assetId }
+        assertEquals(listOf("content://media/external/images/media/2"), eligible)
     }
 }
