@@ -15,6 +15,7 @@ const { createAccountRoutes } = require('./accountRoutes');
 const { createUploadRoutes } = require('./uploadRoutes');
 const { createProxyRoutes } = require('./proxyRoutes');
 const { createPhotoRoutes } = require('./photoRoutes');
+const { createStoragePoolRoutes } = require('./storagePoolRoutes');
 const {
   createPublicBillingRoutes,
   createProtectedBillingRoutes,
@@ -42,6 +43,9 @@ function mountRoutes(app, { authMiddleware, adminAuthMiddleware, uploadMiddlewar
 
   if (controllers.billingController) {
     app.use('/api/billing', createProtectedBillingRoutes({ billingController: controllers.billingController }));
+  }
+  if (controllers.storagePoolController) {
+    app.use('/api/storage-pool', createStoragePoolRoutes(controllers));
   }
   app.use('/api', createAccountRoutes(controllers));
   app.use('/api', createUploadRoutes({ ...controllers, uploadMiddleware, securityGuards }));

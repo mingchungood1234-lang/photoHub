@@ -55,6 +55,27 @@
                     android:pathPrefix="/callback"
                     android:scheme="photohub" />
             </intent-filter>
+
+            <!-- HTTPS Android App Link: https://page.mingchun.us.ci/join-storage?token=... -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:host="page.mingchun.us.ci"
+                    android:pathPrefix="/join-storage"
+                    android:scheme="https" />
+            </intent-filter>
+
+            <!-- Custom Scheme Fallback: photohub://join-storage?token=... -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:host="join-storage"
+                    android:scheme="photohub" />
+            </intent-filter>
         </activity>
 
         <!-- Native Android Gallery Share Sheet target: auto-fetches full original from server -->

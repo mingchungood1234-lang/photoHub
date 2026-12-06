@@ -443,6 +443,20 @@ function getConfig(overrides = {}) {
       .split(/[\s,]+/)
       .map((s) => s.trim())
       .filter(Boolean),
+    // Android App Links SHA-256 cert fingerprints (comma-separated, e.g. local release keystore + Google Play App Signing)
+    androidAppLinkSha256Fingerprints: (() => {
+      const raw =
+        overrides.androidAppLinkSha256Fingerprints ??
+        process.env.ANDROID_APP_LINK_SHA256_FINGERPRINTS ??
+        '';
+      if (Array.isArray(raw)) {
+        return raw.map((s) => String(s || '').trim()).filter(Boolean);
+      }
+      return String(raw)
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    })(),
     // Set SCAN_STORAGE_ON_STARTUP=false if using a large remote rclone/gdrive mount to avoid slow startup scans
     scanStorageOnStartup:
       String(

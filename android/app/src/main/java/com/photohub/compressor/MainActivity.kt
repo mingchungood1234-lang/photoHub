@@ -12,6 +12,23 @@ import com.photohub.compressor.auth.GoogleAuthManager
 import com.photohub.compressor.background.BackgroundBackupManager
 import com.photohub.compressor.ui.PhotoHubApp
 import com.photohub.compressor.ui.theme.PhotoHubTheme
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+object DeepLinkCoordinator {
+    private val _pendingInviteToken = MutableStateFlow<String?>(null)
+    val pendingInviteToken: StateFlow<String?> = _pendingInviteToken.asStateFlow()
+
+    fun submitInviteToken(rawToken: String?) {
+        val clean = rawToken?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        _pendingInviteToken.value = clean
+    }
+
+    fun clearInviteToken() {
+        _pendingInviteToken.value = null
+    }
+}
 
 class MainActivity : ComponentActivity() {
     private val permissionLauncher = registerForActivityResult(
@@ -65,6 +82,20 @@ class MainActivity : ComponentActivity() {
     private fun handleIncomingIntent(intent: Intent?) {
         intent ?: return
         GoogleAuthManager.getInstance(applicationContext).handleAuthCallbackIntent(intent)
+        val data = intent.data
+        if (data != null) {
+            val isHttpsJoin = data.scheme.equals("https", ignoreCase = true) &&
+                data.host.equals("page.mingchun.us.ci", ignoreCase = true) &&
+                (data.path?.startsWith("/join-storage") == true)
+            val isSchemeJoin = data.scheme.equals("photohub", ignoreCase = true) &&
+                data.host.equals("join-storage", ignoreCase = true)
+            if (isHttpsJoin || isSchemeJoin) {
+                val token = data.getQueryParameter("token")?.trim()
+                if (!token.isNullOrEmpty()) {
+                    DeepLinkCoordinator.submitInviteToken(token)
+                }
+            }
+        }
         if (intent.getBooleanExtra(EXTRA_OPEN_CLEANUP, false)) {
             intent.removeExtra(EXTRA_OPEN_CLEANUP)
             BackgroundBackupManager.getInstance(applicationContext).markOpenCleanupFromNotification()

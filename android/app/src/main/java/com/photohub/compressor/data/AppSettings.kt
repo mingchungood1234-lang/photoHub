@@ -123,12 +123,13 @@ data class AppSettingsState(
         get() = backupStorageMode == BackupStorageMode.BACKUP_ONLY
 
     val gatewayUrl: String?
-        get() = normalizeUrl(customServerUrl, defaultScheme = "https")
+        get() = (if (BuildConfig.DEBUG) normalizeUrl(customServerUrl, defaultScheme = "https") else null)
             ?: validateServerGatewayUrl(serverGatewayUrl)
+            ?: normalizeUrl(BuildConfig.DEFAULT_GATEWAY_URL, defaultScheme = "https")
             ?: normalizeUrl(BuildConfig.PHOTOHUB_GATEWAY_URL, defaultScheme = "https")
 
     val isUsingCustomServer: Boolean
-        get() = normalizeUrl(customServerUrl, defaultScheme = "https") != null
+        get() = BuildConfig.DEBUG && normalizeUrl(customServerUrl, defaultScheme = "https") != null
 
     val normalizedBaseUrl: String?
         get() = normalizeUrl(assignedServerUrl, defaultScheme = "http") ?: gatewayUrl
@@ -266,7 +267,11 @@ class AppSettings private constructor(context: Context) {
             prefs.getString(PrefKeys.SORT_MODE, CandidateSortMode.LARGEST_VIDEOS_FIRST.rawValue)
         ),
         serverGatewayUrl = prefs.getString(PrefKeys.SERVER_GATEWAY_URL, "").orEmpty().trim().trimEnd('/'),
-        customServerUrl = prefs.getString(PrefKeys.CUSTOM_SERVER_URL, "").orEmpty().trim().trimEnd('/')
+        customServerUrl = if (BuildConfig.DEBUG) {
+            prefs.getString(PrefKeys.CUSTOM_SERVER_URL, "").orEmpty().trim().trimEnd('/')
+        } else {
+            ""
+        }
     )
 
     fun applyGoogleSession(
@@ -561,7 +566,7 @@ class AppSettings private constructor(context: Context) {
         val validated = AppSettingsState.validateServerGatewayUrl(raw) ?: return null
         val normalized = validated.trimEnd('/')
         val previous = current.gatewayUrl?.trimEnd('/').orEmpty()
-        val defaultGw = BuildConfig.PHOTOHUB_GATEWAY_URL.trim().trimEnd('/')
+        val defaultGw = BuildConfig.DEFAULT_GATEWAY_URL.trim().trimEnd('/')
         val isSameAsDefault = defaultGw.isNotEmpty() && normalized.equals(defaultGw, ignoreCase = true)
 
         if (isSameAsDefault) {

@@ -64,6 +64,8 @@ const { createShareController } = require('./controllers/shareController');
 const { createAlbumController } = require('./controllers/albumController');
 const { createAdminController } = require('./controllers/adminController');
 const { createBillingController } = require('./controllers/billingController');
+const { createStoragePoolController } = require('./controllers/storagePoolController');
+const { StoragePoolService } = require('./services/storagePoolService');
 const { ShareStore } = require('./services/shareService');
 const { AlbumStore } = require('./services/albumService');
 const { SessionStore, parseCookieHeader, SESSION_COOKIE_NAME } = require('./services/sessionStoreService');
@@ -129,6 +131,9 @@ async function createApp(configOverrides = {}) {
 
   const billingService = new BillingService({ config, userDirectory });
   await billingService.init();
+
+  const storagePoolService = new StoragePoolService(config.dataDir);
+  await storagePoolService.init();
 
   configureProxyService(config.videoTranscode);
   const queueConcurrency =
@@ -426,6 +431,7 @@ async function createApp(configOverrides = {}) {
     albumController: createAlbumController({ albumStore }),
     shareController: createShareController({ config, shareStore, contextService, albumStore }),
     billingController: createBillingController({ config, billingService, contextService, userDirectory }),
+    storagePoolController: createStoragePoolController({ config, storagePoolService, contextService, userDirectory }),
     adminController: createAdminController({
       config,
       runtimeConfigService,
@@ -864,6 +870,39 @@ async function createApp(configOverrides = {}) {
     res.setHeader('Cache-Control', 'no-cache');
     return res.sendFile(path.join(webDir, 'sw.js'), { dotfiles: 'allow' });
   });
+  // Android App Links Digital Asset Links (direct HTTP 200, no redirects)
+  app.get('/.well-known/assetlinks.json', (req, res) => {
+    const fingerprints = Array.isArray(config.androidAppLinkSha256Fingerprints)
+      ? config.androidAppLinkSha256Fingerprints
+      : [];
+    res.status(200);
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    return res.send(
+      JSON.stringify(
+        [
+          {
+            relation: ['delegate_permission/common.handle_all_urls'],
+            target: {
+              namespace: 'android_app',
+              package_name: 'com.photohub.compressor',
+              sha256_cert_fingerprints: fingerprints,
+            },
+          },
+        ],
+        null,
+        2
+      )
+    );
+  });
+
+  // Web fallback page for Shared Storage Pool invite links
+  const joinStorageHtmlPath = path.join(__dirname, 'views', 'joinStoragePage.html');
+  app.get('/join-storage', (req, res) => {
+    res.setHeader('Cache-Control', 'no-cache');
+    return res.sendFile(joinStorageHtmlPath, { dotfiles: 'allow' });
+  });
+
   mountLegalRoutes(app);
 
   app.get('/s/:token', controllers.shareController.getSharePage);

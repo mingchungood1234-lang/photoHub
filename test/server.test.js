@@ -9525,3 +9525,76 @@ test('80. Admin runtime config live updates clientGatewayUrl & s3StreamProxy, ma
   const clientCfg3 = await clientCfg3Res.json();
   assert.equal(clientCfg3.gatewayUrl, 'https://env-gateway.example.com');
 });
+
+test('81. Android App Links /.well-known/assetlinks.json (HTTP 200, zero redirects), /join-storage fallback, and /api/storage-pool invite/join/cap/remove flow', async (t) => {
+  const ctx = await startTestServer({
+    userKeys: 'owner_key:owner_folder,friend_key:friend_folder',
+    defaultFreeQuotaGb: 100,
+    androidAppLinkSha256Fingerprints: 'AA:BB:CC:11,DD:EE:FF:22',
+  });
+  t.after(() => ctx.cleanup());
+
+  // 1. /.well-known/assetlinks.json returns direct HTTP 200 JSON with zero redirects
+  const assetLinksRes = await ctx.request('/.well-known/assetlinks.json', { redirect: 'manual' });
+  assert.equal(assetLinksRes.status, 200);
+  assert.ok(String(assetLinksRes.headers['content-type'] || '').includes('application/json'));
+  const assetLinks = await assetLinksRes.json();
+  assert.ok(Array.isArray(assetLinks) && assetLinks.length === 1);
+  assert.equal(assetLinks[0].target.package_name, 'com.photohub.compressor');
+  assert.deepEqual(assetLinks[0].target.sha256_cert_fingerprints, ['AA:BB:CC:11', 'DD:EE:FF:22']);
+
+  // 2. /join-storage serves the warm web fallback page
+  const joinPageRes = await ctx.request('/join-storage?token=sample123', { redirect: 'manual' });
+  assert.equal(joinPageRes.status, 200);
+  const joinHtml = joinPageRes.buffer.toString('utf8');
+  assert.ok(joinHtml.includes('photohub://join-storage?token='));
+  assert.ok(joinHtml.includes('/api/storage-pool/join'));
+
+  // 3. Owner creates a storage pool invite with a 50 GB cap
+  const ownerHeaders = { 'X-Api-Key': 'owner_key', 'Content-Type': 'application/json' };
+  const friendHeaders = { 'X-Api-Key': 'friend_key', 'Content-Type': 'application/json' };
+
+  const inviteRes = await ctx.request('/api/storage-pool/invites', {
+    method: 'POST',
+    headers: ownerHeaders,
+    body: JSON.stringify({ personalCapBytes: 50 * 1024 * 1024 * 1024, expiresInHours: 48 }),
+  });
+  assert.equal(inviteRes.status, 200);
+  const inviteJson = await inviteRes.json();
+  assert.ok(inviteJson.invite && inviteJson.invite.token);
+
+  // 4. Friend joins via token and receives quota upgrade details
+  const joinRes = await ctx.request('/api/storage-pool/join', {
+    method: 'POST',
+    headers: friendHeaders,
+    body: JSON.stringify({ token: inviteJson.invite.token }),
+  });
+  assert.equal(joinRes.status, 200);
+  const joinJson = await joinRes.json();
+  assert.equal(joinJson.joined, true);
+  assert.equal(joinJson.newQuotaBytes, 50 * 1024 * 1024 * 1024);
+
+  // 5. Owner sees member in GET /api/storage-pool, updates cap, and removes member
+  const poolOwnerRes = await ctx.request('/api/storage-pool', { headers: { 'X-Api-Key': 'owner_key' } });
+  assert.equal(poolOwnerRes.status, 200);
+  const poolOwner = await poolOwnerRes.json();
+  assert.equal(poolOwner.pool.members.length, 1);
+  const memberId = poolOwner.pool.members[0].userId;
+
+  const capRes = await ctx.request(`/api/storage-pool/members/${encodeURIComponent(memberId)}`, {
+    method: 'PATCH',
+    headers: ownerHeaders,
+    body: JSON.stringify({ personalCapBytes: 80 * 1024 * 1024 * 1024 }),
+  });
+  assert.equal(capRes.status, 200);
+  const capJson = await capRes.json();
+  assert.equal(capJson.member.personalCapBytes, 80 * 1024 * 1024 * 1024);
+
+  const removeRes = await ctx.request(`/api/storage-pool/members/${encodeURIComponent(memberId)}`, {
+    method: 'DELETE',
+    headers: { 'X-Api-Key': 'owner_key' },
+  });
+  assert.equal(removeRes.status, 200);
+  const removeJson = await removeRes.json();
+  assert.equal(removeJson.pool.members.length, 0);
+});

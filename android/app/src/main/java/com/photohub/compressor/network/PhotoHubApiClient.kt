@@ -234,7 +234,7 @@ class PhotoHubApiClient(
             val pins = settings.pinnedCertHashes
             val baseHost = settings.current.normalizedBaseUrl?.let { safeHost(it) }
             val defaultGatewayHost = AppSettingsState.normalizeUrl(
-                com.photohub.compressor.BuildConfig.PHOTOHUB_GATEWAY_URL,
+                com.photohub.compressor.BuildConfig.DEFAULT_GATEWAY_URL,
                 defaultScheme = "https"
             )?.let { safeHost(it) }
             val gatewayHost = defaultGatewayHost ?: settings.current.gatewayUrl?.let { safeHost(it) }
@@ -2681,6 +2681,112 @@ class PhotoHubApiClient(
             val text = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
             PhotoMapResponse.fromJson(JSONObject(text))
+        }
+    }
+
+    suspend fun getStoragePool(): StoragePoolInfo = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url(makeUrl("/api/storage-pool"))
+            .applyAuth()
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
+            val json = JSONObject(text)
+            StoragePoolInfo.fromJson(json.optJSONObject("pool") ?: json)
+        }
+    }
+
+    suspend fun createStoragePoolInvite(
+        personalCapBytes: Long? = null,
+        expiresInHours: Int = 48
+    ): StoragePoolInvite = withContext(Dispatchers.IO) {
+        val payload = JSONObject().apply {
+            if (personalCapBytes != null && personalCapBytes > 0L) {
+                put("personalCapBytes", personalCapBytes)
+            } else {
+                put("personalCapBytes", JSONObject.NULL)
+            }
+            put("expiresInHours", expiresInHours)
+        }
+        val req = Request.Builder()
+            .url(makeUrl("/api/storage-pool/invites"))
+            .applyAuth()
+            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
+            val json = JSONObject(text)
+            StoragePoolInvite.fromJson(json.optJSONObject("invite") ?: json)
+        }
+    }
+
+    suspend fun joinStoragePool(token: String): StoragePoolJoinResult = withContext(Dispatchers.IO) {
+        val payload = JSONObject().apply {
+            put("token", token.trim())
+        }
+        val req = Request.Builder()
+            .url(makeUrl("/api/storage-pool/join"))
+            .applyAuth()
+            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
+            StoragePoolJoinResult.fromJson(JSONObject(text))
+        }
+    }
+
+    suspend fun updateMemberCap(userId: String, personalCapBytes: Long?): StoragePoolInfo = withContext(Dispatchers.IO) {
+        val encodedId = URLEncoder.encode(userId, StandardCharsets.UTF_8.name())
+        val payload = JSONObject().apply {
+            if (personalCapBytes != null && personalCapBytes > 0L) {
+                put("personalCapBytes", personalCapBytes)
+            } else {
+                put("personalCapBytes", JSONObject.NULL)
+            }
+        }
+        val req = Request.Builder()
+            .url(makeUrl("/api/storage-pool/members/$encodedId"))
+            .applyAuth()
+            .patch(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
+            val json = JSONObject(text)
+            StoragePoolInfo.fromJson(json.optJSONObject("pool") ?: json)
+        }
+    }
+
+    suspend fun removeMember(userId: String): StoragePoolInfo = withContext(Dispatchers.IO) {
+        val encodedId = URLEncoder.encode(userId, StandardCharsets.UTF_8.name())
+        val req = Request.Builder()
+            .url(makeUrl("/api/storage-pool/members/$encodedId"))
+            .applyAuth()
+            .delete()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
+            val json = JSONObject(text)
+            StoragePoolInfo.fromJson(json.optJSONObject("pool") ?: json)
+        }
+    }
+
+    suspend fun leaveStoragePool(): StoragePoolInfo = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url(makeUrl("/api/storage-pool/leave"))
+            .applyAuth()
+            .post("{}".toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
+            val json = JSONObject(text)
+            StoragePoolInfo.fromJson(json.optJSONObject("pool") ?: json)
         }
     }
 

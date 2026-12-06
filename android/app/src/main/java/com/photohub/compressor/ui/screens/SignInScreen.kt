@@ -2,21 +2,17 @@ package com.photohub.compressor.ui.screens
 
 import android.content.Intent
 import android.net.Uri
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CloudUpload
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -30,7 +26,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.photohub.compressor.auth.GoogleAuthManager
-import com.photohub.compressor.data.AppSettings
 import com.photohub.compressor.data.AppSettingsState
 import com.photohub.compressor.ui.components.GradientPrimaryButton
 import com.photohub.compressor.ui.components.MascotMood
@@ -72,18 +67,18 @@ fun SignInScreen(
             .statusBarsPadding()
             .navigationBarsPadding()
             .imePadding(),
-        contentAlignment = Alignment.TopCenter
+        contentAlignment = Alignment.Center
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .widthIn(max = 560.dp)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 24.dp, vertical = 24.dp),
+                .padding(horizontal = 28.dp, vertical = 28.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(24.dp)
+            verticalArrangement = Arrangement.SpaceBetween
         ) {
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(16.dp))
 
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -91,7 +86,7 @@ fun SignInScreen(
             ) {
                 SunnyMascot(
                     mood = if (isAuthenticating) MascotMood.UPLOADING else MascotMood.HAPPY,
-                    size = 124.dp,
+                    size = 132.dp,
                     modifier = Modifier.scale(heroScale)
                 )
 
@@ -113,16 +108,12 @@ fun SignInScreen(
             }
 
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                var showAdvancedServer by remember { mutableStateOf(false) }
-                var customUrlInput by remember(settingsState.customServerUrl) {
-                    mutableStateOf(settingsState.customServerUrl)
-                }
-                var customUrlFeedback by remember { mutableStateOf<String?>(null) }
-
                 GradientPrimaryButton(
                     text = if (isAuthenticating) "Signing in…" else "Continue with Google",
                     icon = Icons.Rounded.AccountCircle,
@@ -139,82 +130,6 @@ fun SignInScreen(
                         color = MaterialTheme.colorScheme.error,
                         textAlign = TextAlign.Center
                     )
-                }
-
-                // Expandable Self-Hosted / Custom Server (Advanced) toggle (collapsed by default)
-                TextButton(onClick = { showAdvancedServer = !showAdvancedServer }) {
-                    Text(
-                        text = "Self-Hosted / Custom Server (Advanced)",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Icon(
-                        imageVector = if (showAdvancedServer) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-
-                AnimatedVisibility(visible = showAdvancedServer) {
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            OutlinedTextField(
-                                value = customUrlInput,
-                                onValueChange = {
-                                    customUrlInput = it
-                                    customUrlFeedback = null
-                                },
-                                label = { Text("Custom Server URL") },
-                                placeholder = { Text("https://photos.yourdomain.com") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                OutlinedButton(
-                                    onClick = {
-                                        AppSettings.getInstance(context).setCustomServerUrl("")
-                                        customUrlInput = ""
-                                        customUrlFeedback = "Reset to default cloud server."
-                                    },
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("Reset Default")
-                                }
-                                Button(
-                                    onClick = {
-                                        val ok = AppSettings.getInstance(context).setCustomServerUrl(customUrlInput)
-                                        customUrlFeedback = if (ok) {
-                                            "Custom server saved."
-                                        } else {
-                                            "Enter a valid https:// server URL."
-                                        }
-                                    },
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("Apply")
-                                }
-                            }
-                            customUrlFeedback?.let { msg ->
-                                Text(
-                                    text = msg,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
                 }
 
                 settingsState.gatewayUrl?.trimEnd('/')?.takeIf { it.isNotBlank() }?.let { gw ->

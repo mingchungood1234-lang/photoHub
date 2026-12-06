@@ -34,6 +34,7 @@ android {
         versionName = "1.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        buildConfigField("String", "DEFAULT_GATEWAY_URL", "\"https://page.mingchun.us.ci\"")
         buildConfigField("String", "PHOTOHUB_GATEWAY_URL", "\"${gatewayUrlProp.replace("\"", "\\\"")}\"")
         buildConfigField("String", "PHOTOHUB_PINNED_CERT_SHA256", "\"${pinnedHashesProp.replace("\"", "\\\"")}\"")
     }

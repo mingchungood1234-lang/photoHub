@@ -45,7 +45,8 @@ import kotlin.math.roundToInt
 @Composable
 fun SettingsScreen(
     viewModel: SettingsViewModel,
-    onReplayTutorial: () -> Unit = {}
+    onReplayTutorial: () -> Unit = {},
+    onOpenSharedStorage: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -396,6 +397,50 @@ fun SettingsScreen(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
+                        }
+                    }
+
+                    Surface(
+                        onClick = onOpenSharedStorage,
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(
+                                Icons.Rounded.Groups,
+                                contentDescription = null,
+                                tint = PhotoHubOrange,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Shared Storage",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "Invite friends or join a private storage pool",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Icon(
+                                Icons.Rounded.ChevronRight,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
                         }
                     }
 
@@ -761,81 +806,83 @@ fun SettingsScreen(
                         )
                     }
 
-                    // Expandable Self-Hosted / Custom Server (Advanced) toggle (collapsed by default)
-                    var showCustomServerSection by remember { mutableStateOf(false) }
-                    var customServerInput by remember(settingsState.customServerUrl) {
-                        mutableStateOf(settingsState.customServerUrl)
-                    }
-                    var customServerMsg by remember { mutableStateOf<String?>(null) }
+                    // Debug-only Custom Server override (completely absent in Play Store release builds)
+                    if (BuildConfig.DEBUG) {
+                        var showCustomServerSection by remember { mutableStateOf(false) }
+                        var customServerInput by remember(settingsState.customServerUrl) {
+                            mutableStateOf(settingsState.customServerUrl)
+                        }
+                        var customServerMsg by remember { mutableStateOf<String?>(null) }
 
-                    TextButton(
-                        onClick = { showCustomServerSection = !showCustomServerSection },
-                        contentPadding = PaddingValues(horizontal = 0.dp, vertical = 4.dp)
-                    ) {
-                        Text(
-                            text = "Self-Hosted / Custom Server (Advanced)",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Icon(
-                            imageVector = if (showCustomServerSection) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-
-                    AnimatedVisibility(visible = showCustomServerSection) {
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        TextButton(
+                            onClick = { showCustomServerSection = !showCustomServerSection },
+                            contentPadding = PaddingValues(horizontal = 0.dp, vertical = 4.dp)
                         ) {
-                            OutlinedTextField(
-                                value = customServerInput,
-                                onValueChange = {
-                                    customServerInput = it
-                                    customServerMsg = null
-                                },
-                                label = { Text("Custom Server URL") },
-                                placeholder = { Text("https://photos.yourdomain.com") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
+                            Text(
+                                text = "Self-Hosted / Custom Server (Debug)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            Row(
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Icon(
+                                imageVector = if (showCustomServerSection) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+
+                        AnimatedVisibility(visible = showCustomServerSection) {
+                            Column(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                OutlinedButton(
-                                    onClick = {
-                                        viewModel.settings.setCustomServerUrl("")
-                                        customServerInput = ""
-                                        customServerMsg = "Reset to default cloud endpoint."
+                                OutlinedTextField(
+                                    value = customServerInput,
+                                    onValueChange = {
+                                        customServerInput = it
+                                        customServerMsg = null
                                     },
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("Reset Default")
-                                }
-                                Button(
-                                    onClick = {
-                                        val ok = viewModel.settings.setCustomServerUrl(customServerInput)
-                                        customServerMsg = if (ok) {
-                                            "Saved. Sign out & back in to switch servers."
-                                        } else {
-                                            "Enter a valid https:// server URL."
-                                        }
-                                    },
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("Save")
-                                }
-                            }
-                            customServerMsg?.let { msg ->
-                                Text(
-                                    text = msg,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    label = { Text("Custom Server URL") },
+                                    placeholder = { Text("https://photos.yourdomain.com") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
                                 )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            viewModel.settings.setCustomServerUrl("")
+                                            customServerInput = ""
+                                            customServerMsg = "Reset to default cloud endpoint."
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Reset Default")
+                                    }
+                                    Button(
+                                        onClick = {
+                                            val ok = viewModel.settings.setCustomServerUrl(customServerInput)
+                                            customServerMsg = if (ok) {
+                                                "Saved. Sign out & back in to switch servers."
+                                            } else {
+                                                "Enter a valid https:// server URL."
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Save")
+                                    }
+                                }
+                                customServerMsg?.let { msg ->
+                                    Text(
+                                        text = msg,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
                             }
                         }
                     }

@@ -653,3 +653,112 @@ data class PhotoMapResponse(
         }
     }
 }
+
+data class StoragePoolMember(
+    val userId: String,
+    val name: String,
+    val email: String,
+    val usedBytes: Long,
+    val personalCapBytes: Long?,
+    val joinedAt: String?
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): StoragePoolMember = StoragePoolMember(
+            userId = obj.optString("userId"),
+            name = obj.optString("name").ifBlank { obj.optString("email", "Member") },
+            email = obj.optString("email"),
+            usedBytes = obj.optLong("usedBytes", 0L).coerceAtLeast(0L),
+            personalCapBytes = if (obj.has("personalCapBytes") && !obj.isNull("personalCapBytes")) {
+                obj.optLong("personalCapBytes", 0L).takeIf { it > 0L }
+            } else null,
+            joinedAt = obj.optString("joinedAt").takeIf { it.isNotBlank() }
+        )
+    }
+}
+
+data class StoragePoolInvite(
+    val token: String,
+    val shareUrl: String,
+    val personalCapBytes: Long?,
+    val expiresAt: String?
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): StoragePoolInvite {
+            val token = obj.optString("token")
+            val shareUrl = obj.optString("shareUrl").ifBlank {
+                "https://page.mingchun.us.ci/join-storage?token=$token"
+            }
+            return StoragePoolInvite(
+                token = token,
+                shareUrl = shareUrl,
+                personalCapBytes = if (obj.has("personalCapBytes") && !obj.isNull("personalCapBytes")) {
+                    obj.optLong("personalCapBytes", 0L).takeIf { it > 0L }
+                } else null,
+                expiresAt = obj.optString("expiresAt").takeIf { it.isNotBlank() }
+            )
+        }
+    }
+}
+
+data class StoragePoolInfo(
+    val role: String,
+    val ownerId: String,
+    val ownerName: String,
+    val ownerEmail: String,
+    val totalQuotaBytes: Long,
+    val totalUsedBytes: Long,
+    val yourUsedBytes: Long,
+    val otherMembersUsedBytes: Long,
+    val personalCapBytes: Long?,
+    val members: List<StoragePoolMember>
+) {
+    val isMember: Boolean get() = role.equals("member", ignoreCase = true)
+
+    companion object {
+        fun fromJson(obj: JSONObject): StoragePoolInfo {
+            val membersArr = obj.optJSONArray("members")
+            val members = mutableListOf<StoragePoolMember>()
+            if (membersArr != null) {
+                for (i in 0 until membersArr.length()) {
+                    membersArr.optJSONObject(i)?.let { members.add(StoragePoolMember.fromJson(it)) }
+                }
+            }
+            return StoragePoolInfo(
+                role = obj.optString("role", "owner"),
+                ownerId = obj.optString("ownerId"),
+                ownerName = obj.optString("ownerName", "Owner"),
+                ownerEmail = obj.optString("ownerEmail"),
+                totalQuotaBytes = obj.optLong("totalQuotaBytes", 0L).coerceAtLeast(0L),
+                totalUsedBytes = obj.optLong("totalUsedBytes", 0L).coerceAtLeast(0L),
+                yourUsedBytes = obj.optLong("yourUsedBytes", 0L).coerceAtLeast(0L),
+                otherMembersUsedBytes = obj.optLong("otherMembersUsedBytes", 0L).coerceAtLeast(0L),
+                personalCapBytes = if (obj.has("personalCapBytes") && !obj.isNull("personalCapBytes")) {
+                    obj.optLong("personalCapBytes", 0L).takeIf { it > 0L }
+                } else null,
+                members = members
+            )
+        }
+    }
+}
+
+data class StoragePoolJoinResult(
+    val joined: Boolean,
+    val ownerName: String,
+    val oldQuotaBytes: Long,
+    val newQuotaBytes: Long,
+    val personalCapBytes: Long?,
+    val pool: StoragePoolInfo?
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): StoragePoolJoinResult = StoragePoolJoinResult(
+            joined = obj.optBoolean("joined", obj.optBoolean("success", false)),
+            ownerName = obj.optString("ownerName", "Shared Storage"),
+            oldQuotaBytes = obj.optLong("oldQuotaBytes", 0L).coerceAtLeast(0L),
+            newQuotaBytes = obj.optLong("newQuotaBytes", 0L).coerceAtLeast(0L),
+            personalCapBytes = if (obj.has("personalCapBytes") && !obj.isNull("personalCapBytes")) {
+                obj.optLong("personalCapBytes", 0L).takeIf { it > 0L }
+            } else null,
+            pool = obj.optJSONObject("pool")?.let { StoragePoolInfo.fromJson(it) }
+        )
+    }
+}
