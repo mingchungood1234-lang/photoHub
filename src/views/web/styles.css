@@ -1760,7 +1760,7 @@ button:disabled {
 }
 
 #confirmModal .modal-card--sm {
-  max-width: 480px;
+  max-width: 400px;
 }
 
 @keyframes fadeQuick {
@@ -2379,21 +2379,23 @@ button:disabled {
 
 .confirm-actions {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
+  flex-direction: column;
+  align-items: stretch;
   gap: 10px;
+  width: 100%;
   margin-top: 20px;
 }
 
 .confirm-actions > button {
-  min-height: 42px;
-  padding: 10px 16px;
+  width: 100%;
+  min-height: 44px;
+  padding: 11px 16px;
   line-height: 1.25;
   border-radius: 12px;
   box-sizing: border-box;
   border: 1px solid transparent;
-  white-space: nowrap;
+  justify-content: center;
+  text-align: center;
 }
 
 .confirm-actions > .btn-soft {
@@ -2402,18 +2404,6 @@ button:disabled {
 
 .confirm-actions > .btn-danger {
   border-color: rgba(239, 68, 68, 0.35);
-}
-
-@media (max-width: 480px) {
-  .confirm-actions {
-    flex-direction: column-reverse;
-    align-items: stretch;
-  }
-
-  .confirm-actions > button {
-    width: 100%;
-    white-space: normal;
-  }
 }
 
 /* ==================== LIGHTBOX ==================== */
