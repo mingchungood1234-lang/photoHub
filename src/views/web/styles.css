@@ -1706,6 +1706,10 @@ button:disabled {
   z-index: 200;
 }
 
+#confirmModal .modal-card--sm {
+  max-width: 480px;
+}
+
 @keyframes fadeQuick {
   from { opacity: 0; }
   to { opacity: 1; }
@@ -2319,9 +2323,42 @@ button:disabled {
 }
 
 .confirm-actions {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
   gap: 10px;
+  margin-top: 20px;
+}
+
+.confirm-actions > button {
+  min-height: 42px;
+  padding: 10px 16px;
+  line-height: 1.25;
+  border-radius: 12px;
+  box-sizing: border-box;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.confirm-actions > .btn-soft {
+  border-color: var(--border);
+}
+
+.confirm-actions > .btn-danger {
+  border-color: rgba(239, 68, 68, 0.35);
+}
+
+@media (max-width: 480px) {
+  .confirm-actions {
+    flex-direction: column-reverse;
+    align-items: stretch;
+  }
+
+  .confirm-actions > button {
+    width: 100%;
+    white-space: normal;
+  }
 }
 
 /* ==================== LIGHTBOX ==================== */
@@ -2801,6 +2838,52 @@ button:disabled {
   border-radius: 999px;
   background: linear-gradient(90deg, var(--amber), var(--orange), var(--deep-orange));
   transition: width 0.18s ease;
+}
+
+.upload-worker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.upload-worker-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.upload-worker-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.upload-worker-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+}
+
+.upload-worker-track {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--soft-peach);
+  overflow: hidden;
+}
+
+.upload-worker-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--orange);
+  transition: width 0.15s ease;
 }
 
 /* ==================== TOASTS & FOOTER ==================== */

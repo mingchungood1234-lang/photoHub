@@ -24,6 +24,10 @@ const {
   isPrimaryS3Backend,
   buildS3ObjectKey,
   createPresignedUrl,
+  createMultipartUpload,
+  presignUploadPart,
+  completeMultipartUpload,
+  abortMultipartUpload,
   headS3Object,
   verifyS3ObjectChecksum,
   deleteS3Object,
@@ -101,6 +105,30 @@ function createUploadController({
       }
     }
     return { photo, storage };
+  }
+
+  // Fallback in-memory tracker for S3 multipart uploads if pendingS3UploadStore is not injected
+  const fallbackMultipartSessions = new Map();
+  const S3_MULTIPART_PART_SIZE_BYTES = 16 * 1024 * 1024; // 16 MiB
+
+  function getMultipartSession(uploadId) {
+    const cleanId = String(uploadId || '').trim();
+    if (!cleanId) return null;
+    if (pendingS3UploadStore && typeof pendingS3UploadStore.getByUploadId === 'function') {
+      const fromStore = pendingS3UploadStore.getByUploadId(cleanId);
+      if (fromStore) return fromStore;
+    }
+    return fallbackMultipartSessions.get(cleanId) || null;
+  }
+
+  function isMultipartOwner(entry, req) {
+    if (!entry) return false;
+    const reqFolder = req.userContext.folderName || null;
+    const entryFolder = entry.folderName || null;
+    if (entryFolder !== reqFolder) return false;
+    const reqSub = req.userContext.sub || reqFolder || '__ROOT__';
+    if (entry.userSub && entry.userSub !== reqSub) return false;
+    return true;
   }
 
   return {
@@ -353,6 +381,58 @@ function createUploadController({
       }
     },
 
+    /**
+     * Batched hash deduplication (`POST /api/upload/check-hashes`).
+     * Accepts `{ hashes: string[] }` (max 200 hex hashes) and queries the user's
+     * SQLite hashIndex in a single `IN (...)` statement.
+     */
+    async checkHashes(req, res) {
+      try {
+        const body = req.body || {};
+        if (!Array.isArray(body.hashes)) {
+          return res.status(400).json({
+            success: false,
+            error: '"hashes" must be an array of hex SHA-256 strings.',
+          });
+        }
+        if (body.hashes.length > 200) {
+          return res.status(400).json({
+            success: false,
+            error: 'Maximum 200 hashes allowed per request.',
+          });
+        }
+        const normalized = [];
+        for (const raw of body.hashes) {
+          if (typeof raw !== 'string') {
+            return res.status(400).json({
+              success: false,
+              error: 'Every entry in "hashes" must be a valid hex string.',
+            });
+          }
+          const clean = raw.trim().toLowerCase();
+          if (!/^[a-f0-9]{16,128}$/.test(clean)) {
+            return res.status(400).json({
+              success: false,
+              error: `Invalid hex hash format: "${raw.slice(0, 32)}".`,
+            });
+          }
+          normalized.push(clean);
+        }
+        const { hashIndex } = req.userContext;
+        const { existing, missing } = hashIndex.findExistingHashes(normalized);
+        return res.json({
+          success: true,
+          existing,
+          missing,
+        });
+      } catch (err) {
+        return res.status(500).json({
+          success: false,
+          error: err.message || 'Failed to check hashes.',
+        });
+      }
+    },
+
     async presignUpload(req, res) {
       try {
         if (!isS3Configured(config.s3)) {
@@ -588,7 +668,7 @@ function createUploadController({
         }
 
         const pendingEntry = pendingS3UploadStore ? pendingS3UploadStore.get(cleanObjectKey) : null;
-        const confirmMode = (config.s3 && config.s3.confirmVerifyMode) || 'stream';
+        const confirmMode = (config.s3 && config.s3.confirmVerifyMode) || 'head';
         let actualSha256;
         let size;
         try {
@@ -759,6 +839,451 @@ function createUploadController({
           error: err.message,
           ...(err.upgradeRequired ? { upgradeRequired: true } : {}),
           ...(err.storage ? { storage: err.storage } : {}),
+        });
+      }
+    },
+
+    /**
+     * Initiates a direct-to-S3 Multipart Upload (`POST /api/upload/multipart/init`).
+     */
+    async initMultipartUpload(req, res) {
+      let objectKey = '';
+      let scopeKey = '__ROOT__';
+      try {
+        if (!isS3Configured(config.s3)) {
+          return res.status(501).json({
+            success: false,
+            error: 'S3/IDrive e2 is not configured on this server.',
+          });
+        }
+
+        const body = req.body || {};
+        const cleanHash = String(body.hash ?? body.expectedHash ?? '').trim().toLowerCase();
+        if (!/^[a-f0-9]{64}$/.test(cleanHash)) {
+          return res.status(400).json({
+            success: false,
+            error: 'Valid 64-character SHA-256 "hash" is required.',
+          });
+        }
+
+        const rawFileName = String(body.filename ?? body.fileName ?? 'video.mp4').trim() || 'video.mp4';
+        const mimeType = String(body.mimeType || 'application/octet-stream').trim() || 'application/octet-stream';
+        const parsedSize = Number(body.sizeBytes ?? body.fileSize ?? 0);
+        if (!Number.isFinite(parsedSize) || !Number.isInteger(parsedSize) || parsedSize <= 0) {
+          return res.status(400).json({
+            success: false,
+            error: 'Valid positive integer "sizeBytes" is required.',
+          });
+        }
+        if (config.maxFileSizeBytes > 0 && parsedSize > config.maxFileSizeBytes) {
+          return res.status(413).json({
+            success: false,
+            error: 'Uploaded file exceeds maximum upload size.',
+          });
+        }
+
+        const isFavorite = parseFavoriteFlag(
+          (body.isFavorite ?? body.favorite) ?? req.headers['x-photo-favorite']
+        );
+        const capturedAt = body.capturedAt ?? body.photoDate ?? '';
+        const createdAt = body.createdAt ?? body.capturedAt ?? '';
+        const gpsLat = body.gpsLat !== undefined ? body.gpsLat : req.headers['x-gps-lat'];
+        const gpsLng = body.gpsLng !== undefined ? body.gpsLng : req.headers['x-gps-lng'];
+        const locationLabel = body.locationLabel !== undefined ? body.locationLabel : req.headers['x-location-label'];
+
+        const { hashIndex, folderName, sub } = req.userContext;
+        scopeKey = folderName || '__ROOT__';
+
+        const lookupResult = await hashIndex.lookup(cleanHash);
+        if (lookupResult.status !== 'missing' && lookupResult.record) {
+          const existing = lookupResult.record;
+          const isProxy = lookupResult.status === 'proxy';
+          if (isFavorite && !existing.isFavorite && typeof hashIndex.setFavorite === 'function') {
+            await hashIndex.setFavorite(lookupResult.masterHash, true);
+            existing.isFavorite = true;
+          }
+          const keepOriginalOnDevice = Boolean(existing.keepOriginalOnDevice);
+          return res.json({
+            success: true,
+            alreadyExists: true,
+            deduplicated: true,
+            isProxy,
+            skipped: isProxy,
+            checksumVerified: !isProxy,
+            canDelete: !isProxy && !keepOriginalOnDevice,
+            canReplaceWithProxy: !isProxy && !keepOriginalOnDevice,
+            masterHash: lookupResult.masterHash,
+            serverSha256: existing.diskHash || existing.hash,
+            savedPath: existing.relativePath,
+          });
+        }
+
+        const { year, dateFolder } = resolveCaptureDate({
+          photoDate: capturedAt,
+          originalName: rawFileName,
+          createdAt,
+        });
+        const safeName = sanitizeFilename(rawFileName, mimeType, cleanHash);
+        objectKey = buildS3ObjectKey({
+          folderName,
+          year,
+          dateFolder,
+          hash: cleanHash,
+          fileName: safeName,
+          prefix: config.s3.prefix,
+        });
+
+        const quotaBytes = contextService.getQuotaBytesForContext(req.userContext);
+        if (quotaReservationService && quotaBytes > 0) {
+          quotaReservationService.reserve({
+            scopeKey,
+            reservationId: objectKey,
+            bytes: parsedSize,
+            ttlMs: 3600 * 1000,
+            usedBytes: hashIndex.getStorageUsage().usedBytes,
+            quotaBytes,
+          });
+        } else {
+          assertWithinQuota(hashIndex, quotaBytes, parsedSize);
+        }
+
+        let created;
+        try {
+          created = await createMultipartUpload({
+            s3Config: config.s3,
+            key: objectKey,
+            contentType: mimeType,
+          });
+        } catch (s3Err) {
+          if (quotaReservationService) {
+            quotaReservationService.release(scopeKey, objectKey);
+          }
+          throw s3Err;
+        }
+
+        const partSizeBytes = S3_MULTIPART_PART_SIZE_BYTES;
+        const totalParts = Math.max(1, Math.ceil(parsedSize / partSizeBytes));
+        const userSub = sub || folderName || '__ROOT__';
+
+        const pendingPayload = {
+          objectKey: created.key,
+          folderName,
+          userSub,
+          uploadId: created.uploadId,
+          fileName: safeName,
+          mimeType,
+          partSizeBytes,
+          totalParts,
+          expectedHash: cleanHash,
+          expectedSize: parsedSize,
+          expiresInSeconds: 3600,
+          isFavorite,
+          photoDate: capturedAt || '',
+          photoCreatedAt: createdAt || '',
+          gpsLat: gpsLat ?? null,
+          gpsLng: gpsLng ?? null,
+          locationLabel: locationLabel ?? null,
+        };
+        if (pendingS3UploadStore) {
+          await pendingS3UploadStore.record(pendingPayload);
+        } else {
+          fallbackMultipartSessions.set(created.uploadId, pendingPayload);
+        }
+
+        return res.json({
+          success: true,
+          alreadyExists: false,
+          uploadId: created.uploadId,
+          key: created.key,
+          partSizeBytes,
+          totalParts,
+        });
+      } catch (err) {
+        return res.status(err.statusCode || 500).json({
+          success: false,
+          error: err.message,
+          ...(err.upgradeRequired ? { upgradeRequired: true } : {}),
+          ...(err.storage ? { storage: err.storage } : {}),
+        });
+      }
+    },
+
+    /**
+     * Generates presigned PUT URLs for up to 20 multipart chunks (`POST /api/upload/multipart/part-urls`).
+     */
+    async getMultipartPartUrls(req, res) {
+      try {
+        if (!isS3Configured(config.s3)) {
+          return res.status(501).json({ success: false, error: 'S3/IDrive e2 is not configured on this server.' });
+        }
+        const { uploadId, partNumbers } = req.body || {};
+        if (!uploadId || !Array.isArray(partNumbers) || partNumbers.length === 0) {
+          return res.status(400).json({
+            success: false,
+            error: '"uploadId" and non-empty "partNumbers" array are required.',
+          });
+        }
+        if (partNumbers.length > 20) {
+          return res.status(400).json({
+            success: false,
+            error: 'Maximum 20 partNumbers allowed per request.',
+          });
+        }
+
+        const pending = getMultipartSession(uploadId);
+        if (!pending) {
+          return res.status(404).json({ success: false, error: 'Multipart upload session not found.' });
+        }
+        if (!isMultipartOwner(pending, req)) {
+          return res.status(403).json({ success: false, error: 'Forbidden: uploadId belongs to another user.' });
+        }
+
+        const urls = [];
+        for (const rawNum of partNumbers) {
+          const partNumber = Number(rawNum);
+          if (
+            !Number.isInteger(partNumber) ||
+            partNumber < 1 ||
+            partNumber > 10000 ||
+            (pending.totalParts > 0 && partNumber > pending.totalParts)
+          ) {
+            return res.status(400).json({
+              success: false,
+              error: `Invalid partNumber: ${rawNum}.`,
+            });
+          }
+          const url = presignUploadPart({
+            s3Config: config.s3,
+            key: pending.objectKey,
+            uploadId: pending.uploadId,
+            partNumber,
+            expiresIn: 900,
+          });
+          urls.push({ partNumber, url });
+        }
+
+        return res.json({
+          success: true,
+          uploadId: pending.uploadId,
+          key: pending.objectKey,
+          urls,
+        });
+      } catch (err) {
+        return res.status(err.statusCode || 500).json({
+          success: false,
+          error: err.message,
+        });
+      }
+    },
+
+    /**
+     * Completes an S3 Multipart Upload, verifies via HeadObject, indexes with GPS, and queues async proxy (`POST /api/upload/multipart/complete`).
+     */
+    async completeMultipartUpload(req, res) {
+      try {
+        if (!isS3Configured(config.s3)) {
+          return res.status(501).json({ success: false, error: 'S3/IDrive e2 is not configured on this server.' });
+        }
+        const { uploadId, parts } = req.body || {};
+        if (!uploadId || !Array.isArray(parts) || parts.length === 0) {
+          return res.status(400).json({
+            success: false,
+            error: '"uploadId" and non-empty "parts" array are required.',
+          });
+        }
+
+        const pending = getMultipartSession(uploadId);
+        if (!pending) {
+          return res.status(404).json({ success: false, error: 'Multipart upload session not found.' });
+        }
+        if (!isMultipartOwner(pending, req)) {
+          return res.status(403).json({ success: false, error: 'Forbidden: uploadId belongs to another user.' });
+        }
+
+        const { hashIndex, folderName } = req.userContext;
+        const scopeKey = folderName || '__ROOT__';
+        const cleanObjectKey = pending.objectKey;
+        const actualSha256 = pending.expectedHash;
+
+        await completeMultipartUpload({
+          s3Config: config.s3,
+          key: cleanObjectKey,
+          uploadId: pending.uploadId,
+          parts,
+        });
+
+        let size;
+        try {
+          const head = await headS3Object({ s3Config: config.s3, objectKey: cleanObjectKey });
+          if (!head.exists || head.size <= 0) {
+            const err = new Error('Completed S3 multipart object not found or empty.');
+            err.statusCode = 404;
+            throw err;
+          }
+          size = head.size;
+          if (pending.expectedSize > 0 && size !== pending.expectedSize) {
+            const sizeErr = new Error(
+              `S3 multipart object size mismatch: expected ${pending.expectedSize} bytes, got ${size} bytes.`
+            );
+            sizeErr.statusCode = 422;
+            throw sizeErr;
+          }
+          const quotaBytes = contextService.getQuotaBytesForContext(req.userContext);
+          const otherReserved = quotaReservationService
+            ? quotaReservationService.getReservedBytes(scopeKey, { excludeReservationId: cleanObjectKey })
+            : 0;
+          assertWithinQuota(hashIndex, quotaBytes, size, otherReserved);
+        } catch (verifyErr) {
+          if (verifyErr.statusCode === 422 || verifyErr.statusCode === 507) {
+            await deleteS3Object({ s3Config: config.s3, objectKey: cleanObjectKey }).catch(() => {});
+          }
+          if (pendingS3UploadStore) {
+            await pendingS3UploadStore.remove(cleanObjectKey).catch(() => {});
+          }
+          fallbackMultipartSessions.delete(pending.uploadId);
+          if (quotaReservationService) {
+            quotaReservationService.release(scopeKey, cleanObjectKey);
+          }
+          throw verifyErr;
+        }
+
+        const { dateFolder, takenAt } = resolveCaptureDate({
+          photoDate: pending.photoDate || '',
+          originalName: pending.fileName || path.basename(cleanObjectKey),
+          createdAt: pending.photoCreatedAt || '',
+        });
+        const geo = resolveGeoFields({
+          exifMeta: null,
+          gpsLat: pending.gpsLat,
+          gpsLng: pending.gpsLng,
+          locationLabel: pending.locationLabel,
+        });
+        const isFavorite = Boolean(pending.isFavorite);
+        const record = await hashIndex.set(actualSha256, {
+          hash: actualSha256,
+          diskHash: actualSha256,
+          storageType: 's3',
+          relativePath: cleanObjectKey,
+          originalName: sanitizeFilename(pending.fileName || path.basename(cleanObjectKey), pending.mimeType || '', actualSha256),
+          size,
+          photoDate: dateFolder,
+          takenAt: takenAt || null,
+          gpsLat: geo.gpsLat,
+          gpsLng: geo.gpsLng,
+          locationLabel: geo.locationLabel,
+          isFavorite,
+          favoritedAt: isFavorite ? new Date().toISOString() : null,
+          uploadedAt: new Date().toISOString(),
+        });
+
+        if (pendingS3UploadStore) {
+          await pendingS3UploadStore.remove(cleanObjectKey).catch(() => {});
+        }
+        fallbackMultipartSessions.delete(pending.uploadId);
+        if (quotaReservationService) {
+          quotaReservationService.release(scopeKey, cleanObjectKey);
+        }
+
+        const proxyQueued = maybeEnqueueAutoProxy({
+          req,
+          result: {
+            success: true,
+            hash: actualSha256,
+            serverSha256: actualSha256,
+            originalName: record.originalName,
+          },
+          hashIndex,
+          storageDir: req.userContext.storageDir,
+          folderName,
+          source: 's3-multipart',
+        });
+
+        const uploadSummary = await attachUploadSummary({
+          req,
+          hashIndex,
+          masterHash: actualSha256,
+          fallbackRecord: record,
+          mimeType: pending.mimeType || null,
+        });
+
+        return res.json({
+          success: true,
+          backedUp: true,
+          canDelete: true,
+          canReplaceWithProxy: true,
+          checksumVerified: true,
+          storageType: 's3',
+          serverSha256: actualSha256,
+          hash: actualSha256,
+          savedPath: record.relativePath,
+          size: record.size,
+          photoDate: record.photoDate,
+          gpsLat: record.gpsLat ?? null,
+          gpsLng: record.gpsLng ?? null,
+          locationLabel: record.locationLabel ?? null,
+          isFavorite: Boolean(record.isFavorite),
+          userFolder: folderName,
+          proxyQueued,
+          ...(uploadSummary.photo ? { photo: uploadSummary.photo } : {}),
+          ...(uploadSummary.storage ? { storage: uploadSummary.storage } : {}),
+        });
+      } catch (err) {
+        return res.status(err.statusCode || 500).json({
+          success: false,
+          checksumVerified: false,
+          canReplaceWithProxy: false,
+          error: err.message,
+          ...(err.upgradeRequired ? { upgradeRequired: true } : {}),
+          ...(err.storage ? { storage: err.storage } : {}),
+        });
+      }
+    },
+
+    /**
+     * Aborts an in-progress S3 Multipart Upload and cleans up pending state (`POST /api/upload/multipart/abort`).
+     */
+    async abortMultipartUpload(req, res) {
+      try {
+        if (!isS3Configured(config.s3)) {
+          return res.status(501).json({ success: false, error: 'S3/IDrive e2 is not configured on this server.' });
+        }
+        const { uploadId } = req.body || {};
+        if (!uploadId) {
+          return res.status(400).json({ success: false, error: '"uploadId" is required.' });
+        }
+        const pending = getMultipartSession(uploadId);
+        if (!pending) {
+          return res.status(404).json({ success: false, error: 'Multipart upload session not found.' });
+        }
+        if (!isMultipartOwner(pending, req)) {
+          return res.status(403).json({ success: false, error: 'Forbidden: uploadId belongs to another user.' });
+        }
+
+        await abortMultipartUpload({
+          s3Config: config.s3,
+          key: pending.objectKey,
+          uploadId: pending.uploadId,
+        });
+
+        const scopeKey = pending.folderName || '__ROOT__';
+        if (pendingS3UploadStore) {
+          await pendingS3UploadStore.remove(pending.objectKey).catch(() => {});
+        }
+        fallbackMultipartSessions.delete(pending.uploadId);
+        if (quotaReservationService) {
+          quotaReservationService.release(scopeKey, pending.objectKey);
+        }
+
+        return res.json({
+          success: true,
+          aborted: true,
+          uploadId: pending.uploadId,
+          key: pending.objectKey,
+        });
+      } catch (err) {
+        return res.status(err.statusCode || 500).json({
+          success: false,
+          error: err.message,
         });
       }
     },

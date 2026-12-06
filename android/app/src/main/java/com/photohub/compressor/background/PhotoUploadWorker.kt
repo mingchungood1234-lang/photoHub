@@ -16,12 +16,12 @@ import com.photohub.compressor.sync.LocalProxyStore
 import com.photohub.compressor.sync.LocalProxySyncManager
 import com.photohub.compressor.sync.LocalProxyTracker
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -89,6 +89,15 @@ class PhotoUploadWorker(
         val hasMoreBatches = allEligible.size > maxItems
         val prioritized = allEligible.take(maxItems)
 
+        // Batch pre-check queued items against POST /api/upload/check-hashes (chunks of 100) before uploading
+        val knownExistingHashes = PhotoBackupPipeline.precheckExistingHashes(
+            context = context,
+            candidates = prioritized,
+            apiClient = apiClient
+        )
+
+        val uploadSem = Semaphore(PhotoBackupPipeline.MAX_PHOTO_CONCURRENCY)
+        val largeUploadSem = Semaphore(PhotoBackupPipeline.recommendedLargeVideoPermits(prioritized))
         val videoSem = Semaphore(1)
         val gallerySem = Semaphore(1)
         val commitGate = if (effectiveKeepLocal) {
@@ -103,21 +112,17 @@ class PhotoUploadWorker(
         val quotaHit = AtomicBoolean(false)
 
         try {
-            val queue = Channel<Pair<Int, com.photohub.compressor.data.PhotoCandidate>>(Channel.UNLIMITED)
-            prioritized.forEachIndexed { idx, cand -> queue.trySend(idx to cand) }
-            queue.close()
-
             coroutineScope {
-                val workers = List(minOf(3, prioritized.size)) {
+                val jobs = prioritized.mapIndexed { workIndex, candidate ->
                     launch(Dispatchers.IO) {
-                        for ((workIndex, candidate) in queue) {
+                        uploadSem.withPermit {
                             if (isStopped || !isActive || quotaHit.get() || bgManager.isPausedForRestore()) {
                                 commitGate?.cancelAll()
-                                break
+                                return@withPermit
                             }
                             if (!AssetUploadCoordinator.tryClaimAsset(candidate.id, UploadOwner.BACKGROUND)) {
                                 commitGate?.completeTurn(workIndex)
-                                continue
+                                return@withPermit
                             }
                             try {
                                 val res = PhotoBackupPipeline.backupAndProxyAsset(
@@ -135,6 +140,8 @@ class PhotoUploadWorker(
                                     cacheScopeKey = cur.apiKeyCacheScope,
                                     videoSemaphore = videoSem,
                                     gallerySaveSemaphore = gallerySem,
+                                    largeUploadSemaphore = largeUploadSem,
+                                    knownExistingHashes = knownExistingHashes,
                                     commitGate = commitGate,
                                     commitIndex = workIndex,
                                     onStageChange = {}
@@ -170,7 +177,6 @@ class PhotoUploadWorker(
                                 if (err.statusCode == 507) {
                                     quotaHit.set(true)
                                     commitGate?.cancelAll()
-                                    break
                                 }
                             } catch (_: Exception) {
                                 // Continue remaining candidates silently
@@ -181,7 +187,7 @@ class PhotoUploadWorker(
                         }
                     }
                 }
-                workers.joinAll()
+                jobs.joinAll()
             }
             commitGate?.cancelAll()
 

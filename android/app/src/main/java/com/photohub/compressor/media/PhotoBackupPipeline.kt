@@ -17,6 +17,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.Instant
 import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 /**
  * Ensures bounded concurrent workers commit assets into Android MediaStore in strict sequential
@@ -154,6 +155,55 @@ object PhotoBackupPipeline {
             compareDatesAsc(lhs.parsedCreationDateMs, rhs.parsedCreationDateMs, lhs.hash, rhs.hash)
         }
 
+    const val MAX_PHOTO_CONCURRENCY = 3
+    const val MAX_LARGE_VIDEO_CONCURRENCY = 2
+    const val LARGE_FILE_THRESHOLD_BYTES = PhotoHubApiClient.S3_MULTIPART_THRESHOLD_BYTES
+    private const val PRECHECK_MAX_IMAGE_BYTES = 16L * 1024L * 1024L
+
+    fun recommendedLargeVideoPermits(candidates: List<PhotoCandidate>): Int {
+        val hasVeryLargeVideo = candidates.any { it.isVideo && it.estimatedBytes > 250L * 1024L * 1024L }
+        return if (hasVeryLargeVideo) 1 else MAX_LARGE_VIDEO_CONCURRENCY
+    }
+
+    /**
+     * Batch pre-checks queued items against `POST /api/upload/check-hashes` in chunks of 100
+     * (streaming SHA-256 via InputStream with zero full-file RAM buffering) so already-backed-up
+     * items skip uploading immediately.
+     */
+    suspend fun precheckExistingHashes(
+        context: Context,
+        candidates: List<PhotoCandidate>,
+        apiClient: PhotoHubApiClient
+    ): Set<String> {
+        if (candidates.isEmpty()) return emptySet()
+        val hashes = ArrayList<String>(candidates.size)
+        val seen = HashSet<String>(candidates.size)
+        val resolver = context.contentResolver
+
+        for (cand in candidates) {
+            val known = cand.masterHash?.trim()?.lowercase(Locale.US)
+            if (known != null && known.length >= 16) {
+                if (seen.add(known)) hashes.add(known)
+                continue
+            }
+            if (cand.isVideo || cand.estimatedBytes <= 0L || cand.estimatedBytes > PRECHECK_MAX_IMAGE_BYTES) {
+                continue
+            }
+            val sha = runCatching {
+                val uri = android.net.Uri.parse(cand.id)
+                resolver.openInputStream(uri)?.use { stream ->
+                    ProxyGenerator.computeStreamSha256(stream)
+                }
+            }.getOrNull()?.lowercase(Locale.US)
+            if (sha != null && seen.add(sha)) {
+                hashes.add(sha)
+            }
+        }
+
+        if (hashes.isEmpty()) return emptySet()
+        return runCatching { apiClient.checkExistingHashes(hashes) }.getOrDefault(emptySet())
+    }
+
     suspend fun backupAndProxyAsset(
         context: Context,
         candidate: PhotoCandidate,
@@ -169,6 +219,8 @@ object PhotoBackupPipeline {
         cacheScopeKey: String,
         videoSemaphore: Semaphore,
         gallerySaveSemaphore: Semaphore,
+        largeUploadSemaphore: Semaphore? = null,
+        knownExistingHashes: Set<String> = emptySet(),
         commitGate: OrderedCommitGate? = null,
         commitIndex: Int? = null,
         onStageChange: (PhotoCompressionState) -> Unit
@@ -196,6 +248,8 @@ object PhotoBackupPipeline {
                 cacheScopeKey = cacheScopeKey,
                 videoSemaphore = videoSemaphore,
                 gallerySaveSemaphore = gallerySaveSemaphore,
+                largeUploadSemaphore = largeUploadSemaphore,
+                knownExistingHashes = knownExistingHashes,
                 commitGate = commitGate,
                 commitIndex = commitIndex,
                 markCommitTurnCompleted = { didCompleteCommitTurn = true },
@@ -221,6 +275,8 @@ object PhotoBackupPipeline {
         cacheScopeKey: String,
         videoSemaphore: Semaphore,
         gallerySaveSemaphore: Semaphore,
+        largeUploadSemaphore: Semaphore?,
+        knownExistingHashes: Set<String>,
         commitGate: OrderedCommitGate?,
         commitIndex: Int?,
         markCommitTurnCompleted: () -> Unit,
@@ -254,6 +310,21 @@ object PhotoBackupPipeline {
                 return BackupPipelineResult.SkippedExistingProxy(embeddedHash)
             }
 
+            val normalizedMasterSha = master.sha256.lowercase(Locale.US)
+            if (!keepLocalProxy && normalizedMasterSha in knownExistingHashes) {
+                tracker.markUploadedOriginal(candidate.id, master.sha256)
+                tracker.markMasterHandledForPhotos(master.sha256)
+                return BackupPipelineResult.BackedUp(
+                    BackupPipelineOutcome(
+                        masterSha256 = master.sha256,
+                        masterBytes = master.sizeBytes,
+                        proxyBytes = 0L,
+                        savedBytes = master.sizeBytes,
+                        filename = master.filename
+                    )
+                )
+            }
+
             val check = apiClient.checkHash(master.sha256)
             if (check.isProxy) {
                 tracker.markAsProxy(
@@ -285,7 +356,8 @@ object PhotoBackupPipeline {
 
                 tracker.markUploadedOriginal(candidate.id, resolvedMasterHash)
 
-                val needsUpload = !(check.exists && check.isMaster && check.canReplaceWithProxy)
+                val precheckedExists = normalizedMasterSha in knownExistingHashes
+                val needsUpload = !precheckedExists && !(check.exists && check.isMaster && check.canReplaceWithProxy)
                 val serverHasProxy = check.hasProxy
                 val localProxyPresent = tracker.liveProxyAssetId(resolvedMasterHash) != null ||
                     tracker.isMasterHandledForPhotos(resolvedMasterHash)
@@ -323,23 +395,14 @@ object PhotoBackupPipeline {
                 val gpsLng = gpsPair?.second
 
                 if (needsUpload) {
-                    onStageChange(PhotoCompressionState.Uploading(0.0))
-                    val progressHandler: (Double) -> Unit = { p ->
-                        onStageChange(PhotoCompressionState.Uploading(p))
-                    }
-                    when (uploadMode) {
-                        UploadMode.DIRECT_VPS -> apiClient.uploadMasterDirect(
-                            file = master.file,
-                            filename = master.filename,
-                            mimeType = master.mimeType,
-                            createdAtMs = candidate.creationDateMs,
-                            expectedSha256 = master.sha256,
-                            gpsLat = gpsLat,
-                            gpsLng = gpsLng,
-                            onProgress = progressHandler
-                        )
-                        UploadMode.S3_PRESIGNED -> try {
-                            apiClient.uploadMasterPresigned(
+                    val isLargeUpload = master.sizeBytes > LARGE_FILE_THRESHOLD_BYTES
+                    val performUpload: suspend () -> Unit = {
+                        onStageChange(PhotoCompressionState.Uploading(0.0))
+                        val progressHandler: (Double) -> Unit = { p ->
+                            onStageChange(PhotoCompressionState.Uploading(p))
+                        }
+                        when (uploadMode) {
+                            UploadMode.DIRECT_VPS -> apiClient.uploadMasterDirect(
                                 file = master.file,
                                 filename = master.filename,
                                 mimeType = master.mimeType,
@@ -349,22 +412,79 @@ object PhotoBackupPipeline {
                                 gpsLng = gpsLng,
                                 onProgress = progressHandler
                             )
-                        } catch (httpErr: com.photohub.compressor.network.ApiHttpException) {
-                            if (httpErr.statusCode == 501) {
-                                apiClient.uploadMasterDirect(
-                                    file = master.file,
-                                    filename = master.filename,
-                                    mimeType = master.mimeType,
-                                    createdAtMs = candidate.creationDateMs,
-                                    expectedSha256 = master.sha256,
-                                    gpsLat = gpsLat,
-                                    gpsLng = gpsLng,
-                                    onProgress = progressHandler
-                                )
+                            UploadMode.S3_PRESIGNED -> if (isLargeUpload) {
+                                try {
+                                    apiClient.uploadMasterMultipartS3(
+                                        file = master.file,
+                                        filename = master.filename,
+                                        mimeType = master.mimeType,
+                                        createdAtMs = candidate.creationDateMs,
+                                        expectedSha256 = master.sha256,
+                                        gpsLat = gpsLat,
+                                        gpsLng = gpsLng,
+                                        onProgress = progressHandler
+                                    )
+                                } catch (httpErr: com.photohub.compressor.network.ApiHttpException) {
+                                    when (httpErr.statusCode) {
+                                        404 -> apiClient.uploadMasterPresigned(
+                                            file = master.file,
+                                            filename = master.filename,
+                                            mimeType = master.mimeType,
+                                            createdAtMs = candidate.creationDateMs,
+                                            expectedSha256 = master.sha256,
+                                            gpsLat = gpsLat,
+                                            gpsLng = gpsLng,
+                                            onProgress = progressHandler
+                                        )
+                                        501 -> apiClient.uploadMasterDirect(
+                                            file = master.file,
+                                            filename = master.filename,
+                                            mimeType = master.mimeType,
+                                            createdAtMs = candidate.creationDateMs,
+                                            expectedSha256 = master.sha256,
+                                            gpsLat = gpsLat,
+                                            gpsLng = gpsLng,
+                                            onProgress = progressHandler
+                                        )
+                                        else -> throw httpErr
+                                    }
+                                }
                             } else {
-                                throw httpErr
+                                try {
+                                    apiClient.uploadMasterPresigned(
+                                        file = master.file,
+                                        filename = master.filename,
+                                        mimeType = master.mimeType,
+                                        createdAtMs = candidate.creationDateMs,
+                                        expectedSha256 = master.sha256,
+                                        gpsLat = gpsLat,
+                                        gpsLng = gpsLng,
+                                        onProgress = progressHandler
+                                    )
+                                } catch (httpErr: com.photohub.compressor.network.ApiHttpException) {
+                                    if (httpErr.statusCode == 501) {
+                                        apiClient.uploadMasterDirect(
+                                            file = master.file,
+                                            filename = master.filename,
+                                            mimeType = master.mimeType,
+                                            createdAtMs = candidate.creationDateMs,
+                                            expectedSha256 = master.sha256,
+                                            gpsLat = gpsLat,
+                                            gpsLng = gpsLng,
+                                            onProgress = progressHandler
+                                        )
+                                    } else {
+                                        throw httpErr
+                                    }
+                                }
                             }
                         }
+                    }
+
+                    if (isLargeUpload && largeUploadSemaphore != null) {
+                        largeUploadSemaphore.withPermit { performUpload() }
+                    } else {
+                        performUpload()
                     }
                 }
 

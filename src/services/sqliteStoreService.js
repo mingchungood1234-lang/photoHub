@@ -189,6 +189,44 @@ class SqliteHashStore {
     return Boolean(row && row.ok === 1);
   }
 
+  getJournalMode() {
+    if (this.closed) return null;
+    const row = this.db.prepare('PRAGMA journal_mode').get();
+    if (!row) return null;
+    const mode = row.journal_mode ?? Object.values(row)[0];
+    return mode ? String(mode).trim().toLowerCase() : null;
+  }
+
+  /**
+   * Checks a batch of hashes in a single SQL `IN (...)` query.
+   * Returns a Set of lowercase hashes that exist in `hash_records`.
+   */
+  findExistingHashes(hashes) {
+    const found = new Set();
+    if (this.closed || !Array.isArray(hashes) || hashes.length === 0) {
+      return found;
+    }
+    const unique = Array.from(
+      new Set(
+        hashes
+          .map((h) => String(h || '').trim().toLowerCase())
+          .filter(Boolean)
+      )
+    );
+    if (unique.length === 0) return found;
+    const placeholders = unique.map(() => '?').join(', ');
+    const stmt = this.db.prepare(
+      `SELECT hash FROM hash_records WHERE hash IN (${placeholders})`
+    );
+    const rows = stmt.all(...unique);
+    for (const row of rows) {
+      if (row && typeof row.hash === 'string') {
+        found.add(row.hash.toLowerCase());
+      }
+    }
+    return found;
+  }
+
   /**
    * Creates a 100% crash-consistent standalone SQLite snapshot using SQLite's online
    * `VACUUM INTO` command — safe to call while live uploads/reads are happening.

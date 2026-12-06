@@ -63,6 +63,12 @@ class PendingS3UploadStore {
     gpsLat = null,
     gpsLng = null,
     locationLabel = null,
+    uploadId = null,
+    fileName = '',
+    mimeType = '',
+    partSizeBytes = 0,
+    totalParts = 0,
+    userSub = null,
   }) {
     const cleanKey = String(objectKey || '').trim();
     if (!cleanKey) return null;
@@ -71,6 +77,12 @@ class PendingS3UploadStore {
     const entry = {
       objectKey: cleanKey,
       folderName: folderName || null,
+      userSub: userSub ? String(userSub).trim() : null,
+      uploadId: uploadId ? String(uploadId).trim() : null,
+      fileName: fileName ? String(fileName).trim() : '',
+      mimeType: mimeType ? String(mimeType).trim() : '',
+      partSizeBytes: Math.max(0, Math.floor(Number(partSizeBytes) || 0)),
+      totalParts: Math.max(0, Math.floor(Number(totalParts) || 0)),
       expectedHash: String(expectedHash || '').trim().toLowerCase(),
       expectedSize: Math.max(0, Math.floor(Number(expectedSize) || 0)),
       isFavorite: Boolean(isFavorite),
@@ -89,6 +101,17 @@ class PendingS3UploadStore {
 
   get(objectKey) {
     return this.entries.get(String(objectKey || '').trim()) || null;
+  }
+
+  getByUploadId(uploadId) {
+    const cleanId = String(uploadId || '').trim();
+    if (!cleanId) return null;
+    for (const entry of this.entries.values()) {
+      if (entry && entry.uploadId === cleanId) {
+        return entry;
+      }
+    }
+    return null;
   }
 
   async remove(objectKey) {

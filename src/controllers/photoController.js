@@ -432,7 +432,14 @@ function createPhotoController({ config }) {
     if (!objectKey || !isS3Configured(config.s3)) {
       return false;
     }
-    if (config.s3.streamProxy !== false) {
+    const rawProxyQuery = String((req.query && req.query.proxy) || '').trim().toLowerCase();
+    const rawDownloadQuery = String((req.query && req.query.download) || '').trim().toLowerCase();
+    const forceProxy =
+      rawProxyQuery === '1' ||
+      rawProxyQuery === 'true' ||
+      rawDownloadQuery === '1' ||
+      rawDownloadQuery === 'true';
+    if (config.s3.streamProxy !== false || forceProxy) {
       await streamS3ObjectToResponse({
         req,
         res,
@@ -1749,7 +1756,12 @@ function createPhotoController({ config }) {
         const record = lookupResult.record;
         const rawDownloadName =
           record.originalName || path.basename(record.relativePath || 'media.bin');
-        const contentDisposition = formatContentDisposition('inline', rawDownloadName);
+        const rawDownloadQuery = String((req.query && req.query.download) || '').trim().toLowerCase();
+        const isAttachment = rawDownloadQuery === '1' || rawDownloadQuery === 'true';
+        const contentDisposition = formatContentDisposition(
+          isAttachment ? 'attachment' : 'inline',
+          rawDownloadName
+        );
         if (record.storageType === 's3') {
           if (
             await serveS3Object(req, res, {

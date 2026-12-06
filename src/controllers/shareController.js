@@ -57,7 +57,9 @@ function createShareController({ config, shareStore, contextService, albumStore 
     { objectKey, contentType = null, contentDisposition = null, cacheControl = 'public, max-age=3600' }
   ) {
     if (!objectKey || !isS3Configured(config.s3)) return false;
-    if (config.s3.streamProxy !== false) {
+    const rawProxyQuery = String((req.query && req.query.proxy) || '').trim().toLowerCase();
+    const forceProxy = rawProxyQuery === '1' || rawProxyQuery === 'true';
+    if (config.s3.streamProxy !== false || forceProxy) {
       await streamS3ObjectToResponse({
         req,
         res,

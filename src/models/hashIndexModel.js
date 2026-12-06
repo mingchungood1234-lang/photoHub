@@ -1312,6 +1312,34 @@ class HashIndex {
     return this.records.size;
   }
 
+  /**
+   * Batched existence lookup using a single SQL `IN (...)` query when SQLite is enabled,
+   * falling back cleanly to the in-memory Map in JSON mode.
+   */
+  findExistingHashes(hashes) {
+    const unique = Array.from(
+      new Set(
+        (Array.isArray(hashes) ? hashes : [])
+          .map((h) => String(h || '').trim().toLowerCase())
+          .filter(Boolean)
+      )
+    );
+    const existingSet = this.sqliteStore
+      ? this.sqliteStore.findExistingHashes(unique)
+      : new Set();
+
+    const existing = [];
+    const missing = [];
+    for (const h of unique) {
+      if (existingSet.has(h) || this.records.has(h) || this.proxyToMaster.has(h)) {
+        existing.push(h);
+      } else {
+        missing.push(h);
+      }
+    }
+    return { existing, missing };
+  }
+
   formatMasterSummary(entry, fallbackHash = '') {
     const canonicalHash = (entry.diskHash || entry.hash || fallbackHash).toLowerCase();
     const fallbackDay =

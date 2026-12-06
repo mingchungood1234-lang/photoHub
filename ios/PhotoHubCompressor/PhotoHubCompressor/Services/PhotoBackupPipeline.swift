@@ -18,6 +18,64 @@ enum BackupPipelineResult: Sendable {
 }
 
 enum PhotoBackupPipeline {
+    static let maxPhotoConcurrency: Int = 3
+    static let maxLargeVideoConcurrency: Int = 2
+    static let largeFileThresholdBytes: Int64 = PhotoHubAPIClient.s3MultipartThresholdBytes
+    private static let precheckMaxImageBytes: Int64 = 12 * 1024 * 1024
+
+    /// Computes a safe bounded worker pool size:
+    /// up to 3 concurrent uploads for photos, automatically throttling to 1–2 for large videos (> 50 MB).
+    static func recommendedConcurrency(for candidates: [PhotoCandidate]) -> Int {
+        guard !candidates.isEmpty else { return 0 }
+        let largeVideos = candidates.filter { $0.isVideo && $0.estimatedBytes > largeFileThresholdBytes }
+        if !largeVideos.isEmpty && largeVideos.count == candidates.count {
+            let hasVeryLargeVideo = largeVideos.contains { $0.estimatedBytes > 250 * 1024 * 1024 }
+            return hasVeryLargeVideo ? 1 : min(maxLargeVideoConcurrency, candidates.count)
+        }
+        return min(maxPhotoConcurrency, candidates.count)
+    }
+
+    /// Batch pre-checks locally hashable queued items against `POST /api/upload/check-hashes` (in chunks of 100)
+    /// so already-backed-up items can skip uploading immediately.
+    static func precheckExistingHashes(
+        for candidates: [PhotoCandidate],
+        apiClient: PhotoHubAPIClient
+    ) async -> Set<String> {
+        guard !candidates.isEmpty else { return [] }
+        var hashes: [String] = []
+        hashes.reserveCapacity(candidates.count)
+        var seen = Set<String>()
+
+        for cand in candidates {
+            if Task.isCancelled { break }
+            if let known = cand.masterHash?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               known.count >= 16,
+               seen.insert(known).inserted {
+                hashes.append(known)
+                continue
+            }
+            guard !cand.isVideo, cand.estimatedBytes > 0, cand.estimatedBytes <= precheckMaxImageBytes else {
+                continue
+            }
+            let sha: String? = autoreleasepool {
+                guard let data = PhotoLibraryService.readLocalImageDataIfCached(
+                    for: cand.asset,
+                    maxBytes: precheckMaxImageBytes
+                ) else {
+                    return nil
+                }
+                let digest = SHA256.hash(data: data)
+                return digest.map { String(format: "%02x", $0) }.joined()
+            }
+            if let sha, seen.insert(sha).inserted {
+                hashes.append(sha)
+            }
+        }
+
+        guard !hashes.isEmpty, !Task.isCancelled else { return [] }
+        return (try? await apiClient.checkExistingHashes(hashes)) ?? []
+    }
+
     static func sortCandidates(_ items: [PhotoCandidate], by mode: CandidateSortMode) -> [PhotoCandidate] {
         items.sorted { lhs, rhs in
             switch mode {
@@ -74,6 +132,8 @@ enum PhotoBackupPipeline {
         cacheScopeKey: String,
         videoSemaphore: AsyncSemaphore,
         photosSaveSemaphore: AsyncSemaphore,
+        largeUploadSemaphore: AsyncSemaphore? = nil,
+        knownExistingHashes: Set<String> = [],
         commitGate: OrderedCommitGate? = nil,
         commitIndex: Int? = nil,
         onStageChange: @Sendable @escaping (PhotoCompressionState) -> Void
@@ -125,6 +185,24 @@ enum PhotoBackupPipeline {
             return .skippedExistingProxy(masterHash: embeddedMasterHash)
         }
 
+        // Fast path: if batch pre-check already confirmed this hash exists on server and no local proxy is required,
+        // skip both /api/check and uploading immediately.
+        let normalizedMasterSha = master.sha256.lowercased()
+        if !keepLocalProxy && knownExistingHashes.contains(normalizedMasterSha) {
+            tracker.markUploadedOriginal(assetId: candidate.id, masterHash: master.sha256)
+            tracker.markMasterHandledForPhotos(master.sha256)
+            await releaseCommitTurnIfNeeded()
+            return .backedUp(
+                BackupPipelineOutcome(
+                    masterSha256: master.sha256,
+                    masterBytes: master.sizeBytes,
+                    proxyBytes: 0,
+                    savedBytes: master.sizeBytes,
+                    filename: master.filename
+                )
+            )
+        }
+
         // Step 2: Check server & upload original if not already verified on server
         let checkResult: CheckResponse
         do {
@@ -168,7 +246,8 @@ enum PhotoBackupPipeline {
             return .skippedProtectedOriginal(masterHash: resolvedMasterHash)
         }
 
-        let needsUpload = !(checkResult.exists && checkResult.isMaster == true && checkResult.canReplaceWithProxy == true)
+        let precheckedExists = knownExistingHashes.contains(normalizedMasterSha)
+        let needsUpload = !precheckedExists && !(checkResult.exists && checkResult.isMaster == true && checkResult.canReplaceWithProxy == true)
         let serverHasProxy = (checkResult.hasProxy == true)
         let localProxyAlreadyExists = tracker.liveProxyAssetId(forMasterHash: resolvedMasterHash) != nil
 
@@ -190,6 +269,11 @@ enum PhotoBackupPipeline {
         }
 
         if needsUpload {
+            let isLargeUpload = master.sizeBytes > Self.largeFileThresholdBytes
+            if isLargeUpload, let largeUploadSemaphore {
+                await largeUploadSemaphore.acquire()
+            }
+
             onStageChange(.uploading(0))
             let progressHandler: @Sendable (Double) -> Void = { progress in
                 onStageChange(.uploading(progress))
@@ -210,35 +294,89 @@ enum PhotoBackupPipeline {
                         onProgress: progressHandler
                     )
                 case .s3Presigned:
-                    do {
-                        _ = try await apiClient.uploadMasterPresigned(
-                            fileURL: master.fileURL,
-                            filename: master.filename,
-                            mimeType: master.mimeType,
-                            createdAt: candidate.creationDate,
-                            expectedSha256: master.sha256,
-                            isFavorite: candidate.isFavorite,
-                            gpsLat: candidate.gpsLat,
-                            gpsLng: candidate.gpsLng,
-                            onProgress: progressHandler
-                        )
-                    } catch APIClientError.httpError(501, _) {
-                        // Server switched back to direct storage; fall back transparently.
-                        _ = try await apiClient.uploadMasterDirect(
-                            fileURL: master.fileURL,
-                            filename: master.filename,
-                            mimeType: master.mimeType,
-                            createdAt: candidate.creationDate,
-                            expectedSha256: master.sha256,
-                            isFavorite: candidate.isFavorite,
-                            gpsLat: candidate.gpsLat,
-                            gpsLng: candidate.gpsLng,
-                            onProgress: progressHandler
-                        )
+                    if isLargeUpload {
+                        do {
+                            _ = try await apiClient.uploadMasterMultipartS3(
+                                fileURL: master.fileURL,
+                                filename: master.filename,
+                                mimeType: master.mimeType,
+                                createdAt: candidate.creationDate,
+                                expectedSha256: master.sha256,
+                                isFavorite: candidate.isFavorite,
+                                gpsLat: candidate.gpsLat,
+                                gpsLng: candidate.gpsLng,
+                                onProgress: progressHandler
+                            )
+                        } catch let apiErr as APIClientError {
+                            if case .httpError(let code, _) = apiErr, code == 404 || code == 501 {
+                                if code == 404 {
+                                    // Older server without multipart endpoints: fall back to single presigned PUT
+                                    _ = try await apiClient.uploadMasterPresigned(
+                                        fileURL: master.fileURL,
+                                        filename: master.filename,
+                                        mimeType: master.mimeType,
+                                        createdAt: candidate.creationDate,
+                                        expectedSha256: master.sha256,
+                                        isFavorite: candidate.isFavorite,
+                                        gpsLat: candidate.gpsLat,
+                                        gpsLng: candidate.gpsLng,
+                                        onProgress: progressHandler
+                                    )
+                                } else {
+                                    // Server switched back to direct storage; fall back transparently.
+                                    _ = try await apiClient.uploadMasterDirect(
+                                        fileURL: master.fileURL,
+                                        filename: master.filename,
+                                        mimeType: master.mimeType,
+                                        createdAt: candidate.creationDate,
+                                        expectedSha256: master.sha256,
+                                        isFavorite: candidate.isFavorite,
+                                        gpsLat: candidate.gpsLat,
+                                        gpsLng: candidate.gpsLng,
+                                        onProgress: progressHandler
+                                    )
+                                }
+                            } else {
+                                throw apiErr
+                            }
+                        }
+                    } else {
+                        do {
+                            _ = try await apiClient.uploadMasterPresigned(
+                                fileURL: master.fileURL,
+                                filename: master.filename,
+                                mimeType: master.mimeType,
+                                createdAt: candidate.creationDate,
+                                expectedSha256: master.sha256,
+                                isFavorite: candidate.isFavorite,
+                                gpsLat: candidate.gpsLat,
+                                gpsLng: candidate.gpsLng,
+                                onProgress: progressHandler
+                            )
+                        } catch APIClientError.httpError(501, _) {
+                            // Server switched back to direct storage; fall back transparently.
+                            _ = try await apiClient.uploadMasterDirect(
+                                fileURL: master.fileURL,
+                                filename: master.filename,
+                                mimeType: master.mimeType,
+                                createdAt: candidate.creationDate,
+                                expectedSha256: master.sha256,
+                                isFavorite: candidate.isFavorite,
+                                gpsLat: candidate.gpsLat,
+                                gpsLng: candidate.gpsLng,
+                                onProgress: progressHandler
+                            )
+                        }
                     }
+                }
+                if isLargeUpload, let largeUploadSemaphore {
+                    await largeUploadSemaphore.release()
                 }
                 LocalProxyTracker.shared.recordSyncedAppleFavorite(masterHash: master.sha256, isFavorite: candidate.isFavorite)
             } catch {
+                if isLargeUpload, let largeUploadSemaphore {
+                    await largeUploadSemaphore.release()
+                }
                 await releaseCommitTurnIfNeeded()
                 throw error
             }

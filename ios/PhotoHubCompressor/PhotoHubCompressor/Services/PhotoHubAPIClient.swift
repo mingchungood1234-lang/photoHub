@@ -681,7 +681,7 @@ struct DeletePhotosResult: Decodable, Sendable {
     let freedBytes: Int64?
 }
 
-struct UploadConfirmResponse: Decodable {
+struct UploadConfirmResponse: Decodable, Sendable {
     let success: Bool
     let canDelete: Bool?
     let checksumVerified: Bool?
@@ -913,11 +913,104 @@ struct PhotoMapResponse: Codable, Sendable {
     let photos: [ServerPhoto]
 }
 
-final class PhotoHubAPIClient {
+final class PhotoHubAPIClient: @unchecked Sendable {
     private static let sharedStandardSession: URLSession = makeSharedSession(allowSelfSigned: false)
     private static let sharedSelfSignedSession: URLSession = makeSharedSession(allowSelfSigned: true)
     private static let warmLock = NSLock()
     private static var lastWarmTimestamps: [String: Date] = [:]
+
+    // Hybrid S3 streaming fallback state: after 2 consecutive direct-S3 failures,
+    // route media requests through VPS (?proxy=1) for 10 minutes before probing direct S3 again.
+    private static let directS3Lock = NSLock()
+    private static var consecutiveDirectS3Failures: Int = 0
+    private static var directS3FallbackUntil: Date? = nil
+    private static let directS3CooldownSeconds: TimeInterval = 600 // 10 minutes
+
+    static var shouldUseProxyFallbackForMedia: Bool {
+        directS3Lock.lock()
+        defer { directS3Lock.unlock() }
+        guard let until = directS3FallbackUntil else { return false }
+        if Date() < until {
+            return true
+        }
+        // Cooldown expired: probe direct S3 again
+        directS3FallbackUntil = nil
+        consecutiveDirectS3Failures = 0
+        return false
+    }
+
+    static func recordDirectS3Success() {
+        directS3Lock.lock()
+        consecutiveDirectS3Failures = 0
+        directS3FallbackUntil = nil
+        directS3Lock.unlock()
+    }
+
+    static func recordDirectS3Failure() {
+        directS3Lock.lock()
+        consecutiveDirectS3Failures += 1
+        if consecutiveDirectS3Failures >= 2 {
+            directS3FallbackUntil = Date().addingTimeInterval(directS3CooldownSeconds)
+        }
+        directS3Lock.unlock()
+    }
+
+    static func shouldRetryWithProxyFallback(for error: Error) -> Bool {
+        if error is CancellationError { return false }
+        if let urlErr = error as? URLError {
+            return urlErr.code != .cancelled
+        }
+        if let apiErr = error as? APIClientError {
+            if case .httpError(let code, _) = apiErr {
+                // Retry on S3 presign/signature/auth rejection (400/403) or upstream 5xx, never on 401/404
+                return code == 400 || code == 403 || code >= 500
+            }
+            return false
+        }
+        return false
+    }
+
+    private func withMediaProxyFallback<T>(_ operation: (_ forceProxy: Bool) async throws -> T) async throws -> T {
+        if Self.shouldUseProxyFallbackForMedia {
+            return try await operation(true)
+        }
+        do {
+            let result = try await operation(false)
+            Self.recordDirectS3Success()
+            return result
+        } catch {
+            guard Self.shouldRetryWithProxyFallback(for: error) else {
+                throw error
+            }
+            Self.recordDirectS3Failure()
+            try Task.checkCancellation()
+            return try await operation(true)
+        }
+    }
+
+    /// Builds an authenticated media stream URL + HTTP headers for `AVURLAsset` / `AVPlayer`,
+    /// automatically appending `?proxy=1` when `forceProxy` is true or the 10-minute cooldown is active.
+    func mediaStreamRequest(path: String, forceProxy: Bool = false) throws -> (url: URL, headers: [String: String]) {
+        let useProxy = forceProxy || Self.shouldUseProxyFallbackForMedia
+        let queryItems: [URLQueryItem] = useProxy ? [URLQueryItem(name: "proxy", value: "1")] : []
+        let url = try makeURL(path, queryItems: queryItems)
+        var req = URLRequest(url: url)
+        applyAuth(to: &req)
+        return (url, req.allHTTPHeaderFields ?? [:])
+    }
+
+    /// Builds an authenticated `URLRequest` for downloading a full-resolution original (`GET /api/photo/:hash`)
+    /// via a background `URLSession`, honoring `?proxy=1` when `forceProxy` is true or cooldown is active.
+    func makeMasterDownloadRequest(hash: String, forceProxy: Bool = false) throws -> URLRequest {
+        let useProxy = forceProxy || Self.shouldUseProxyFallbackForMedia
+        let queryItems: [URLQueryItem] = useProxy ? [URLQueryItem(name: "proxy", value: "1")] : []
+        let url = try makeURL("/api/photo/\(hash)", queryItems: queryItems)
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        applyAuth(to: &req)
+        return req
+    }
 
     private static func makeSharedSession(allowSelfSigned: Bool) -> URLSession {
         let config = URLSessionConfiguration.default
@@ -1417,30 +1510,41 @@ final class PhotoHubAPIClient {
     }
 
     func downloadPhotoPreviewData(hash: String, size: String? = nil) async throws -> Data {
-        let queryItems: [URLQueryItem] = (size == "thumb") ? [URLQueryItem(name: "size", value: "thumb")] : []
-        let url = try makeURL("/api/photo/\(hash)/preview", queryItems: queryItems)
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        if size == "thumb" {
-            // Request compact 360px SSD-cached WebP (iOS 14+ ImageIO/UIImage decodes WebP natively) with JPEG fallback
-            request.setValue("image/webp,image/jpeg,image/*;q=0.8", forHTTPHeaderField: "Accept")
-        }
-        applyAuth(to: &request)
+        try await withMediaProxyFallback { forceProxy in
+            var queryItems: [URLQueryItem] = []
+            if size == "thumb" {
+                queryItems.append(URLQueryItem(name: "size", value: "thumb"))
+            }
+            if forceProxy {
+                queryItems.append(URLQueryItem(name: "proxy", value: "1"))
+            }
+            let url = try makeURL("/api/photo/\(hash)/preview", queryItems: queryItems)
+            var request = URLRequest(url: url)
+            request.httpMethod = "GET"
+            if size == "thumb" {
+                // Request compact 360px SSD-cached WebP (iOS 14+ ImageIO/UIImage decodes WebP natively) with JPEG fallback
+                request.setValue("image/webp,image/jpeg,image/*;q=0.8", forHTTPHeaderField: "Accept")
+            }
+            applyAuth(to: &request)
 
-        let (data, response) = try await pooledSession.data(for: request)
-        try validateHTTP(response: response, data: data)
-        return data
+            let (data, response) = try await pooledSession.data(for: request)
+            try validateHTTP(response: response, data: data)
+            return data
+        }
     }
 
     func downloadPhotoData(hash: String) async throws -> Data {
-        let url = try makeURL("/api/photo/\(hash)")
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        applyAuth(to: &request)
+        try await withMediaProxyFallback { forceProxy in
+            let queryItems: [URLQueryItem] = forceProxy ? [URLQueryItem(name: "proxy", value: "1")] : []
+            let url = try makeURL("/api/photo/\(hash)", queryItems: queryItems)
+            var request = URLRequest(url: url)
+            request.httpMethod = "GET"
+            applyAuth(to: &request)
 
-        let (data, response) = try await pooledSession.data(for: request)
-        try validateHTTP(response: response, data: data)
-        return data
+            let (data, response) = try await pooledSession.data(for: request)
+            try validateHTTP(response: response, data: data)
+            return data
+        }
     }
 
     private enum SegmentedDownloadFallback: Error {
@@ -2094,8 +2198,11 @@ final class PhotoHubAPIClient {
         } catch is CancellationError {
             throw CancellationError()
         } catch let apiErr as APIClientError {
-            if case .httpError(let code, _) = apiErr, (code == 401 || code == 403 || code == 404) {
+            if case .httpError(let code, _) = apiErr, (code == 401 || code == 404) {
                 throw apiErr
+            }
+            if Self.shouldRetryWithProxyFallback(for: apiErr) {
+                Self.recordDirectS3Failure()
             }
             try Task.checkCancellation()
             return try await downloadToDirectory(
@@ -2109,6 +2216,9 @@ final class PhotoHubAPIClient {
         } catch {
             if (error as? URLError)?.code == .cancelled {
                 throw error
+            }
+            if Self.shouldRetryWithProxyFallback(for: error) {
+                Self.recordDirectS3Failure()
             }
             // Fall back cleanly to a single HTTP stream when parallel 206 Range segments
             // are unsupported, reset, or throttled by a reverse proxy / tunnel / home upload.
@@ -2174,7 +2284,10 @@ final class PhotoHubAPIClient {
         expectedSizeBytes: Int64? = nil,
         onProgress: (@Sendable (Int64, Int64?) -> Void)? = nil
     ) async throws -> URL {
-        let url = try makeURL(path)
+        let queryItems: [URLQueryItem] = Self.shouldUseProxyFallbackForMedia
+            ? [URLQueryItem(name: "proxy", value: "1")]
+            : []
+        let url = try makeURL(path, queryItems: queryItems)
         let fm = FileManager.default
         try fm.createDirectory(at: destinationDir, withIntermediateDirectories: true)
 
@@ -2418,35 +2531,38 @@ final class PhotoHubAPIClient {
         expectedSizeBytes: Int64? = nil,
         onProgress: (@Sendable (Int64, Int64?) -> Void)? = nil
     ) async throws -> URL {
-        let url = try makeURL(path)
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        applyAuth(to: &request)
+        try await withMediaProxyFallback { forceProxy in
+            let queryItems: [URLQueryItem] = forceProxy ? [URLQueryItem(name: "proxy", value: "1")] : []
+            let url = try makeURL(path, queryItems: queryItems)
+            var request = URLRequest(url: url)
+            request.httpMethod = "GET"
+            applyAuth(to: &request)
 
-        try FileManager.default.createDirectory(at: destinationDir, withIntermediateDirectories: true)
-        let partURL = destinationDir.appendingPathComponent(".stream_\(UUID().uuidString.prefix(8))")
-        defer {
-            try? FileManager.default.removeItem(at: partURL)
+            try FileManager.default.createDirectory(at: destinationDir, withIntermediateDirectories: true)
+            let partURL = destinationDir.appendingPathComponent(".stream_\(UUID().uuidString.prefix(8))")
+            defer {
+                try? FileManager.default.removeItem(at: partURL)
+            }
+
+            let response = try await streamRequest(
+                request,
+                toPartURL: partURL,
+                appendOffset: 0,
+                knownTotalBytes: expectedSizeBytes.flatMap { $0 > 0 ? $0 : nil },
+                expectedStatus206Only: false,
+                onProgress: onProgress
+            )
+
+            let destFilename = resolveDestinationFilename(
+                response: response,
+                preferredFilename: preferredFilename,
+                fallbackFilename: fallbackFilename
+            )
+            let destURL = destinationDir.appendingPathComponent(destFilename)
+            try? FileManager.default.removeItem(at: destURL)
+            try FileManager.default.moveItem(at: partURL, to: destURL)
+            return destURL
         }
-
-        let response = try await streamRequest(
-            request,
-            toPartURL: partURL,
-            appendOffset: 0,
-            knownTotalBytes: expectedSizeBytes.flatMap { $0 > 0 ? $0 : nil },
-            expectedStatus206Only: false,
-            onProgress: onProgress
-        )
-
-        let destFilename = resolveDestinationFilename(
-            response: response,
-            preferredFilename: preferredFilename,
-            fallbackFilename: fallbackFilename
-        )
-        let destURL = destinationDir.appendingPathComponent(destFilename)
-        try? FileManager.default.removeItem(at: destURL)
-        try FileManager.default.moveItem(at: partURL, to: destURL)
-        return destURL
     }
 
     private func resolveDestinationFilename(
@@ -2531,6 +2647,96 @@ final class PhotoHubAPIClient {
         let (data, response) = try await pooledSession.data(for: request)
         try validateHTTP(response: response, data: data)
         return try JSONDecoder().decode(CheckResponse.self, from: data)
+    }
+
+    private struct CheckExistingHashesResponse: Decodable, Sendable {
+        let success: Bool?
+        let existing: [String]?
+        let missing: [String]?
+    }
+
+    private static let retryBackoffSeconds: [Double] = [2.0, 4.0, 8.0]
+
+    private static func isRetryableStatusCode(_ statusCode: Int) -> Bool {
+        statusCode == 429 || (statusCode >= 500 && statusCode != 507)
+    }
+
+    private static func retryDelayNanoseconds(attempt: Int, retryAfterHeader: String? = nil) -> UInt64 {
+        let expSec = retryBackoffSeconds[min(attempt, retryBackoffSeconds.count - 1)]
+        let headerSec = retryAfterHeader.flatMap { Double($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
+        let chosenSec = min(30.0, max(expSec, headerSec))
+        return UInt64(chosenSec * 1_000_000_000)
+    }
+
+    private func performRequestWithBackoff(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        var lastError: Error?
+        for attempt in 0...Self.retryBackoffSeconds.count {
+            try Task.checkCancellation()
+            do {
+                let (data, response) = try await pooledSession.data(for: request)
+                if let http = response as? HTTPURLResponse,
+                   Self.isRetryableStatusCode(http.statusCode),
+                   attempt < Self.retryBackoffSeconds.count {
+                    let waitNs = Self.retryDelayNanoseconds(
+                        attempt: attempt,
+                        retryAfterHeader: http.value(forHTTPHeaderField: "Retry-After")
+                    )
+                    try await Task.sleep(nanoseconds: waitNs)
+                    continue
+                }
+                return (data, response)
+            } catch let error as CancellationError {
+                throw error
+            } catch {
+                lastError = error
+                if attempt < Self.retryBackoffSeconds.count {
+                    let waitNs = Self.retryDelayNanoseconds(attempt: attempt)
+                    try await Task.sleep(nanoseconds: waitNs)
+                    continue
+                }
+                throw error
+            }
+        }
+        throw lastError ?? APIClientError.invalidResponse
+    }
+
+    /// Batch pre-check against `POST /api/upload/check-hashes` in chunks of 100.
+    /// Returns the set of lowercased SHA-256 hashes already backed up on the server.
+    func checkExistingHashes(_ hashes: [String]) async throws -> Set<String> {
+        var seen = Set<String>()
+        let cleaned: [String] = hashes.compactMap { raw in
+            let norm = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard norm.count >= 16, norm.count <= 128, seen.insert(norm).inserted else { return nil }
+            return norm
+        }
+        guard !cleaned.isEmpty else { return [] }
+
+        var existingSet = Set<String>()
+        var idx = 0
+        while idx < cleaned.count {
+            try Task.checkCancellation()
+            let end = min(cleaned.count, idx + 100)
+            let chunk = Array(cleaned[idx..<end])
+            idx = end
+
+            let url = try makeURL("/api/upload/check-hashes")
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.timeoutInterval = 30
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            applyAuth(to: &request)
+            request.httpBody = try JSONSerialization.data(withJSONObject: ["hashes": chunk])
+
+            let (data, response) = try await performRequestWithBackoff(request)
+            try validateHTTP(response: response, data: data)
+            let decoded = try JSONDecoder().decode(CheckExistingHashesResponse.self, from: data)
+            if let existing = decoded.existing {
+                for h in existing {
+                    existingSet.insert(h.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+                }
+            }
+        }
+        return existingSet
     }
 
     func checkHashesBatch(_ hashes: [String]) async throws -> [String: CheckResponse] {
@@ -3157,9 +3363,46 @@ final class PhotoHubAPIClient {
         try validateHTTP(response: response, data: data)
     }
 
+    static let s3MultipartThresholdBytes: Int64 = 50 * 1024 * 1024 // Files > 50 MB use S3 Multipart Upload
+    private static let s3MultipartDefaultPartSizeBytes: Int = 16 * 1024 * 1024
+    private static let s3MultipartMaxConcurrentParts: Int = 3
     private static let chunkedUploadThresholdBytes: Int64 = 16 * 1024 * 1024 // Files >= 16 MB use resumable 5 MB chunks
     private static let chunkedUploadPartSizeBytes: Int = 5 * 1024 * 1024
     private static let chunkedResumeDefaultsKey = "photohub_ios_chunked_resume_v1"
+
+    private struct MultipartInitResponse: Decodable, Sendable {
+        let success: Bool
+        let alreadyExists: Bool?
+        let checksumVerified: Bool?
+        let canReplaceWithProxy: Bool?
+        let canDelete: Bool?
+        let serverSha256: String?
+        let hash: String?
+        let savedPath: String?
+        let uploadId: String?
+        let key: String?
+        let partSizeBytes: Int?
+        let totalParts: Int?
+        let error: String?
+    }
+
+    private struct MultipartPartURLItem: Decodable, Sendable {
+        let partNumber: Int
+        let url: String
+    }
+
+    private struct MultipartPartURLsResponse: Decodable, Sendable {
+        let success: Bool
+        let uploadId: String?
+        let key: String?
+        let urls: [MultipartPartURLItem]?
+        let error: String?
+    }
+
+    private struct MultipartCompletedPart: Sendable {
+        let partNumber: Int
+        let eTag: String
+    }
 
     private struct ChunkedInitResponse: Decodable {
         let success: Bool
@@ -3181,9 +3424,9 @@ final class PhotoHubAPIClient {
         private let lock = NSLock()
         private let totalBytes: Int64
         private var completedBytes: Int64
-        private let onProgress: (Double) -> Void
+        private let onProgress: @Sendable (Double) -> Void
 
-        init(totalBytes: Int64, initialBytes: Int64, onProgress: @escaping (Double) -> Void) {
+        init(totalBytes: Int64, initialBytes: Int64, onProgress: @Sendable @escaping (Double) -> Void) {
             self.totalBytes = max(1, totalBytes)
             self.completedBytes = min(totalBytes, max(0, initialBytes))
             self.onProgress = onProgress
@@ -3239,7 +3482,7 @@ final class PhotoHubAPIClient {
         isFavorite: Bool = false,
         gpsLat: Double? = nil,
         gpsLng: Double? = nil,
-        onProgress: @escaping (Double) -> Void
+        onProgress: @Sendable @escaping (Double) -> Void
     ) async throws -> UploadConfirmResponse {
         let fileSize = Int64((try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
         if fileSize >= Self.chunkedUploadThresholdBytes {
@@ -3321,7 +3564,7 @@ final class PhotoHubAPIClient {
         expectedSha256: String,
         gpsLat: Double? = nil,
         gpsLng: Double? = nil,
-        onProgress: @escaping (Double) -> Void
+        onProgress: @Sendable @escaping (Double) -> Void
     ) async throws -> UploadConfirmResponse {
         let resumeKey = "\(filename)|\(fileSize)|\(expectedSha256.lowercased())"
         let savedUploadId = loadChunkedResumeId(forKey: resumeKey)
@@ -3507,6 +3750,263 @@ final class PhotoHubAPIClient {
         return decoded
     }
 
+    /// Direct-to-S3 Multipart Upload (`/api/upload/multipart/init|part-urls|complete|abort`) for large videos (> 50 MB).
+    /// Streams 16 MB slices from disk via `FileHandle` (never loading the full video into RAM) and uploads up to
+    /// 3 parts concurrently with exponential backoff (2s, 4s, 8s) and automatic `/abort` on failure or cancellation.
+    func uploadMasterMultipartS3(
+        fileURL: URL,
+        filename: String,
+        mimeType: String,
+        createdAt: Date?,
+        expectedSha256: String,
+        isFavorite: Bool = false,
+        gpsLat: Double? = nil,
+        gpsLng: Double? = nil,
+        onProgress: @Sendable @escaping (Double) -> Void
+    ) async throws -> UploadConfirmResponse {
+        let fileSize = Int64((try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        guard fileSize > 0 else {
+            throw APIClientError.invalidResponse
+        }
+
+        let localIso = ISO8601DateFormatter()
+        localIso.formatOptions = [.withInternetDateTime, .withTimeZone]
+        localIso.timeZone = TimeZone.current
+        let dateStr = createdAt.map { localIso.string(from: $0) } ?? ""
+
+        // 1. Initialize multipart upload session on backend
+        let initURL = try makeURL("/api/upload/multipart/init")
+        var initReq = URLRequest(url: initURL)
+        initReq.httpMethod = "POST"
+        initReq.timeoutInterval = 60
+        initReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        applyAuth(to: &initReq)
+
+        var initPayload: [String: Any] = [
+            "hash": expectedSha256.lowercased(),
+            "filename": filename,
+            "sizeBytes": fileSize,
+            "mimeType": mimeType,
+            "isFavorite": isFavorite,
+        ]
+        if !dateStr.isEmpty {
+            initPayload["capturedAt"] = dateStr
+            initPayload["createdAt"] = dateStr
+        }
+        if let gpsLat, let gpsLng {
+            initPayload["gpsLat"] = gpsLat
+            initPayload["gpsLng"] = gpsLng
+        }
+        initReq.httpBody = try JSONSerialization.data(withJSONObject: initPayload)
+
+        let (initData, initResp) = try await performRequestWithBackoff(initReq)
+        try validateHTTP(response: initResp, data: initData)
+        let initDecoded = try JSONDecoder().decode(MultipartInitResponse.self, from: initData)
+        guard initDecoded.success else {
+            throw APIClientError.httpError(500, initDecoded.error ?? "Multipart upload init failed")
+        }
+
+        if initDecoded.alreadyExists == true {
+            onProgress(1.0)
+            let existing = UploadConfirmResponse(
+                success: true,
+                canDelete: initDecoded.canDelete ?? true,
+                checksumVerified: initDecoded.checksumVerified,
+                canReplaceWithProxy: initDecoded.canReplaceWithProxy,
+                serverSha256: initDecoded.serverSha256 ?? initDecoded.hash,
+                hash: initDecoded.hash ?? initDecoded.serverSha256,
+                savedPath: initDecoded.savedPath,
+                error: nil
+            )
+            try ensureChecksumConfirmed(existing, expectedSha256: expectedSha256)
+            return existing
+        }
+
+        guard let uploadId = initDecoded.uploadId, !uploadId.isEmpty else {
+            throw APIClientError.invalidResponse
+        }
+        let partSize = max(5 * 1024 * 1024, initDecoded.partSizeBytes ?? Self.s3MultipartDefaultPartSizeBytes)
+        let totalParts = max(1, initDecoded.totalParts ?? Int((fileSize + Int64(partSize) - 1) / Int64(partSize)))
+
+        // 2. Fetch presigned part URLs in batches of up to 20 and upload up to 3 parts concurrently
+        let tracker = ChunkProgressTracker(
+            totalBytes: fileSize,
+            initialBytes: 0,
+            onProgress: onProgress
+        )
+
+        var completedParts: [MultipartCompletedPart] = []
+        completedParts.reserveCapacity(totalParts)
+
+        do {
+            // Request presigned URLs in batches of 20 (matching backend limit)
+            var presignedPartURLs: [(partNumber: Int, url: URL)] = []
+            presignedPartURLs.reserveCapacity(totalParts)
+            var nextPart = 1
+            while nextPart <= totalParts {
+                try Task.checkCancellation()
+                let batchEnd = min(totalParts, nextPart + 19)
+                let batchNumbers = Array(nextPart...batchEnd)
+                nextPart = batchEnd + 1
+
+                let partURLsEndpoint = try makeURL("/api/upload/multipart/part-urls")
+                var urlReq = URLRequest(url: partURLsEndpoint)
+                urlReq.httpMethod = "POST"
+                urlReq.timeoutInterval = 60
+                urlReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                applyAuth(to: &urlReq)
+                urlReq.httpBody = try JSONSerialization.data(withJSONObject: [
+                    "uploadId": uploadId,
+                    "partNumbers": batchNumbers,
+                ])
+
+                let (urlData, urlResp) = try await performRequestWithBackoff(urlReq)
+                try validateHTTP(response: urlResp, data: urlData)
+                let decodedUrls = try JSONDecoder().decode(MultipartPartURLsResponse.self, from: urlData)
+                guard decodedUrls.success, let items = decodedUrls.urls, items.count == batchNumbers.count else {
+                    throw APIClientError.invalidResponse
+                }
+                for item in items {
+                    guard let parsed = URL(string: item.url) else {
+                        throw APIClientError.invalidResponse
+                    }
+                    presignedPartURLs.append((partNumber: item.partNumber, url: parsed))
+                }
+            }
+
+            let partList = presignedPartURLs
+            let maxConcurrency = min(Self.s3MultipartMaxConcurrentParts, max(1, partList.count))
+
+            completedParts = try await withThrowingTaskGroup(of: MultipartCompletedPart.self) { group in
+                var cursor = 0
+                func scheduleNext() {
+                    guard cursor < partList.count else { return }
+                    let target = partList[cursor]
+                    cursor += 1
+                    group.addTask {
+                        try Task.checkCancellation()
+                        let partNumber = target.partNumber
+                        let offset = Int64(partNumber - 1) * Int64(partSize)
+                        let length = Int(min(Int64(partSize), fileSize - offset))
+                        guard length > 0 else {
+                            throw APIClientError.invalidResponse
+                        }
+
+                        var lastErr: Error?
+                        for attempt in 0...Self.retryBackoffSeconds.count {
+                            try Task.checkCancellation()
+                            // Stream only this 16 MB slice from disk inside an autoreleasepool so RAM stays flat
+                            let sliceData: Data = try autoreleasepool {
+                                try Self.readFileChunk(fileURL: fileURL, offset: offset, length: length)
+                            }
+                            var putReq = URLRequest(url: target.url)
+                            putReq.httpMethod = "PUT"
+                            putReq.timeoutInterval = 300
+                            putReq.setValue(String(sliceData.count), forHTTPHeaderField: "Content-Length")
+
+                            do {
+                                let (putData, putResp) = try await self.pooledSession.upload(for: putReq, from: sliceData)
+                                if let http = putResp as? HTTPURLResponse,
+                                   Self.isRetryableStatusCode(http.statusCode),
+                                   attempt < Self.retryBackoffSeconds.count {
+                                    let waitNs = Self.retryDelayNanoseconds(
+                                        attempt: attempt,
+                                        retryAfterHeader: http.value(forHTTPHeaderField: "Retry-After")
+                                    )
+                                    try await Task.sleep(nanoseconds: waitNs)
+                                    continue
+                                }
+                                try self.validateHTTP(response: putResp, data: putData)
+                                guard let http = putResp as? HTTPURLResponse,
+                                      let rawETag = http.value(forHTTPHeaderField: "ETag")?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                      !rawETag.isEmpty else {
+                                    throw APIClientError.invalidResponse
+                                }
+                                tracker.add(Int64(length))
+                                return MultipartCompletedPart(partNumber: partNumber, eTag: rawETag)
+                            } catch let cancelErr as CancellationError {
+                                throw cancelErr
+                            } catch let apiErr as APIClientError {
+                                if case .httpError(let code, _) = apiErr,
+                                   code == 507 || (code >= 400 && code < 500 && code != 429 && code != 408) {
+                                    throw apiErr
+                                }
+                                lastErr = apiErr
+                                if attempt < Self.retryBackoffSeconds.count {
+                                    let waitNs = Self.retryDelayNanoseconds(attempt: attempt)
+                                    try await Task.sleep(nanoseconds: waitNs)
+                                }
+                            } catch {
+                                lastErr = error
+                                if attempt < Self.retryBackoffSeconds.count {
+                                    let waitNs = Self.retryDelayNanoseconds(attempt: attempt)
+                                    try await Task.sleep(nanoseconds: waitNs)
+                                }
+                            }
+                        }
+                        throw lastErr ?? APIClientError.invalidResponse
+                    }
+                }
+
+                for _ in 0..<maxConcurrency {
+                    scheduleNext()
+                }
+                var collected: [MultipartCompletedPart] = []
+                collected.reserveCapacity(partList.count)
+                while let done = try await group.next() {
+                    collected.append(done)
+                    scheduleNext()
+                }
+                return collected
+            }
+
+            try Task.checkCancellation()
+            completedParts.sort { $0.partNumber < $1.partNumber }
+
+            // 3. Finalize multipart upload on backend
+            let completeURL = try makeURL("/api/upload/multipart/complete")
+            var completeReq = URLRequest(url: completeURL)
+            completeReq.httpMethod = "POST"
+            completeReq.timeoutInterval = 180
+            completeReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            applyAuth(to: &completeReq)
+            let partsPayload: [[String: Any]] = completedParts.map { part in
+                [
+                    "PartNumber": part.partNumber,
+                    "ETag": part.eTag,
+                ]
+            }
+            completeReq.httpBody = try JSONSerialization.data(withJSONObject: [
+                "uploadId": uploadId,
+                "parts": partsPayload,
+            ])
+
+            let (compData, compResp) = try await performRequestWithBackoff(completeReq)
+            try validateHTTP(response: compResp, data: compData)
+            let confirmed = try JSONDecoder().decode(UploadConfirmResponse.self, from: compData)
+            try ensureChecksumConfirmed(confirmed, expectedSha256: expectedSha256)
+            onProgress(1.0)
+            return confirmed
+        } catch {
+            await abortMultipartUploadS3(uploadId: uploadId)
+            throw error
+        }
+    }
+
+    private func abortMultipartUploadS3(uploadId: String) async {
+        guard !uploadId.isEmpty,
+              let url = try? makeURL("/api/upload/multipart/abort") else {
+            return
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 30
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        applyAuth(to: &request)
+        request.httpBody = try? JSONSerialization.data(withJSONObject: ["uploadId": uploadId])
+        _ = try? await pooledSession.data(for: request)
+    }
+
     func uploadMasterPresigned(
         fileURL: URL,
         filename: String,
@@ -3516,7 +4016,7 @@ final class PhotoHubAPIClient {
         isFavorite: Bool = false,
         gpsLat: Double? = nil,
         gpsLng: Double? = nil,
-        onProgress: @escaping (Double) -> Void
+        onProgress: @Sendable @escaping (Double) -> Void
     ) async throws -> UploadConfirmResponse {
         // 1. Request pre-signed PUT URL
         let presignURL = try makeURL("/api/upload/presign")
@@ -3526,7 +4026,10 @@ final class PhotoHubAPIClient {
         applyAuth(to: &presignReq)
 
         let fileSize = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-        let dateStr = createdAt.map { isoFormatter.string(from: $0) } ?? ""
+        let localIso = ISO8601DateFormatter()
+        localIso.formatOptions = [.withInternetDateTime, .withTimeZone]
+        localIso.timeZone = TimeZone.current
+        let dateStr = createdAt.map { localIso.string(from: $0) } ?? ""
         var presignPayload: [String: Any] = [
             "fileName": filename,
             "mimeType": mimeType,
@@ -3542,7 +4045,7 @@ final class PhotoHubAPIClient {
         }
         presignReq.httpBody = try JSONSerialization.data(withJSONObject: presignPayload)
 
-        let (presignData, presignResp) = try await pooledSession.data(for: presignReq)
+        let (presignData, presignResp) = try await performRequestWithBackoff(presignReq)
         try validateHTTP(response: presignResp, data: presignData)
         let presign = try JSONDecoder().decode(PresignResponse.self, from: presignData)
 
@@ -3567,17 +4070,61 @@ final class PhotoHubAPIClient {
             throw APIClientError.invalidResponse
         }
 
-        // 2. Upload directly to S3/MinIO pre-signed URL
-        var putReq = URLRequest(url: putURL)
-        putReq.httpMethod = "PUT"
-        putReq.timeoutInterval = 300
+        // 2. Upload directly to S3/MinIO pre-signed URL with exponential backoff (2s, 4s, 8s)
+        var lastPutErr: Error?
+        var putSucceeded = false
+        for attempt in 0...Self.retryBackoffSeconds.count {
+            try Task.checkCancellation()
+            var putReq = URLRequest(url: putURL)
+            putReq.httpMethod = "PUT"
+            putReq.timeoutInterval = 300
+            if fileSize > 0 {
+                putReq.setValue(String(fileSize), forHTTPHeaderField: "Content-Length")
+            }
 
-        let progressDelegate = TaskUploadProgressDelegate(
-            allowSelfSignedHTTPS: false,
-            onProgress: onProgress
-        )
-        let (putData, putResp) = try await pooledSession.upload(for: putReq, fromFile: fileURL, delegate: progressDelegate)
-        try validateHTTP(response: putResp, data: putData)
+            let progressDelegate = TaskUploadProgressDelegate(
+                allowSelfSignedHTTPS: false,
+                onProgress: onProgress
+            )
+            do {
+                let (putData, putResp) = try await pooledSession.upload(for: putReq, fromFile: fileURL, delegate: progressDelegate)
+                if let http = putResp as? HTTPURLResponse,
+                   Self.isRetryableStatusCode(http.statusCode),
+                   attempt < Self.retryBackoffSeconds.count {
+                    let waitNs = Self.retryDelayNanoseconds(
+                        attempt: attempt,
+                        retryAfterHeader: http.value(forHTTPHeaderField: "Retry-After")
+                    )
+                    onProgress(0)
+                    try await Task.sleep(nanoseconds: waitNs)
+                    continue
+                }
+                try validateHTTP(response: putResp, data: putData)
+                putSucceeded = true
+                break
+            } catch let cancelErr as CancellationError {
+                throw cancelErr
+            } catch let apiErr as APIClientError {
+                if case .httpError(let code, _) = apiErr,
+                   code == 507 || (code >= 400 && code < 500 && code != 429 && code != 408) {
+                    throw apiErr
+                }
+                lastPutErr = apiErr
+                if attempt < Self.retryBackoffSeconds.count {
+                    onProgress(0)
+                    try await Task.sleep(nanoseconds: Self.retryDelayNanoseconds(attempt: attempt))
+                }
+            } catch {
+                lastPutErr = error
+                if attempt < Self.retryBackoffSeconds.count {
+                    onProgress(0)
+                    try await Task.sleep(nanoseconds: Self.retryDelayNanoseconds(attempt: attempt))
+                }
+            }
+        }
+        if !putSucceeded {
+            throw lastPutErr ?? APIClientError.invalidResponse
+        }
 
         // 3. Ask backend to verify checksum of uploaded S3 object
         let confirmURL = try makeURL("/api/upload/confirm")
@@ -3599,7 +4146,7 @@ final class PhotoHubAPIClient {
         }
         confirmReq.httpBody = try JSONSerialization.data(withJSONObject: confirmPayload)
 
-        let (confirmData, confirmResp) = try await pooledSession.data(for: confirmReq)
+        let (confirmData, confirmResp) = try await performRequestWithBackoff(confirmReq)
         try validateHTTP(response: confirmResp, data: confirmData)
         let confirmed = try JSONDecoder().decode(UploadConfirmResponse.self, from: confirmData)
         try ensureChecksumConfirmed(confirmed, expectedSha256: expectedSha256)

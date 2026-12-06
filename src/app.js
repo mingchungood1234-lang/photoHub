@@ -118,7 +118,7 @@ async function createApp(configOverrides = {}) {
   configureProxyService(config.videoTranscode);
   const queueConcurrency =
     (config.videoTranscode && config.videoTranscode.proxyQueueConcurrency) ||
-    (config.videoTranscode && config.videoTranscode.hwaccel === 'nvenc' ? 3 : 2);
+    (config.videoTranscode && config.videoTranscode.hwaccel === 'nvenc' ? 3 : 1);
   const proxyQueue = new ProxyQueueService({ concurrency: queueConcurrency, config });
   const chunkedUploadService = new ChunkedUploadService({ quotaReservationService });
 
@@ -595,7 +595,7 @@ async function createApp(configOverrides = {}) {
   // Same-origin Gateway proxy for web gallery users assigned to a remote STORAGE_NODE
   // (eliminates CORS, HTTPS->HTTP mixed-content blocks, and private LAN/Tailscale node reachability issues).
   const WEB_PROXY_ALLOWED_PATH_RE =
-    /^\/(whoami|storage|auth\/sessions(?:\/revoke)?|account(?:\/delete)?|billing\/(?:plans|status|checkout|topup|cancel)|photos(?:\/(?:delete|protect-original|favorite|trash|trash\/restore|trash\/empty|download-zip|memories|map|cleanup-suggestions))?|photo\/[^/]+(?:\/(?:preview|video-proxy|protect-original|favorite|metadata))?|proxy\/(?:generate|register|[^/]+\/video)|albums(?:\/[^/]+(?:\/photos(?:\/remove)?)?)?|shares(?:\/[^/]+)?|upload(?:\/(?:presign|confirm|chunked\/(?:init|[^/]+(?:\/(?:complete|part\/\d+))?)))?|check(?:\/[^/]+)?)$/;
+    /^\/(whoami|storage|auth\/sessions(?:\/revoke)?|account(?:\/delete)?|billing\/(?:plans|status|checkout|topup|cancel)|photos(?:\/(?:delete|protect-original|favorite|trash|trash\/restore|trash\/empty|download-zip|memories|map|cleanup-suggestions))?|photo\/[^/]+(?:\/(?:preview|video-proxy|protect-original|favorite|metadata))?|proxy\/(?:generate|register|[^/]+\/video)|albums(?:\/[^/]+(?:\/photos(?:\/remove)?)?)?|shares(?:\/[^/]+)?|upload(?:\/(?:presign|confirm|check-hashes|multipart\/(?:init|part-urls|complete|abort)|chunked\/(?:init|[^/]+(?:\/(?:complete|part\/\d+))?)))?|check(?:\/[^/]+)?)$/;
   app.use(async (req, res, next) => {
     if (!req.path.startsWith('/api/web-node/')) return next();
     const subPath = req.path.slice('/api/web-node'.length);

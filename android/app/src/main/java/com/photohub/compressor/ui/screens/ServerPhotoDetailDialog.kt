@@ -44,8 +44,11 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
+import com.photohub.compressor.network.PhotoHubApiClient
 import com.photohub.compressor.data.ServerPhoto
 import com.photohub.compressor.ui.components.GradientPrimaryButton
 import com.photohub.compressor.ui.components.MascotMood
@@ -1007,9 +1010,40 @@ private fun LightboxBadgePill(
 @Composable
 private fun VideoProxyPlayerView(videoUri: Uri) {
     val context = LocalContext.current
-    val player = remember(videoUri.toString()) {
+    val initialUri = remember(videoUri.toString()) {
+        val scheme = videoUri.scheme?.lowercase()
+        if ((scheme == "http" || scheme == "https") &&
+            PhotoHubApiClient.shouldUseProxyFallbackForMedia() &&
+            videoUri.getQueryParameter("proxy") == null
+        ) {
+            videoUri.buildUpon().appendQueryParameter("proxy", "1").build()
+        } else {
+            videoUri
+        }
+    }
+    val player = remember(initialUri.toString()) {
+        var retriedWithProxy = initialUri.getQueryParameter("proxy") != null
+        val isRemote = initialUri.scheme?.lowercase() in setOf("http", "https")
         ExoPlayer.Builder(context).build().apply {
-            setMediaItem(MediaItem.fromUri(videoUri))
+            addListener(object : Player.Listener {
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (playbackState == Player.STATE_READY && isRemote && !retriedWithProxy) {
+                        PhotoHubApiClient.recordDirectS3Success()
+                    }
+                }
+
+                override fun onPlayerError(error: PlaybackException) {
+                    if (isRemote && !retriedWithProxy) {
+                        retriedWithProxy = true
+                        PhotoHubApiClient.recordDirectS3Failure()
+                        val proxyUri = initialUri.buildUpon().appendQueryParameter("proxy", "1").build()
+                        setMediaItem(MediaItem.fromUri(proxyUri))
+                        prepare()
+                        playWhenReady = true
+                    }
+                }
+            })
+            setMediaItem(MediaItem.fromUri(initialUri))
             prepare()
             playWhenReady = true
         }

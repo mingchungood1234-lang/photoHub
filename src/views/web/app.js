@@ -5,8 +5,8 @@
   const PKCE_KEY = 'photohub_web_pkce_v1';
   const THEME_KEY = 'photohub_web_theme_v1';
   const CHUNK_RESUME_KEY = 'photohub_chunked_resume_v1';
-  const CHUNKED_THRESHOLD_BYTES = 16 * 1024 * 1024; // Files >= 16 MB use resumable chunked 4K uploads
-  const CHUNK_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB parts
+  const CHUNKED_THRESHOLD_BYTES = 50 * 1024 * 1024; // Files > 50 MB use resumable chunked uploads through VPS
+  const CHUNK_SIZE_BYTES = 12 * 1024 * 1024; // 12 MB parts (within backend 32 MB chunk limit)
   const VIDEO_EXTS = new Set(['mov', 'mp4', 'm4v', '3gp', 'avi']);
 
   // ==================== STATE ====================
@@ -21,7 +21,6 @@
     session: null, // { token, serverUrl, authMode, user }
     directNodeActive: false,
     directNodeUrl: null,
-    s3CorsFailed: false,
     whoami: null,
     billing: {
       provider: 'manual',
@@ -3924,13 +3923,13 @@
       showToast(`Downloading ${list.length} full-resolution original${list.length === 1 ? '' : 's'}…`, 'mint');
       if (list.length === 1) {
         const p = list[0];
-        const res = await apiFetch(`/api/photo/${encodeURIComponent(p.hash)}`);
+        const res = await apiFetch(`/api/photo/${encodeURIComponent(p.hash)}?download=1&proxy=1`);
         if (!res.ok) throw new Error(`Download failed (HTTP ${res.status})`);
         const blob = await res.blob();
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = p.originalName || `${p.hash}.bin`;
+        a.download = parseDispositionFilename(res.headers.get('Content-Disposition')) || p.originalName || `${p.hash}.bin`;
         document.body.appendChild(a);
         a.click();
         a.remove();
@@ -6492,6 +6491,20 @@
     }
   }
 
+  function parseDispositionFilename(header) {
+    if (!header || typeof header !== 'string') return '';
+    const utf8Match = header.match(/filename\*=UTF-8''([^;\r\n]+)/i);
+    if (utf8Match && utf8Match[1]) {
+      try {
+        return decodeURIComponent(utf8Match[1].trim().replace(/^["']|["']$/g, ''));
+      } catch {
+        return utf8Match[1].trim().replace(/^["']|["']$/g, '');
+      }
+    }
+    const asciiMatch = header.match(/filename="?([^";\r\n]+)"?/i);
+    return asciiMatch && asciiMatch[1] ? asciiMatch[1].trim() : '';
+  }
+
   async function downloadLightboxOriginal() {
     const photo = state.visibleFlatPhotos[state.lightboxIndex];
     if (!photo) return;
@@ -6503,7 +6516,7 @@
     dlText.textContent = `Fetching ${photo.originalName}…`;
 
     try {
-      const res = await apiFetch(`/api/photo/${encodeURIComponent(photo.hash)}`);
+      const res = await apiFetch(`/api/photo/${encodeURIComponent(photo.hash)}?download=1&proxy=1`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
       const total = Number(res.headers.get('Content-Length')) || Number(photo.size) || 0;
@@ -6533,15 +6546,19 @@
       }
 
       dlFill.style.width = '100%';
+      const resolvedFilename =
+        parseDispositionFilename(res.headers.get('Content-Disposition')) ||
+        photo.originalName ||
+        `${photo.hash.slice(0, 12)}.bin`;
       const blobUrl = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = blobUrl;
-      a.download = photo.originalName || `${photo.hash.slice(0, 12)}.bin`;
+      a.download = resolvedFilename;
       document.body.appendChild(a);
       a.click();
       a.remove();
       setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
-      showToast(`Downloaded ${photo.originalName}`, 'mint');
+      showToast(`Downloaded ${resolvedFilename}`, 'mint');
     } catch (err) {
       showToast(`Download failed: ${err.message}`, 'rose');
     } finally {
@@ -6650,7 +6667,11 @@
     'dng', 'raw', 'cr2', 'nef', 'arw',
     'mov', 'mp4', 'm4v', '3gp', 'avi', 'mkv', 'webm',
   ]);
-  const UPLOAD_CONCURRENCY = 3;
+  const SMALL_UPLOAD_CONCURRENCY = 3; // <= 50 MB via POST /api/upload
+  const LARGE_UPLOAD_CONCURRENCY = 2; // > 50 MB via /api/upload/chunked/*
+  const HASH_CONCURRENCY = 2;
+  const CHECK_HASHES_BATCH_SIZE = 100;
+  const UPLOAD_RETRY_DELAYS_MS = [2000, 4000, 8000];
   const CLIENT_HASH_MAX_BYTES = 120 * 1024 * 1024; // 120 MB browser SubtleCrypto pre-check cap
 
   const uploadState = {
@@ -6658,13 +6679,18 @@
     activeXhrs: new Set(),
     activeChunkUploadIds: new Set(),
     inFlightBytes: new Map(),
+    hashByFile: new WeakMap(),
     isRunning: false,
     cancelled: false,
     quotaExceeded: false,
+    phase: '',
+    hashedCount: 0,
+    hashingTotal: 0,
     totalCount: 0,
     completedCount: 0,
     uploadedCount: 0,
     duplicateCount: 0,
+    skippedProxyCount: 0,
     failedCount: 0,
     failedFiles: [],
     startedAtMs: 0,
@@ -6674,6 +6700,24 @@
     currentDetail: '',
     hideTimer: null,
   };
+
+  async function runWithConcurrency(items, limit, worker) {
+    if (!Array.isArray(items) || items.length === 0) return [];
+    const cap = Math.max(1, Math.min(Number(limit) || 1, items.length));
+    const results = new Array(items.length);
+    let cursor = 0;
+    const runWorker = async () => {
+      while (true) {
+        const idx = cursor++;
+        if (idx >= items.length) break;
+        results[idx] = await worker(items[idx], idx);
+      }
+    };
+    const pool = [];
+    for (let i = 0; i < cap; i++) pool.push(runWorker());
+    await Promise.all(pool);
+    return results;
+  }
 
   function formatDurationShort(totalSeconds) {
     const s = Math.max(0, Math.round(Number(totalSeconds) || 0));
@@ -6779,18 +6823,70 @@
   }
 
   async function computeFileSha256Hex(file) {
+    if (!file) return '';
+    if (uploadState.hashByFile.has(file)) {
+      return uploadState.hashByFile.get(file);
+    }
     if (!window.crypto || !window.crypto.subtle || file.size > CLIENT_HASH_MAX_BYTES) {
       return '';
     }
     try {
       const buf = await file.arrayBuffer();
       const digest = await window.crypto.subtle.digest('SHA-256', buf);
-      return Array.from(new Uint8Array(digest))
+      const hex = Array.from(new Uint8Array(digest))
         .map((b) => b.toString(16).padStart(2, '0'))
         .join('');
+      uploadState.hashByFile.set(file, hex);
+      return hex;
     } catch {
       return '';
     }
+  }
+
+  function renderUploadWorkerList() {
+    const listEl = $('uploadWorkerList');
+    if (!listEl) return;
+    if (!uploadState.isRunning || uploadState.inFlightBytes.size === 0) {
+      listEl.classList.add('hidden');
+      listEl.textContent = '';
+      return;
+    }
+    listEl.classList.remove('hidden');
+    const frag = document.createDocumentFragment();
+    for (const [file, loaded] of uploadState.inFlightBytes.entries()) {
+      const size = Math.max(1, Number(file.size) || 1);
+      const filePct = Math.min(100, Math.round((Math.min(size, Number(loaded) || 0) / size) * 100));
+
+      const row = document.createElement('div');
+      row.className = 'upload-worker-row';
+
+      const meta = document.createElement('div');
+      meta.className = 'upload-worker-meta';
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'upload-worker-name';
+      nameEl.textContent = file.name || 'file';
+
+      const pctEl = document.createElement('span');
+      pctEl.textContent = `${filePct}%`;
+
+      meta.appendChild(nameEl);
+      meta.appendChild(pctEl);
+
+      const track = document.createElement('div');
+      track.className = 'upload-worker-track';
+
+      const fill = document.createElement('div');
+      fill.className = 'upload-worker-fill';
+      fill.style.width = `${Math.max(2, filePct)}%`;
+      track.appendChild(fill);
+
+      row.appendChild(meta);
+      row.appendChild(track);
+      frag.appendChild(row);
+    }
+    listEl.textContent = '';
+    listEl.appendChild(frag);
   }
 
   function renderUploadTray() {
@@ -6814,23 +6910,36 @@
     const cancelBtn = $('uploadCancelBtn');
 
     if (uploadState.isRunning) {
-      const idx = Math.min(uploadState.totalCount, uploadState.completedCount + 1);
-      $('uploadTrayTitle').textContent = `Backing up ${idx} of ${uploadState.totalCount} (${pct}%)`;
-      const elapsedSec = uploadState.startedAtMs
-        ? Math.max(0.5, (Date.now() - uploadState.startedAtMs) / 1000)
-        : 0;
-      const speedBps = elapsedSec >= 0.8 && loadedBytes > 0 ? loadedBytes / elapsedSec : 0;
-      const remBytes = Math.max(0, uploadState.totalBytes - loadedBytes);
-      const speedPart = speedBps > 1024 ? `${formatBytes(speedBps)}/s` : '';
-      const etaPart =
-        speedBps > 4096 && remBytes > 0 ? `~${formatDurationShort(remBytes / speedBps)} left` : '';
-      const metaParts = [
-        uploadState.currentFilename || '',
-        speedPart,
-        etaPart,
-        `${formatBytes(loadedBytes)} / ${formatBytes(uploadState.totalBytes)}`,
-      ].filter(Boolean);
-      $('uploadTraySub').textContent = metaParts.join(' · ');
+      const skippedTotal = uploadState.duplicateCount + (uploadState.skippedProxyCount || 0);
+      const statusBits = [];
+      if (skippedTotal > 0) statusBits.push(`${skippedTotal} skipped`);
+      if (uploadState.failedCount > 0) statusBits.push(`${uploadState.failedCount} failed`);
+      const suffix = statusBits.length > 0 ? ` (${statusBits.join(', ')})` : '';
+
+      if (uploadState.phase === 'hashing') {
+        $('uploadTrayTitle').textContent =
+          `Checking ${uploadState.hashedCount} / ${uploadState.hashingTotal} for duplicates…`;
+        $('uploadTraySub').textContent =
+          uploadState.currentFilename || 'Computing SHA-256 hashes before uploading';
+      } else {
+        $('uploadTrayTitle').textContent =
+          `Uploaded ${uploadState.uploadedCount} / ${uploadState.totalCount}${suffix}`;
+        const elapsedSec = uploadState.startedAtMs
+          ? Math.max(0.5, (Date.now() - uploadState.startedAtMs) / 1000)
+          : 0;
+        const speedBps = elapsedSec >= 0.8 && loadedBytes > 0 ? loadedBytes / elapsedSec : 0;
+        const remBytes = Math.max(0, uploadState.totalBytes - loadedBytes);
+        const speedPart = speedBps > 1024 ? `${formatBytes(speedBps)}/s` : '';
+        const etaPart =
+          speedBps > 4096 && remBytes > 0 ? `~${formatDurationShort(remBytes / speedBps)} left` : '';
+        const metaParts = [
+          uploadState.currentFilename || '',
+          speedPart,
+          etaPart,
+          `${formatBytes(loadedBytes)} / ${formatBytes(uploadState.totalBytes)}`,
+        ].filter(Boolean);
+        $('uploadTraySub').textContent = metaParts.join(' · ');
+      }
       if (retryBtn) retryBtn.classList.add('hidden');
       if (cancelBtn) {
         cancelBtn.textContent = 'Cancel';
@@ -6853,18 +6962,25 @@
         }
       }
     }
+    renderUploadWorkerList();
   }
 
-  function parseRetryAfterMs(rawHeader, data, attempt = 0) {
+  function getUploadRetryDelayMs(attempt, rawHeader = null, data = null) {
+    const expMs = UPLOAD_RETRY_DELAYS_MS[Math.min(attempt, UPLOAD_RETRY_DELAYS_MS.length - 1)] || 8000;
     const fromHeader = Number(rawHeader);
     const fromBody = data && Number(data.retryAfterSeconds);
-    const sec =
+    const serverSec =
       Number.isFinite(fromHeader) && fromHeader > 0
         ? fromHeader
         : Number.isFinite(fromBody) && fromBody > 0
           ? fromBody
-          : Math.min(12, 1.5 * (attempt + 1));
-    return Math.min(30_000, Math.max(800, Math.round(sec * 1000)));
+          : 0;
+    const serverMs = serverSec > 0 ? Math.round(serverSec * 1000) : 0;
+    return Math.min(30_000, Math.max(expMs, serverMs));
+  }
+
+  function isRetryableUploadStatus(status) {
+    return status === 429 || (status >= 500 && status !== 507);
   }
 
   async function sleepAbortableUpload(ms) {
@@ -6881,133 +6997,43 @@
 
   async function apiFetchUploadWithBackoff(urlPath, options = {}, label = '') {
     let lastRes = null;
-    for (let attempt = 0; attempt < 5; attempt++) {
+    let lastErr = null;
+    for (let attempt = 0; attempt <= UPLOAD_RETRY_DELAYS_MS.length; attempt++) {
       if (uploadState.cancelled) {
         const err = new Error('Cancelled');
         err.isAbort = true;
         throw err;
       }
-      const res = await apiFetch(urlPath, options);
-      lastRes = res;
-      if ((res.status === 429 || res.status === 502 || res.status === 503) && attempt < 4) {
-        const bodyData = await res.clone().json().catch(() => ({}));
-        const waitMs = parseRetryAfterMs(res.headers.get('Retry-After'), bodyData, attempt);
-        if (label) {
-          uploadState.currentFilename = `${label} (pausing ${Math.ceil(waitMs / 1000)}s…)`;
-          renderUploadTray();
+      try {
+        const res = await apiFetch(urlPath, options);
+        lastRes = res;
+        if (isRetryableUploadStatus(res.status) && attempt < UPLOAD_RETRY_DELAYS_MS.length) {
+          const bodyData = await res.clone().json().catch(() => ({}));
+          const waitMs = getUploadRetryDelayMs(attempt, res.headers.get('Retry-After'), bodyData);
+          if (label) {
+            uploadState.currentFilename = `${label} (retrying in ${Math.ceil(waitMs / 1000)}s…)`;
+            renderUploadTray();
+          }
+          await sleepAbortableUpload(waitMs);
+          continue;
         }
-        await sleepAbortableUpload(waitMs);
-        continue;
+        return res;
+      } catch (err) {
+        if (err && (err.isAbort || err.isUnauthorized)) throw err;
+        lastErr = err;
+        if (attempt < UPLOAD_RETRY_DELAYS_MS.length) {
+          const waitMs = getUploadRetryDelayMs(attempt);
+          if (label) {
+            uploadState.currentFilename = `${label} (retrying in ${Math.ceil(waitMs / 1000)}s…)`;
+            renderUploadTray();
+          }
+          await sleepAbortableUpload(waitMs);
+          continue;
+        }
+        throw lastErr;
       }
-      return res;
     }
     return lastRes;
-  }
-
-  function putDirectToS3(uploadUrl, file, contentType, onProgress) {
-    return new Promise((resolve, reject) => {
-      const xhr = new XMLHttpRequest();
-      uploadState.activeXhrs.add(xhr);
-      xhr.open('PUT', uploadUrl, true);
-      if (contentType) {
-        xhr.setRequestHeader('Content-Type', contentType);
-      }
-      xhr.upload.onprogress = (ev) => {
-        if (ev.lengthComputable && typeof onProgress === 'function') {
-          onProgress(ev.loaded);
-        }
-      };
-      const cleanup = () => uploadState.activeXhrs.delete(xhr);
-      xhr.onload = () => {
-        cleanup();
-        resolve({
-          status: xhr.status,
-          ok: xhr.status >= 200 && xhr.status < 300,
-        });
-      };
-      xhr.onerror = () => {
-        cleanup();
-        const err = new Error('Direct S3 upload network/CORS error');
-        err.isS3Cors = true;
-        reject(err);
-      };
-      xhr.onabort = () => {
-        cleanup();
-        const err = new Error('Cancelled');
-        err.isAbort = true;
-        reject(err);
-      };
-      xhr.send(file);
-    });
-  }
-
-  async function uploadFileDirectToS3(file, sha256, onProgress) {
-    const contentType = file.type || 'application/octet-stream';
-    const createdAt = file.lastModified ? new Date(file.lastModified).toISOString() : undefined;
-
-    const presignRes = await apiFetchUploadWithBackoff(
-      '/api/upload/presign',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          expectedHash: sha256,
-          fileName: file.name,
-          fileSize: file.size,
-          mimeType: contentType,
-          createdAt,
-        }),
-      },
-      file.name
-    );
-    const presignData = await presignRes.json().catch(() => ({}));
-    if (presignRes.status === 401 || presignRes.status === 507) {
-      return { status: presignRes.status, ok: false, data: presignData };
-    }
-    if (!presignRes.ok || !presignData.success) {
-      return null; // fall back to standard upload
-    }
-    if (presignData.isDuplicate || presignData.status === 'duplicate_verified') {
-      return { status: 200, ok: true, data: { success: true, isDuplicate: true } };
-    }
-    if (!presignData.uploadUrl || !presignData.objectKey) {
-      return null;
-    }
-
-    try {
-      const putRes = await putDirectToS3(presignData.uploadUrl, file, contentType, onProgress);
-      if (!putRes.ok) {
-        return null; // fall back to standard upload
-      }
-    } catch (err) {
-      if (err && err.isAbort) throw err;
-      if (err && err.isS3Cors) {
-        state.s3CorsFailed = true;
-        return null; // fall back seamlessly to VPS upload if bucket CORS isn't configured
-      }
-      throw err;
-    }
-
-    const confirmRes = await apiFetchUploadWithBackoff(
-      '/api/upload/confirm',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          expectedHash: sha256,
-          objectKey: presignData.objectKey,
-          fileName: file.name,
-          createdAt,
-        }),
-      },
-      file.name
-    );
-    const confirmData = await confirmRes.json().catch(() => ({}));
-    return {
-      status: confirmRes.status,
-      ok: confirmRes.ok,
-      data: confirmData,
-    };
   }
 
   function sendUploadOnce(file, sha256, onProgress) {
@@ -7075,7 +7101,7 @@
   async function uploadFileWithProgress(file, sha256, onProgress) {
     let lastRes = null;
     let lastErr = null;
-    for (let attempt = 0; attempt < 5; attempt++) {
+    for (let attempt = 0; attempt <= UPLOAD_RETRY_DELAYS_MS.length; attempt++) {
       if (uploadState.cancelled) {
         const err = new Error('Cancelled');
         err.isAbort = true;
@@ -7084,10 +7110,10 @@
       try {
         const res = await sendUploadOnce(file, sha256, onProgress);
         lastRes = res;
-        if ((res.status === 429 || res.status === 502 || res.status === 503) && attempt < 4) {
-          const waitMs = parseRetryAfterMs(res.retryAfter, res.data, attempt);
+        if (isRetryableUploadStatus(res.status) && attempt < UPLOAD_RETRY_DELAYS_MS.length) {
+          const waitMs = getUploadRetryDelayMs(attempt, res.retryAfter, res.data);
           if (typeof onProgress === 'function') onProgress(0);
-          uploadState.currentFilename = `${file.name} (pausing ${Math.ceil(waitMs / 1000)}s…)`;
+          uploadState.currentFilename = `${file.name} (retrying in ${Math.ceil(waitMs / 1000)}s…)`;
           renderUploadTray();
           await sleepAbortableUpload(waitMs);
           uploadState.currentFilename = file.name;
@@ -7098,12 +7124,14 @@
       } catch (err) {
         if (err && err.isAbort) throw err;
         lastErr = err;
-        if (attempt < 3) {
-          const waitMs = parseRetryAfterMs(null, null, attempt);
+        if (attempt < UPLOAD_RETRY_DELAYS_MS.length) {
+          const waitMs = getUploadRetryDelayMs(attempt);
           if (typeof onProgress === 'function') onProgress(0);
           uploadState.currentFilename = `${file.name} (retrying in ${Math.ceil(waitMs / 1000)}s…)`;
           renderUploadTray();
           await sleepAbortableUpload(waitMs);
+          uploadState.currentFilename = file.name;
+          renderUploadTray();
           continue;
         }
         throw lastErr;
@@ -7222,7 +7250,7 @@
       const end = Math.min(file.size, start + chunkSize);
       const blob = file.slice(start, end);
       let lastErr;
-      for (let attempt = 0; attempt < 5; attempt++) {
+      for (let attempt = 0; attempt <= UPLOAD_RETRY_DELAYS_MS.length; attempt++) {
         if (uploadState.cancelled) {
           const e = new Error('Cancelled');
           e.isAbort = true;
@@ -7239,15 +7267,13 @@
           }
           if (err && err.status === 507) throw err;
           lastErr = err;
-          const waitMs =
-            err && err.status === 429
-              ? parseRetryAfterMs(err.retryAfter, err.data, attempt)
-              : 800 * (attempt + 1);
-          if (err && err.status === 429) {
-            uploadState.currentFilename = `${file.name} (part ${idx + 1}/${totalChunks} · pausing ${Math.ceil(waitMs / 1000)}s…)`;
+          if (attempt < UPLOAD_RETRY_DELAYS_MS.length) {
+            const waitMs = getUploadRetryDelayMs(attempt, err && err.retryAfter, err && err.data);
+            uploadState.currentFilename = `${file.name} (part ${idx + 1}/${totalChunks} · retrying in ${Math.ceil(waitMs / 1000)}s…)`;
             renderUploadTray();
+            await sleepAbortableUpload(waitMs);
+            continue;
           }
-          await sleepAbortableUpload(waitMs);
         }
       }
       throw lastErr || new Error(`Chunk ${idx} failed`);
@@ -7336,75 +7362,143 @@
     return null;
   }
 
-  async function processOneDroppedFile(file) {
+  async function batchPreCheckFiles(batch) {
+    if (!Array.isArray(batch) || batch.length === 0) return [];
+    uploadState.phase = 'hashing';
+    uploadState.hashedCount = 0;
+    uploadState.hashingTotal = batch.length;
+    renderUploadTray();
+
+    const inspected = await runWithConcurrency(batch, HASH_CONCURRENCY, async (file) => {
+      if (uploadState.cancelled || uploadState.quotaExceeded) {
+        return { file, skipReason: 'cancelled', sha256: '' };
+      }
+      const proxyHint = await detectPhotoHubProxyFile(file);
+      if (proxyHint) {
+        uploadState.skippedProxyCount = (uploadState.skippedProxyCount || 0) + 1;
+        uploadState.completedCount++;
+        uploadState.completedBytes += file.size;
+        uploadState.hashedCount++;
+        uploadState.currentFilename = `${file.name} — Proxy skipped`;
+        renderUploadTray();
+        return { file, skipReason: 'proxy', sha256: '' };
+      }
+
+      const sha256 = await computeFileSha256Hex(file);
+      uploadState.hashedCount++;
+      uploadState.currentFilename = file.name;
+      renderUploadTray();
+      // Yield to browser paint loop so UI remains responsive on large batches
+      await new Promise((r) => setTimeout(r, 0));
+      return { file, skipReason: null, sha256 };
+    });
+
+    if (uploadState.cancelled || uploadState.quotaExceeded) return [];
+
+    if (!uploadState.seenHashes) uploadState.seenHashes = new Set();
+    const candidates = [];
+    const hashesToCheck = [];
+    const uniqueHashesToCheck = new Set();
+
+    for (const item of inspected) {
+      if (!item || item.skipReason) continue;
+      if (item.sha256) {
+        const norm = item.sha256.toLowerCase();
+        if (uploadState.seenHashes.has(norm)) {
+          uploadState.duplicateCount++;
+          uploadState.completedCount++;
+          uploadState.completedBytes += item.file.size;
+          continue;
+        }
+        uploadState.seenHashes.add(norm);
+        if (!uniqueHashesToCheck.has(norm)) {
+          uniqueHashesToCheck.add(norm);
+          hashesToCheck.push(norm);
+        }
+      }
+      candidates.push(item);
+    }
+
+    const existingHashSet = new Set();
+    for (let i = 0; i < hashesToCheck.length; i += CHECK_HASHES_BATCH_SIZE) {
+      if (uploadState.cancelled || uploadState.quotaExceeded) break;
+      const chunk = hashesToCheck.slice(i, i + CHECK_HASHES_BATCH_SIZE);
+      try {
+        const res = await apiFetchUploadWithBackoff(
+          '/api/upload/check-hashes',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ hashes: chunk }),
+          },
+          'Checking existing backups'
+        );
+        if (res && res.status === 401) {
+          uploadState.cancelled = true;
+          signOut(false);
+          showToast('Session expired — please sign in again.', 'rose');
+          openLoginModal();
+          return [];
+        }
+        if (res && res.ok) {
+          const data = await res.json().catch(() => ({}));
+          if (Array.isArray(data.existing)) {
+            for (const h of data.existing) {
+              existingHashSet.add(String(h).toLowerCase());
+            }
+          }
+        }
+      } catch (err) {
+        if (err && err.isAbort) return [];
+        if (err && err.isUnauthorized) {
+          uploadState.cancelled = true;
+          return [];
+        }
+        // Non-fatal: proceed to upload; server will still deduplicate on arrival
+      }
+    }
+
+    const toUpload = [];
+    for (const item of candidates) {
+      if (item.sha256 && existingHashSet.has(item.sha256.toLowerCase())) {
+        uploadState.duplicateCount++;
+        uploadState.completedCount++;
+        uploadState.completedBytes += item.file.size;
+        uploadState.currentFilename = `${item.file.name} — Already backed up (skipped)`;
+        continue;
+      }
+      toUpload.push(item);
+    }
+
+    uploadState.phase = 'uploading';
+    renderUploadTray();
+    return toUpload;
+  }
+
+  async function processOneDroppedFile(file, precomputedSha256 = null) {
     if (uploadState.cancelled || uploadState.quotaExceeded) return;
     uploadState.currentFilename = file.name;
     uploadState.inFlightBytes.set(file, 0);
     renderUploadTray();
 
     try {
-      // 1. Never re-upload a PhotoHub compressed proxy as a brand-new original (filename + head/tail 64 KB metadata)
-      const proxyHint = await detectPhotoHubProxyFile(file);
-      if (proxyHint) {
-        uploadState.skippedProxyCount = (uploadState.skippedProxyCount || 0) + 1;
-        return;
-      }
-
-      const sha256 = await computeFileSha256Hex(file);
+      const sha256 =
+        typeof precomputedSha256 === 'string'
+          ? precomputedSha256
+          : await computeFileSha256Hex(file);
       if (uploadState.cancelled || uploadState.quotaExceeded) return;
-
-      // Intra-batch deduplication: if the user dropped duplicate copies in the same batch, skip immediately
-      if (sha256) {
-        if (!uploadState.seenHashes) uploadState.seenHashes = new Set();
-        if (uploadState.seenHashes.has(sha256)) {
-          uploadState.duplicateCount++;
-          return;
-        }
-        uploadState.seenHashes.add(sha256);
-      }
-
-      // 2. Fast pre-upload duplicate & proxy check so already-backed-up files and proxies skip with zero upload bytes
-      if (sha256) {
-        try {
-          const checkRes = await apiFetchUploadWithBackoff(
-            `/api/check/${encodeURIComponent(sha256)}`,
-            {},
-            file.name
-          );
-          if (checkRes && checkRes.ok) {
-            const checkData = await checkRes.json().catch(() => ({}));
-            if (checkData.isProxy) {
-              uploadState.skippedProxyCount = (uploadState.skippedProxyCount || 0) + 1;
-              return;
-            }
-            if (checkData.exists && checkData.isMaster) {
-              uploadState.duplicateCount++;
-              return;
-            }
-          }
-        } catch (err) {
-          if (err && err.isAbort) throw err;
-          if (err && err.isUnauthorized) {
-            uploadState.cancelled = true;
-            return;
-          }
-        }
-      }
 
       const progressCb = (loaded) => {
         uploadState.inFlightBytes.set(file, Math.min(file.size, loaded));
         renderUploadTray();
       };
-      let res = null;
-      if (state.whoami && state.whoami.s3Enabled && sha256 && !state.s3CorsFailed) {
-        res = await uploadFileDirectToS3(file, sha256, progressCb);
-      }
-      if (!res) {
-        const useChunked = file.size >= CHUNKED_THRESHOLD_BYTES;
-        res = useChunked
-          ? await uploadFileChunkedResumable(file, sha256, progressCb)
-          : await uploadFileWithProgress(file, sha256, progressCb);
-      }
+
+      // Strictly VPS-routed uploads (CORS-free for MEGA S4 / S3):
+      // <= 50 MB -> POST /api/upload, > 50 MB -> 12 MB chunked upload via /api/upload/chunked/*
+      const useChunked = file.size > CHUNKED_THRESHOLD_BYTES;
+      const res = useChunked
+        ? await uploadFileChunkedResumable(file, sha256, progressCb)
+        : await uploadFileWithProgress(file, sha256, progressCb);
 
       if (res.status === 401) {
         uploadState.cancelled = true;
@@ -7495,20 +7589,35 @@
     setMascotMood($('uploadTrayMascot'), 'uploading');
     renderUploadTray();
 
-    const worker = async () => {
-      while (!uploadState.cancelled && !uploadState.quotaExceeded) {
-        const nextFile = uploadState.queue.shift();
-        if (!nextFile) break;
-        await processOneDroppedFile(nextFile);
+    while (!uploadState.cancelled && !uploadState.quotaExceeded && uploadState.queue.length > 0) {
+      const batch = uploadState.queue.splice(0, uploadState.queue.length);
+      const toUpload = await batchPreCheckFiles(batch);
+      if (uploadState.cancelled || uploadState.quotaExceeded || toUpload.length === 0) {
+        continue;
       }
-    };
 
-    const workers = [];
-    const n = Math.min(UPLOAD_CONCURRENCY, Math.max(1, uploadState.queue.length));
-    for (let i = 0; i < n; i++) workers.push(worker());
-    await Promise.all(workers);
+      const smallItems = [];
+      const largeItems = [];
+      for (const item of toUpload) {
+        if (item.file.size > CHUNKED_THRESHOLD_BYTES) largeItems.push(item);
+        else smallItems.push(item);
+      }
+
+      if (smallItems.length > 0 && !uploadState.cancelled && !uploadState.quotaExceeded) {
+        await runWithConcurrency(smallItems, SMALL_UPLOAD_CONCURRENCY, async (item) => {
+          await processOneDroppedFile(item.file, item.sha256);
+        });
+      }
+
+      if (largeItems.length > 0 && !uploadState.cancelled && !uploadState.quotaExceeded) {
+        await runWithConcurrency(largeItems, LARGE_UPLOAD_CONCURRENCY, async (item) => {
+          await processOneDroppedFile(item.file, item.sha256);
+        });
+      }
+    }
 
     uploadState.isRunning = false;
+    uploadState.phase = '';
     uploadState.queue.length = 0;
     uploadState.inFlightBytes.clear();
 

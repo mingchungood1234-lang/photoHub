@@ -13,6 +13,13 @@ final class PhotoHubAppDelegate: NSObject, UIApplicationDelegate {
         handleEventsForBackgroundURLSession identifier: String,
         completionHandler: @escaping () -> Void
     ) {
+        if identifier == BackgroundRestoreDownloader.sessionIdentifier {
+            BackgroundRestoreDownloader.shared.handleEventsForBackgroundURLSession(
+                identifier: identifier,
+                completionHandler: completionHandler
+            )
+            return
+        }
         BackgroundUploadTransport.shared.handleEventsForBackgroundURLSession(
             identifier: identifier,
             completionHandler: completionHandler

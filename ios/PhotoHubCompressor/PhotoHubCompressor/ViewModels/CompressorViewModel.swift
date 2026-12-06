@@ -430,10 +430,14 @@ final class CompressorViewModel: ObservableObject {
         activeUploadTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard let self = self else { return }
 
+            var effectiveUploadMode = uploadMode
             do {
                 let info = try await apiClient.whoami()
+                if let s3 = info.s3Enabled {
+                    effectiveUploadMode = s3 ? .s3Presigned : .directVPS
+                }
                 await MainActor.run {
-                    self.settings.serverStorage = info.storage
+                    self.settings.applyServerCapabilities(storage: info.storage, s3Enabled: info.s3Enabled)
                 }
             } catch APIClientError.httpError(401, _) {
                 await MainActor.run {
@@ -456,12 +460,20 @@ final class CompressorViewModel: ObservableObject {
                 return
             }
 
+            // Batch pre-check existing hashes via POST /api/upload/check-hashes (chunks of 100)
+            let knownExistingHashes = await PhotoBackupPipeline.precheckExistingHashes(
+                for: orderedCandidates,
+                apiClient: apiClient
+            )
+
             let indexedTargets = targetIds.enumerated().map { (index: $0.offset, id: $0.element) }
             let queue = AsyncWorkQueue(indexedTargets)
             let videoSemaphore = AsyncSemaphore(value: 1)
             let photosSaveSemaphore = AsyncSemaphore(value: 1)
+            let largeUploadSemaphore = AsyncSemaphore(value: PhotoBackupPipeline.maxLargeVideoConcurrency)
             let commitGate = keepLocal ? OrderedCommitGate() : nil
-            let workerCount = min(3, targetIds.count)
+            let workerCount = PhotoBackupPipeline.recommendedConcurrency(for: orderedCandidates)
+            let resolvedUploadMode = effectiveUploadMode
 
             let failedCount = await withTaskGroup(of: Int.self) { group in
                 for _ in 0..<workerCount {
@@ -474,13 +486,15 @@ final class CompressorViewModel: ObservableObject {
                                 format: format,
                                 maxPx: maxPx,
                                 quality: quality,
-                                uploadMode: uploadMode,
+                                uploadMode: resolvedUploadMode,
                                 keepLocal: keepLocal,
                                 backupOnly: backupOnly,
                                 normalizedBaseURL: normalizedBaseURL,
                                 apiKey: apiKey,
                                 videoSemaphore: videoSemaphore,
                                 photosSaveSemaphore: photosSaveSemaphore,
+                                largeUploadSemaphore: largeUploadSemaphore,
+                                knownExistingHashes: knownExistingHashes,
                                 commitGate: commitGate,
                                 commitIndex: work.index,
                                 totalCount: targetIds.count
@@ -572,6 +586,8 @@ final class CompressorViewModel: ObservableObject {
         apiKey: String,
         videoSemaphore: AsyncSemaphore,
         photosSaveSemaphore: AsyncSemaphore,
+        largeUploadSemaphore: AsyncSemaphore? = nil,
+        knownExistingHashes: Set<String> = [],
         commitGate: OrderedCommitGate? = nil,
         commitIndex: Int? = nil,
         totalCount: Int
@@ -640,6 +656,8 @@ final class CompressorViewModel: ObservableObject {
                 cacheScopeKey: apiKey,
                 videoSemaphore: videoSemaphore,
                 photosSaveSemaphore: photosSaveSemaphore,
+                largeUploadSemaphore: largeUploadSemaphore,
+                knownExistingHashes: knownExistingHashes,
                 commitGate: commitGate,
                 commitIndex: commitIndex
             ) { [weak self] newState in

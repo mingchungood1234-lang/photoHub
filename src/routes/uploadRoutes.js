@@ -9,7 +9,7 @@
  */
 
 const express = require('express');
-
+//object destructuring
 function createUploadRoutes({ checkController, uploadController, uploadMiddleware }) {
   const router = express.Router();
 
@@ -20,6 +20,13 @@ function createUploadRoutes({ checkController, uploadController, uploadMiddlewar
   router.post('/upload', uploadMiddleware.conditionalMultipart, uploadController.uploadDirect);
   router.post('/upload/presign', uploadController.presignUpload);
   router.post('/upload/confirm', uploadController.confirmUpload);
+  router.post('/upload/check-hashes', uploadController.checkHashes);
+
+  // Direct-to-S3/IDrive e2 Multipart Uploads for large videos (> 50 MB)
+  router.post('/upload/multipart/init', uploadController.initMultipartUpload);
+  router.post('/upload/multipart/part-urls', uploadController.getMultipartPartUrls);
+  router.post('/upload/multipart/complete', uploadController.completeMultipartUpload);
+  router.post('/upload/multipart/abort', uploadController.abortMultipartUpload);
 
   // Resumable chunked uploads for large 4K videos (bounded by auth, media rate limit, quota & 10 active sessions/user)
   router.post('/upload/chunked/init', uploadController.initChunkedUpload);

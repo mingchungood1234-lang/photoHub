@@ -491,9 +491,15 @@ function getConfig(overrides = {}) {
             ''
         ).trim().toLowerCase();
         if (raw === 'head' || raw === 'stream') return raw;
+        const hasS3Creds = Boolean(
+          String(overrides.s3Endpoint ?? process.env.S3_ENDPOINT ?? '').trim() &&
+          String(overrides.s3Bucket ?? process.env.S3_BUCKET ?? '').trim() &&
+          String(overrides.s3AccessKeyId ?? process.env.S3_ACCESS_KEY_ID ?? '').trim() &&
+          String(overrides.s3SecretAccessKey ?? process.env.S3_SECRET_ACCESS_KEY ?? '').trim()
+        );
         const backendRaw = String(overrides.storageBackend ?? process.env.STORAGE_BACKEND ?? 'disk').trim().toLowerCase();
         const isDirectS3 = backendRaw === 's3' || backendRaw === 's4' || backendRaw === 'mega-s4' || backendRaw === 'megas4' || backendRaw === 'object';
-        return isDirectS3 ? 'head' : 'stream';
+        return (isDirectS3 || hasS3Creds) ? 'head' : 'stream';
       })(),
       multipartThresholdBytes:
         Math.max(

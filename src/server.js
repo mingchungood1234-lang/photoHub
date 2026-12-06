@@ -10,12 +10,15 @@
 const fs = require('fs');
 const http = require('http');
 const https = require('https');
+// {} means grab function
 const { createApp } = require('./app');
 const { getCapabilities: getProxyCapabilities } = require('./services/proxyService');
 const { logger } = require('./services/loggerService');
 
 // `require.main === module` is true ONLY when you run `node src/server.js` directly
 // (and false when another file like a test imports `./server` via `require`).
+
+//only true when u run "node src/server.js" to prevent accidently start the server
 if (require.main === module) {
   createApp()
     .then((app) => {

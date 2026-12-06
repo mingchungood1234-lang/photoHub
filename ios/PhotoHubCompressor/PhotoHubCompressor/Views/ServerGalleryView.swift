@@ -2992,6 +2992,8 @@ private struct ServerPhotoDetailView: View {
     @State private var previewImagesByHash: [String: UIImage] = [:]
     @State private var compressedDataByHash: [String: Data] = [:]
     @State private var player: AVPlayer?
+    @State private var playerStatusObservation: NSKeyValueObservation?
+    @State private var didRetryVideoWithProxy: Bool = false
     @State private var localVideoProxyURL: URL?
     @State private var isLoadingVideo: Bool = false
     @State private var videoUnavailableNote: String?
@@ -3513,6 +3515,9 @@ private struct ServerPhotoDetailView: View {
             await loadCurrentItemMediaAndNeighbors()
         }
         .onChange(of: currentIndex) { _ in
+            playerStatusObservation?.invalidate()
+            playerStatusObservation = nil
+            didRetryVideoWithProxy = false
             player?.pause()
             player = nil
             localVideoProxyURL = nil
@@ -3522,6 +3527,9 @@ private struct ServerPhotoDetailView: View {
         .onDisappear {
             prefetchTask?.cancel()
             prefetchTask = nil
+            playerStatusObservation?.invalidate()
+            playerStatusObservation = nil
+            didRetryVideoWithProxy = false
             player?.pause()
             player = nil
         }
@@ -3712,6 +3720,56 @@ private struct ServerPhotoDetailView: View {
         }
     }
 
+    @MainActor
+    private func startStreamingVideoProxy(forHash hash: String, forceProxy: Bool) {
+        playerStatusObservation?.invalidate()
+        playerStatusObservation = nil
+
+        let client = PhotoHubAPIClient(settings: settings)
+        let effectiveProxy = forceProxy || PhotoHubAPIClient.shouldUseProxyFallbackForMedia
+        guard let streamReq = try? client.mediaStreamRequest(
+            path: "/api/photo/\(hash)/video-proxy",
+            forceProxy: effectiveProxy
+        ) else {
+            videoUnavailableNote = "Could not build video stream URL."
+            return
+        }
+
+        let options: [String: Any]? = streamReq.headers.isEmpty
+            ? nil
+            : ["AVURLAssetHTTPHeaderFieldsKey": streamReq.headers]
+        let asset = AVURLAsset(url: streamReq.url, options: options)
+        let item = AVPlayerItem(asset: asset)
+
+        playerStatusObservation = item.observe(\.status, options: [.new]) { observedItem, _ in
+            let status = observedItem.status
+            Task { @MainActor in
+                guard currentPhoto.hash == hash else { return }
+                switch status {
+                case .readyToPlay:
+                    if !effectiveProxy {
+                        PhotoHubAPIClient.recordDirectS3Success()
+                    }
+                    videoUnavailableNote = nil
+                case .failed:
+                    if !effectiveProxy && !didRetryVideoWithProxy {
+                        didRetryVideoWithProxy = true
+                        PhotoHubAPIClient.recordDirectS3Failure()
+                        startStreamingVideoProxy(forHash: hash, forceProxy: true)
+                    } else {
+                        videoUnavailableNote = "No compressed video proxy on server yet. Tap Create Video Proxy below, or Share Original."
+                    }
+                default:
+                    break
+                }
+            }
+        }
+
+        let avPlayer = AVPlayer(playerItem: item)
+        player = avPlayer
+        avPlayer.play()
+    }
+
     private func prepareVideoProxyIfNeeded() async {
         if let nativePlayerItem = await PhotoLibraryService.loadNativeGalleryAVPlayerItem(forMasterHash: currentPhoto.hash) {
             let avPlayer = AVPlayer(playerItem: nativePlayerItem)
@@ -3730,20 +3788,10 @@ private struct ServerPhotoDetailView: View {
 
         guard !currentPhoto.needsProxy else { return }
 
-        isLoadingVideo = true
-        defer { isLoadingVideo = false }
-        let client = PhotoHubAPIClient(settings: settings)
-        do {
-            let tempVideo = try await client.downloadVideoProxyToTempFile(hash: currentPhoto.hash)
-            defer { cleanupTempShareURL(tempVideo) }
-            if let persistedURL = LocalProxyStore.shared.copyVideoProxy(from: tempVideo, forHash: currentPhoto.hash) {
-                localVideoProxyURL = persistedURL
-                let avPlayer = AVPlayer(url: persistedURL)
-                player = avPlayer
-                avPlayer.play()
-            }
-        } catch {
-            videoUnavailableNote = "No compressed video proxy on server yet. Tap Create Video Proxy below, or Share Original."
+        didRetryVideoWithProxy = false
+        let hash = currentPhoto.hash
+        await MainActor.run {
+            startStreamingVideoProxy(forHash: hash, forceProxy: false)
         }
     }
 

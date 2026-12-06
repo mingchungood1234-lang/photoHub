@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import Photos
+import UIKit
 
 private struct LocalPrefetchWorkItem: Sendable {
     let photo: ServerPhoto
@@ -762,8 +763,213 @@ struct RestoreConfirmPrompt: Identifiable {
     }
 }
 
+/// Background `URLSession` download transport dedicated to **Restore Original** so iOS continues
+/// downloading originals even when the user swipes to another app, while stripping `Authorization`
+/// headers on cross-host S3 redirects and moving completed temp files safely before iOS purges them.
+final class BackgroundRestoreDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    static let sessionIdentifier = "com.photohub.compressor.restore"
+    static let shared = BackgroundRestoreDownloader()
+
+    private struct ActiveDownloadContext {
+        let destinationDir: URL
+        let preferredFilename: String?
+        let fallbackFilename: String
+        var movedFileURL: URL?
+        var moveError: Error?
+        var continuation: CheckedContinuation<URL, Error>?
+    }
+
+    private let lock = NSLock()
+    private var activeTasks: [Int: ActiveDownloadContext] = [:]
+    private var backgroundCompletionHandler: (() -> Void)?
+
+    private lazy var session: URLSession = {
+        let config = URLSessionConfiguration.background(withIdentifier: Self.sessionIdentifier)
+        config.isDiscretionary = false
+        config.sessionSendsLaunchEvents = true
+        config.waitsForConnectivity = true
+        config.allowsCellularAccess = true
+        config.allowsExpensiveNetworkAccess = true
+        config.allowsConstrainedNetworkAccess = true
+        config.httpMaximumConnectionsPerHost = 6
+        config.timeoutIntervalForRequest = 300
+        config.timeoutIntervalForResource = 3600
+        return URLSession(configuration: config, delegate: self, delegateQueue: nil)
+    }()
+
+    private override init() {
+        super.init()
+    }
+
+    func handleEventsForBackgroundURLSession(
+        identifier: String,
+        completionHandler: @escaping () -> Void
+    ) {
+        guard identifier == Self.sessionIdentifier else {
+            completionHandler()
+            return
+        }
+        lock.lock()
+        backgroundCompletionHandler = completionHandler
+        lock.unlock()
+        _ = session
+    }
+
+    func downloadFile(
+        request: URLRequest,
+        destinationDir: URL,
+        preferredFilename: String?,
+        fallbackFilename: String
+    ) async throws -> URL {
+        try FileManager.default.createDirectory(at: destinationDir, withIntermediateDirectories: true)
+        let task = session.downloadTask(with: request)
+        let taskId = task.taskIdentifier
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                activeTasks[taskId] = ActiveDownloadContext(
+                    destinationDir: destinationDir,
+                    preferredFilename: preferredFilename,
+                    fallbackFilename: fallbackFilename,
+                    movedFileURL: nil,
+                    moveError: nil,
+                    continuation: continuation
+                )
+                lock.unlock()
+                task.resume()
+            }
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        TrustPinningHelper.evaluate(
+            challenge: challenge,
+            allowSelfSignedHTTPS: false,
+            pinnedHashes: AppSettings.buildPinnedCertHashes,
+            completionHandler: completionHandler
+        )
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        let origHost = response.url?.host?.lowercased()
+        let nextHost = request.url?.host?.lowercased()
+        if origHost != nextHost {
+            var sanitized = request
+            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "X-API-Key")
+            completionHandler(sanitized)
+            return
+        }
+        completionHandler(request)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        let taskId = downloadTask.taskIdentifier
+        lock.lock()
+        guard let ctx = activeTasks[taskId] else {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+
+        if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            let err = APIClientError.httpError(http.statusCode, "Download failed with HTTP \(http.statusCode)")
+            lock.lock()
+            activeTasks[taskId]?.moveError = err
+            lock.unlock()
+            return
+        }
+
+        let safeName: String = {
+            let preferred = (ctx.preferredFilename ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !preferred.isEmpty {
+                return URL(fileURLWithPath: preferred).lastPathComponent
+            }
+            return URL(fileURLWithPath: ctx.fallbackFilename).lastPathComponent
+        }()
+        let destURL = ctx.destinationDir.appendingPathComponent(safeName)
+        do {
+            try FileManager.default.createDirectory(at: ctx.destinationDir, withIntermediateDirectories: true)
+            try? FileManager.default.removeItem(at: destURL)
+            try FileManager.default.moveItem(at: location, to: destURL)
+            lock.lock()
+            activeTasks[taskId]?.movedFileURL = destURL
+            lock.unlock()
+        } catch {
+            lock.lock()
+            activeTasks[taskId]?.moveError = error
+            lock.unlock()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let taskId = task.taskIdentifier
+        lock.lock()
+        let ctx = activeTasks.removeValue(forKey: taskId)
+        lock.unlock()
+
+        guard let ctx, let continuation = ctx.continuation else { return }
+
+        if let error {
+            if let moved = ctx.movedFileURL {
+                try? FileManager.default.removeItem(at: moved)
+            }
+            continuation.resume(throwing: error)
+            return
+        }
+        if let moveError = ctx.moveError {
+            if let moved = ctx.movedFileURL {
+                try? FileManager.default.removeItem(at: moved)
+            }
+            continuation.resume(throwing: moveError)
+            return
+        }
+        if let http = task.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            if let moved = ctx.movedFileURL {
+                try? FileManager.default.removeItem(at: moved)
+            }
+            continuation.resume(throwing: APIClientError.httpError(http.statusCode, "Download failed with HTTP \(http.statusCode)"))
+            return
+        }
+        if let moved = ctx.movedFileURL {
+            continuation.resume(returning: moved)
+        } else {
+            continuation.resume(throwing: APIClientError.invalidResponse)
+        }
+    }
+
+    func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        lock.lock()
+        let handler = backgroundCompletionHandler
+        backgroundCompletionHandler = nil
+        lock.unlock()
+        guard let handler else { return }
+        DispatchQueue.main.async {
+            handler()
+        }
+    }
+}
+
 private enum RestorePipelineSlot: Sendable {
     case downloaded(photo: ServerPhoto, fileURL: URL, fileSize: Int64, cleanupDir: URL?)
+    case pausedPending(photo: ServerPhoto)
     case failed(photo: ServerPhoto)
     case lowStorage(photo: ServerPhoto)
 }
@@ -923,7 +1129,7 @@ private actor RestorePipelineBuffer {
                     batch.append(nextSlot)
                 }
             }
-        case .failed, .lowStorage:
+        case .failed, .lowStorage, .pausedPending:
             break
         }
 
@@ -958,6 +1164,75 @@ enum BatchRestoreRunner {
         let cancelled: Bool
         let deletedProxyCount: Int
         let message: String
+        let skippedAlreadyOnPhone: Int
+        let pausedPending: Int
+
+        init(
+            succeeded: Int,
+            failed: Int,
+            cancelled: Bool,
+            deletedProxyCount: Int,
+            message: String,
+            skippedAlreadyOnPhone: Int = 0,
+            pausedPending: Int = 0
+        ) {
+            self.succeeded = succeeded
+            self.failed = failed
+            self.cancelled = cancelled
+            self.deletedProxyCount = deletedProxyCount
+            self.message = message
+            self.skippedAlreadyOnPhone = skippedAlreadyOnPhone
+            self.pausedPending = pausedPending
+        }
+    }
+
+    private final class RestoreBgTaskHolder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var taskId: UIBackgroundTaskIdentifier = .invalid
+        private var expired = false
+
+        var didExpire: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return expired
+        }
+
+        @MainActor
+        func begin() {
+            end()
+            let id = UIApplication.shared.beginBackgroundTask(withName: "PhotoHubRestore") { [weak self] in
+                Task { @MainActor in
+                    self?.markExpiredAndEnd()
+                }
+            }
+            lock.lock()
+            taskId = id
+            expired = false
+            lock.unlock()
+        }
+
+        @MainActor
+        private func markExpiredAndEnd() {
+            lock.lock()
+            expired = true
+            let id = taskId
+            taskId = .invalid
+            lock.unlock()
+            if id != .invalid {
+                UIApplication.shared.endBackgroundTask(id)
+            }
+        }
+
+        @MainActor
+        func end() {
+            lock.lock()
+            let id = taskId
+            taskId = .invalid
+            lock.unlock()
+            if id != .invalid {
+                UIApplication.shared.endBackgroundTask(id)
+            }
+        }
     }
 
     static func run(
@@ -973,7 +1248,17 @@ enum BatchRestoreRunner {
             _ updatedPhoto: ServerPhoto?
         ) -> Void
     ) async -> Summary {
-        await MainActor.run { BackgroundBackupManager.shared.beginRestorePause() }
+        let bgTaskHolder = RestoreBgTaskHolder()
+        await MainActor.run {
+            BackgroundBackupManager.shared.beginRestorePause()
+            bgTaskHolder.begin()
+        }
+        defer {
+            Task { @MainActor in
+                bgTaskHolder.end()
+            }
+        }
+
         // Insert restored originals chronologically (oldest first, newest LAST) so Apple Photos
         // "Recents" and share sheets show the newest photo first — matching the native Library tab.
         let orderedTargets = PhotoChronologicalOrder.sortServerPhotosOldestFirst(targets)
@@ -989,6 +1274,8 @@ enum BatchRestoreRunner {
         _ = await warmTask
 
         var succeeded = 0
+        var skippedAlreadyOnPhone = 0
+        var pausedPending = 0
         var failed = 0
         var completed = 0
         var hitLowStorage = false
@@ -997,7 +1284,7 @@ enum BatchRestoreRunner {
         var downloadTargets: [ServerPhoto] = []
         downloadTargets.reserveCapacity(orderedTargets.count)
 
-        // Fast-path: instantly link any originals already sitting in Apple Photos (0 downloads, 0 Photos writes)
+        // Smart Delta Restore: skip any non-proxy original already present in Apple Photos (0 downloads, 0 duplicates)
         for photo in orderedTargets {
             if Task.isCancelled { break }
             if let existingId = PhotoLibraryService.findExistingLiveOriginalAssetId(
@@ -1005,11 +1292,12 @@ enum BatchRestoreRunner {
                 precomputedOriginalMap: existingOriginalMap
             ) {
                 LocalProxyTracker.shared.markRestoredOriginal(assetId: existingId, masterHash: photo.hash)
+                skippedAlreadyOnPhone += 1
                 succeeded += 1
                 completed += 1
                 succeededMasterHashes.append(photo.hash)
                 pendingProtectHashes.append(photo.hash)
-                await onProgress(completed, totalCount, photo.originalName, nil)
+                await onProgress(completed, totalCount, "\(photo.originalName) · Already on phone (skipped)", nil)
             } else {
                 downloadTargets.append(photo)
             }
@@ -1084,6 +1372,11 @@ enum BatchRestoreRunner {
                         producerTask.cancel()
                         completed += 1
                         await onProgress(completed, totalCount, photo.originalName, nil)
+                        continue
+                    case .pausedPending(let photo):
+                        pausedPending += 1
+                        completed += 1
+                        await onProgress(completed, totalCount, "\(photo.originalName) · Paused (pending)", nil)
                         continue
                     case .failed(let photo):
                         failed += 1
@@ -1211,26 +1504,47 @@ enum BatchRestoreRunner {
             }
         }
 
+        let newlyRestored = max(0, succeeded - skippedAlreadyOnPhone)
+        let skippedNote = skippedAlreadyOnPhone > 0 ? " · \(skippedAlreadyOnPhone) already on phone (skipped)" : ""
+        let pausedNote = pausedPending > 0 ? " · \(pausedPending) pending (tap Restore to resume)" : ""
         let message: String
         if hitLowStorage {
-            message = "Stopped: low phone storage (restored \(succeeded)\(proxyNote))."
+            message = "Stopped: low phone storage (restored \(newlyRestored)\(skippedNote)\(proxyNote))."
         } else if cancelled {
-            message = "Stopped · Restored \(succeeded)\(proxyNote)."
+            message = "Stopped · Restored \(newlyRestored)\(skippedNote)\(pausedNote)\(proxyNote)."
+        } else if pausedPending > 0 {
+            message = "Paused · Restored \(newlyRestored)\(skippedNote)\(pausedNote)\(proxyNote)."
         } else if failed > 0 && succeeded == 0 {
             message = "Restore failed (\(failed))."
         } else if failed > 0 {
-            message = "Restored \(succeeded)\(proxyNote) · \(failed) failed."
+            message = "Restored \(newlyRestored)\(skippedNote)\(proxyNote) · \(failed) failed."
+        } else if newlyRestored == 0 && skippedAlreadyOnPhone > 0 {
+            message = "All \(skippedAlreadyOnPhone) already on phone (skipped)\(proxyNote)."
         } else {
-            message = "Restored \(succeeded)\(proxyNote)."
+            message = "Restored \(newlyRestored)\(skippedNote)\(proxyNote)."
         }
-        await MainActor.run { BackgroundBackupManager.shared.endRestorePause() }
+        await MainActor.run {
+            BackgroundBackupManager.shared.endRestorePause()
+            bgTaskHolder.end()
+        }
         return Summary(
             succeeded: succeeded,
             failed: failed,
             cancelled: cancelled || hitLowStorage,
             deletedProxyCount: deletedProxyCount,
-            message: message
+            message: message,
+            skippedAlreadyOnPhone: skippedAlreadyOnPhone,
+            pausedPending: pausedPending
         )
+    }
+
+    private static func isBackgroundInterruptionError(_ error: Error) -> Bool {
+        if let urlErr = error as? URLError {
+            return urlErr.code == .cancelled || urlErr.code == .networkConnectionLost
+        }
+        let nsErr = error as NSError
+        return nsErr.domain == NSURLErrorDomain
+            && (nsErr.code == NSURLErrorCancelled || nsErr.code == NSURLErrorNetworkConnectionLost)
     }
 
     private static func downloadForBatch(
@@ -1247,24 +1561,56 @@ enum BatchRestoreRunner {
             return .downloaded(photo: photo, fileURL: cached, fileSize: sz, cleanupDir: nil)
         }
 
-        // Stream directly to a disposable temp folder (bypasses 400 MB LRU cache pruning & APFS extra copy).
-        // When 6 batch workers run concurrently, single-stream keeps server disk reads sequential for photos;
-        // parallel HTTP Ranges activate automatically for large >= 24 MB videos!
+        // Route downloads through BackgroundRestoreDownloader (`com.photohub.compressor.restore`)
+        // so iOS keeps downloading even when the user swipes to another app, with automatic
+        // direct-S3 -> ?proxy=1 hybrid fallback.
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("photohub_restore_\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let fallbackName = photo.isVideo
+            ? "video_\(String(photo.hash.prefix(8))).mp4"
+            : "photo_\(String(photo.hash.prefix(8))).jpg"
+
+        let useProxyFirst = PhotoHubAPIClient.shouldUseProxyFallbackForMedia
         do {
-            let fileURL = try await client.downloadMasterToDirectory(
-                hash: photo.hash,
+            let req = try client.makeMasterDownloadRequest(hash: photo.hash, forceProxy: useProxyFirst)
+            let fileURL = try await BackgroundRestoreDownloader.shared.downloadFile(
+                request: req,
                 destinationDir: tempDir,
                 preferredFilename: photo.originalName,
-                expectedSizeBytes: expectedSize,
-                isVideo: photo.isVideo,
-                allowParallelRanges: photo.size >= 24 * 1024 * 1024
+                fallbackFilename: fallbackName
             )
+            if !useProxyFirst {
+                PhotoHubAPIClient.recordDirectS3Success()
+            }
             let sz = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map { Int64($0) } ?? photo.size
             return .downloaded(photo: photo, fileURL: fileURL, fileSize: sz, cleanupDir: tempDir)
         } catch {
+            // If direct S3 failed with a retryable error, retry once via VPS ?proxy=1
+            if !useProxyFirst && !Task.isCancelled && PhotoHubAPIClient.shouldRetryWithProxyFallback(for: error) {
+                PhotoHubAPIClient.recordDirectS3Failure()
+                do {
+                    let proxyReq = try client.makeMasterDownloadRequest(hash: photo.hash, forceProxy: true)
+                    let fileURL = try await BackgroundRestoreDownloader.shared.downloadFile(
+                        request: proxyReq,
+                        destinationDir: tempDir,
+                        preferredFilename: photo.originalName,
+                        fallbackFilename: fallbackName
+                    )
+                    let sz = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map { Int64($0) } ?? photo.size
+                    return .downloaded(photo: photo, fileURL: fileURL, fileSize: sz, cleanupDir: tempDir)
+                } catch let retryErr {
+                    try? FileManager.default.removeItem(at: tempDir)
+                    if !Task.isCancelled && isBackgroundInterruptionError(retryErr) {
+                        return .pausedPending(photo: photo)
+                    }
+                    return .failed(photo: photo)
+                }
+            }
+
             try? FileManager.default.removeItem(at: tempDir)
+            if !Task.isCancelled && isBackgroundInterruptionError(error) {
+                return .pausedPending(photo: photo)
+            }
             return .failed(photo: photo)
         }
     }

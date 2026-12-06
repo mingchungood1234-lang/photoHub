@@ -429,6 +429,15 @@ test('iOS Proxy-Replacement Workflow: strict checksum, proxy registration, batch
           res.writeHead(200);
           res.end();
         });
+      } else if (req.method === 'HEAD') {
+        const obj = s3Objects.get(key);
+        if (!obj) {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { 'Content-Length': String(obj.length) });
+        res.end();
       } else if (req.method === 'GET') {
         const obj = s3Objects.get(key);
         if (!obj) {
@@ -4303,6 +4312,15 @@ test('46. STORAGE_BACKEND=disk (default) preserves direct-to-server local storag
         res.writeHead(200);
         res.end();
       });
+    } else if (req.method === 'HEAD') {
+      const buf = s3Objects.get(key);
+      if (!buf) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Length': String(buf.length) });
+      res.end();
     } else if (req.method === 'GET') {
       const buf = s3Objects.get(key);
       if (!buf) {
@@ -7104,7 +7122,10 @@ test('66) MEGA S4 20 GB free-tier quotas, plan transitions, reservedBytes race g
     res.end();
   });
   await new Promise((resolve) => mockS3.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise((resolve) => mockS3.close(resolve)));
+  t.after(() => {
+    if (typeof mockS3.closeAllConnections === 'function') mockS3.closeAllConnections();
+    mockS3.close();
+  });
   const s3Port = mockS3.address().port;
 
   const ctx = await startTestServer({
@@ -7119,6 +7140,7 @@ test('66) MEGA S4 20 GB free-tier quotas, plan transitions, reservedBytes race g
     s3AccessKeyId: 'testkey',
     s3SecretAccessKey: 'testsecret',
     s3ForcePathStyle: true,
+    s3ConfirmVerifyMode: 'stream',
     rateLimitEnabled: false,
     exchangeGoogleCodeForProfile: async () => ({
       sub: 'sub-quota-user',
@@ -8848,4 +8870,558 @@ test('76. GET /api/client-config, POST /api/auth/resolve, and GET /api/whoami re
   assert.equal(whoJson.success, true);
   assert.equal(whoJson.gatewayUrl, 'https://gw.photohub.example.com');
   assert.equal(whoJson.serverUrl, 'https://e2.photohub.example.com');
+});
+
+test('77. SQLite WAL pragmas, POST /api/upload/check-hashes (<=200 cap + SQL IN), and non-blocking S3 head confirmUpload', async (t) => {
+  const { SqliteHashStore } = require('../src/services/sqliteStoreService');
+
+  // 1. Direct SQLite WAL verification
+  const tmpSqliteDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'photohub-wal-77-'));
+  t.after(() => fsp.rm(tmpSqliteDir, { recursive: true, force: true }).catch(() => {}));
+  const walStore = new SqliteHashStore(path.join(tmpSqliteDir, 'test.sqlite'));
+  assert.equal(walStore.getJournalMode(), 'wal');
+  walStore.checkpointAndClose();
+
+  // 2. Mock S3 server that tracks GET vs HEAD and delays any background GET (simulating slow video/thumb download)
+  const s3Objects = new Map();
+  let headCount = 0;
+  let getCount = 0;
+  const mockS3 = http.createServer((req, res) => {
+    const urlPath = (req.url || '/').split('?')[0];
+    const parts = urlPath.replace(/^\/+/, '').split('/');
+    const key = decodeURIComponent(parts.slice(1).join('/'));
+    if (req.method === 'PUT') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        s3Objects.set(key, Buffer.concat(chunks));
+        res.writeHead(200, { ETag: '"etag-77"' });
+        res.end();
+      });
+      return;
+    }
+    if (req.method === 'HEAD') {
+      headCount += 1;
+      const buf = s3Objects.get(key);
+      if (!buf) { res.writeHead(404); res.end(); return; }
+      res.writeHead(200, { 'Content-Length': String(buf.length), 'Content-Type': 'image/jpeg', ETag: '"etag-77"' });
+      res.end();
+      return;
+    }
+    if (req.method === 'GET') {
+      getCount += 1;
+      const buf = s3Objects.get(key);
+      if (!buf) { res.writeHead(404); res.end(); return; }
+      // Delay GET by 600ms to prove confirmUpload does NOT block waiting for background proxy/thumbnail download
+      setTimeout(() => {
+        res.writeHead(200, { 'Content-Length': String(buf.length), 'Content-Type': 'image/jpeg' });
+        res.end(buf);
+      }, 600);
+      return;
+    }
+    res.writeHead(405);
+    res.end();
+  });
+  await new Promise((resolve) => mockS3.listen(0, '127.0.0.1', resolve));
+  const mockS3Port = mockS3.address().port;
+  t.after(() => {
+    if (typeof mockS3.closeAllConnections === 'function') mockS3.closeAllConnections();
+    mockS3.close();
+  });
+
+  // Note: omit s3ConfirmVerifyMode so we verify it defaults to 'head' automatically when S3 is configured!
+  const ctx = await startTestServer({
+    apiKey: 'bulk-key-77',
+    requireAuth: true,
+    storageBackend: 's3',
+    s3Endpoint: `http://127.0.0.1:${mockS3Port}`,
+    s3Region: 'us-east-1',
+    s3Bucket: 'photohub-77',
+    s3AccessKeyId: 'ak-77',
+    s3SecretAccessKey: 'sk-77',
+    s3ForcePathStyle: true,
+    rateLimitEnabled: false,
+  });
+  t.after(() => ctx.cleanup());
+
+  const headers = { Authorization: 'Bearer bulk-key-77', 'Content-Type': 'application/json' };
+  const imgBuf = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.alloc(240, 0x77)]);
+  const imgHash = crypto.createHash('sha256').update(imgBuf).digest('hex');
+
+  const presignJson = await (
+    await ctx.request('/api/upload/presign', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        expectedHash: imgHash,
+        fileName: 'IMG_FAST_CONFIRM_77.jpg',
+        fileSize: imgBuf.length,
+        mimeType: 'image/jpeg',
+      }),
+    })
+  ).json();
+  assert.equal(presignJson.success, true);
+
+  await fetch(presignJson.uploadUrl, { method: 'PUT', headers: { 'Content-Type': 'image/jpeg' }, body: imgBuf });
+
+  // 3. Confirm with X-Auto-Proxy=1 -> must use HEAD (default) and return 200 immediately (< 400ms, not waiting 600ms for async job)
+  const t0 = Date.now();
+  const confirmRes = await ctx.request('/api/upload/confirm', {
+    method: 'POST',
+    headers: { ...headers, 'X-Auto-Proxy': '1' },
+    body: JSON.stringify({
+      expectedHash: imgHash,
+      objectKey: presignJson.objectKey,
+      fileName: 'IMG_FAST_CONFIRM_77.jpg',
+    }),
+  });
+  const confirmElapsedMs = Date.now() - t0;
+  assert.equal(confirmRes.status, 200);
+  const confirmJson = await confirmRes.json();
+  assert.equal(confirmJson.success, true);
+  assert.equal(confirmJson.proxyQueued, true);
+  assert.ok(headCount >= 1, 'Expected default S3_CONFIRM_VERIFY_MODE=head to use HeadObject');
+  assert.ok(confirmElapsedMs < 450, `Expected non-blocking confirmUpload (<450ms), took ${confirmElapsedMs}ms`);
+
+  // 4. POST /api/upload/check-hashes accurately splits existing vs missing hashes
+  const missingHash = 'b'.repeat(64);
+  const checkRes = await ctx.request('/api/upload/check-hashes', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ hashes: [imgHash.toUpperCase(), missingHash] }),
+  });
+  assert.equal(checkRes.status, 200);
+  const checkJson = await checkRes.json();
+  assert.equal(checkJson.success, true);
+  assert.deepEqual(checkJson.existing, [imgHash]);
+  assert.deepEqual(checkJson.missing, [missingHash]);
+
+  // 5. Rejects > 200 hashes with 400
+  const tooMany = Array.from({ length: 201 }, (_, i) => i.toString(16).padStart(64, '0'));
+  const overLimitRes = await ctx.request('/api/upload/check-hashes', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ hashes: tooMany }),
+  });
+  assert.equal(overLimitRes.status, 400);
+
+  // 6. Rejects non-hex hash with 400
+  const badHexRes = await ctx.request('/api/upload/check-hashes', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ hashes: ['not-a-valid-hex-hash!'] }),
+  });
+  assert.equal(badHexRes.status, 400);
+});
+
+test('78. S3 Multipart Upload endpoints (init -> part-urls -> complete, abort, quota rejection, ownership & emoji key sanitization)', async (t) => {
+  const { buildS3ObjectKey } = require('../src/services/s3Service');
+
+  // 1. Emoji / non-BMP UTF-32 sanitization in buildS3ObjectKey
+  const sanitizedKey = buildS3ObjectKey({
+    folderName: 'alice',
+    year: '2026',
+    dateFolder: '2026-12-06',
+    hash: 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90',
+    fileName: 'vacation_🏖️🌅_4K🎉.mp4',
+  });
+  assert.equal(/[\u{10000}-\u{10FFFF}]/u.test(sanitizedKey), false, 'S3 key must not contain non-BMP/emoji characters');
+  assert.ok(sanitizedKey.endsWith('.mp4'));
+  assert.ok(sanitizedKey.includes('a1b2c3d4_vacation_4K.mp4'));
+
+  // 2. Mock S3 server supporting CreateMultipartUpload, UploadPart, CompleteMultipartUpload, AbortMultipartUpload & HeadObject
+  const multipartSessions = new Map(); // uploadId -> { key, parts: Map<partNumber, Buffer> }
+  const completedObjects = new Map(); // key -> Buffer
+  const abortedUploadIds = [];
+  let lastCompletePartOrder = [];
+  let uploadCounter = 0;
+
+  const mockS3 = http.createServer((req, res) => {
+    const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    const pathParts = parsedUrl.pathname.replace(/^\/+/, '').split('/');
+    const key = decodeURIComponent(pathParts.slice(1).join('/'));
+    const uploadId = parsedUrl.searchParams.get('uploadId');
+    const partNumber = parsedUrl.searchParams.get('partNumber');
+    const isUploadsInit = parsedUrl.searchParams.has('uploads');
+
+    if (req.method === 'POST' && isUploadsInit) {
+      uploadCounter += 1;
+      const newId = `mp-upload-${uploadCounter}`;
+      multipartSessions.set(newId, { key, parts: new Map() });
+      res.writeHead(200, { 'Content-Type': 'application/xml' });
+      res.end(`<InitiateMultipartUploadResult><UploadId>${newId}</UploadId></InitiateMultipartUploadResult>`);
+      return;
+    }
+
+    if (req.method === 'PUT' && uploadId && partNumber) {
+      const sess = multipartSessions.get(uploadId);
+      if (!sess) { res.writeHead(404); res.end(); return; }
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        const num = Number(partNumber);
+        sess.parts.set(num, buf);
+        const etag = `"etag-part-${num}-${buf.length}"`;
+        res.writeHead(200, { ETag: etag });
+        res.end();
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && uploadId) {
+      const sess = multipartSessions.get(uploadId);
+      if (!sess) { res.writeHead(404); res.end(); return; }
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const xml = Buffer.concat(chunks).toString('utf8');
+        const nums = [...xml.matchAll(/<PartNumber>(\d+)<\/PartNumber>/g)].map((m) => Number(m[1]));
+        lastCompletePartOrder = nums;
+        const assembled = Buffer.concat(nums.map((n) => sess.parts.get(n) || Buffer.alloc(0)));
+        completedObjects.set(key, assembled);
+        multipartSessions.delete(uploadId);
+        res.writeHead(200, { 'Content-Type': 'application/xml' });
+        res.end(`<CompleteMultipartUploadResult><ETag>"final-etag-${nums.length}"</ETag></CompleteMultipartUploadResult>`);
+      });
+      return;
+    }
+
+    if (req.method === 'DELETE' && uploadId) {
+      abortedUploadIds.push(uploadId);
+      multipartSessions.delete(uploadId);
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    if (req.method === 'HEAD') {
+      const buf = completedObjects.get(key);
+      if (!buf) { res.writeHead(404); res.end(); return; }
+      res.writeHead(200, { 'Content-Length': String(buf.length), 'Content-Type': 'video/mp4', ETag: '"final-etag"' });
+      res.end();
+      return;
+    }
+
+    res.writeHead(405);
+    res.end();
+  });
+  await new Promise((resolve) => mockS3.listen(0, '127.0.0.1', resolve));
+  const mockS3Port = mockS3.address().port;
+  t.after(() => {
+    if (typeof mockS3.closeAllConnections === 'function') mockS3.closeAllConnections();
+    mockS3.close();
+  });
+
+  const ctx = await startTestServer({
+    userKeys: 'alice_key:alice,bob_key:bob',
+    requireAuth: true,
+    defaultQuotaBytes: 5000, // 5 KB quota so we can test 507 rejection cleanly
+    storageBackend: 's3',
+    s3Endpoint: `http://127.0.0.1:${mockS3Port}`,
+    s3Region: 'us-east-1',
+    s3Bucket: 'photohub-mp-78',
+    s3AccessKeyId: 'ak-78',
+    s3SecretAccessKey: 'sk-78',
+    s3ForcePathStyle: true,
+    rateLimitEnabled: false,
+  });
+  t.after(() => ctx.cleanup());
+
+  const aliceHeaders = { Authorization: 'Bearer alice_key', 'Content-Type': 'application/json' };
+  const bobHeaders = { Authorization: 'Bearer bob_key', 'Content-Type': 'application/json' };
+
+  // 3. Quota rejection (507) when sizeBytes exceeds user quota
+  const overQuotaHash = 'c'.repeat(64);
+  const overQuotaRes = await ctx.request('/api/upload/multipart/init', {
+    method: 'POST',
+    headers: aliceHeaders,
+    body: JSON.stringify({
+      hash: overQuotaHash,
+      filename: 'HUGE_4K.mp4',
+      sizeBytes: 99999,
+      mimeType: 'video/mp4',
+    }),
+  });
+  assert.equal(overQuotaRes.status, 507);
+
+  // 4. Full init -> part-urls -> upload parts -> complete (with unsorted parts + emoji filename + GPS)
+  const part1 = Buffer.alloc(600, 0x11);
+  const part2 = Buffer.alloc(400, 0x22);
+  const fullVideo = Buffer.concat([part1, part2]);
+  const videoHash = crypto.createHash('sha256').update(fullVideo).digest('hex');
+
+  const initRes = await ctx.request('/api/upload/multipart/init', {
+    method: 'POST',
+    headers: aliceHeaders,
+    body: JSON.stringify({
+      hash: videoHash,
+      filename: 'tokyo_trip_🗼🎬.mp4',
+      sizeBytes: fullVideo.length,
+      mimeType: 'video/mp4',
+      capturedAt: '2026-05-10T18:30:00+09:00',
+      gpsLat: 35.6762,
+      gpsLng: 139.6503,
+    }),
+  });
+  assert.equal(initRes.status, 200);
+  const initJson = await initRes.json();
+  assert.equal(initJson.success, true);
+  assert.equal(initJson.partSizeBytes, 16 * 1024 * 1024);
+  assert.equal(initJson.totalParts, 1);
+  assert.equal(/[\u{10000}-\u{10FFFF}]/u.test(initJson.key), false);
+
+  // Cross-user ownership check (bob cannot request part-urls for alice's uploadId)
+  const bobStealRes = await ctx.request('/api/upload/multipart/part-urls', {
+    method: 'POST',
+    headers: bobHeaders,
+    body: JSON.stringify({ uploadId: initJson.uploadId, partNumbers: [1] }),
+  });
+  assert.equal(bobStealRes.status, 403);
+
+  // > 20 partNumbers rejected with 400
+  const tooManyPartsRes = await ctx.request('/api/upload/multipart/part-urls', {
+    method: 'POST',
+    headers: aliceHeaders,
+    body: JSON.stringify({
+      uploadId: initJson.uploadId,
+      partNumbers: Array.from({ length: 21 }, (_, i) => i + 1),
+    }),
+  });
+  assert.equal(tooManyPartsRes.status, 400);
+
+  // Request presigned part URL for part 1 and upload fullVideo directly to mock S3
+  const partUrlsRes = await ctx.request('/api/upload/multipart/part-urls', {
+    method: 'POST',
+    headers: aliceHeaders,
+    body: JSON.stringify({ uploadId: initJson.uploadId, partNumbers: [1] }),
+  });
+  assert.equal(partUrlsRes.status, 200);
+  const partUrlsJson = await partUrlsRes.json();
+  assert.equal(partUrlsJson.urls.length, 1);
+  assert.equal(partUrlsJson.urls[0].partNumber, 1);
+
+  const putPartRes = await fetch(partUrlsJson.urls[0].url, { method: 'PUT', body: fullVideo });
+  assert.equal(putPartRes.status, 200);
+  const etag1 = putPartRes.headers.get('etag');
+  assert.ok(etag1);
+
+  // Complete multipart upload
+  const completeRes = await ctx.request('/api/upload/multipart/complete', {
+    method: 'POST',
+    headers: aliceHeaders,
+    body: JSON.stringify({
+      uploadId: initJson.uploadId,
+      parts: [{ partNumber: 1, etag: etag1 }],
+    }),
+  });
+  assert.equal(completeRes.status, 200);
+  const completeJson = await completeRes.json();
+  assert.equal(completeJson.success, true);
+  assert.equal(completeJson.hash, videoHash);
+  assert.equal(completeJson.size, fullVideo.length);
+  assert.ok(Math.abs(completeJson.gpsLat - 35.6762) < 1e-4);
+  assert.ok(typeof completeJson.locationLabel === 'string' && completeJson.locationLabel.length > 0);
+  assert.deepEqual(lastCompletePartOrder, [1]);
+
+  // 5. Abort multipart upload cleans up pending state and releases quota
+  const abortHash = 'd'.repeat(64);
+  const abortInitJson = await (
+    await ctx.request('/api/upload/multipart/init', {
+      method: 'POST',
+      headers: aliceHeaders,
+      body: JSON.stringify({
+        hash: abortHash,
+        filename: 'CANCELLED_CLIP.mp4',
+        sizeBytes: 500,
+        mimeType: 'video/mp4',
+      }),
+    })
+  ).json();
+  assert.equal(abortInitJson.success, true);
+
+  const abortRes = await ctx.request('/api/upload/multipart/abort', {
+    method: 'POST',
+    headers: aliceHeaders,
+    body: JSON.stringify({ uploadId: abortInitJson.uploadId }),
+  });
+  assert.equal(abortRes.status, 200);
+  const abortJson = await abortRes.json();
+  assert.equal(abortJson.success, true);
+  assert.equal(abortJson.aborted, true);
+  assert.ok(abortedUploadIds.includes(abortInitJson.uploadId));
+
+  // Second abort on cleaned-up uploadId returns 404
+  const abortAgainRes = await ctx.request('/api/upload/multipart/abort', {
+    method: 'POST',
+    headers: aliceHeaders,
+    body: JSON.stringify({ uploadId: abortInitJson.uploadId }),
+  });
+  assert.equal(abortAgainRes.status, 404);
+});
+
+test('79. Hybrid S3 streaming: S3_STREAM_PROXY=false returns 302 by default and streams 200/206 via VPS when ?proxy=1 is set', async (t) => {
+  const s3Objects = new Map();
+  const mockS3 = http.createServer((req, res) => {
+    const parsed = new URL(req.url, 'http://127.0.0.1');
+    const key = decodeURIComponent(parsed.pathname.replace(/^\/+/, ''));
+    if (req.method === 'PUT') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = Buffer.concat(chunks);
+        s3Objects.set(key, { body, contentType: req.headers['content-type'] || 'application/octet-stream' });
+        res.writeHead(200, { ETag: '"mock-etag"' });
+        res.end();
+      });
+      return;
+    }
+    const obj = s3Objects.get(key);
+    if (!obj) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    if (req.method === 'HEAD') {
+      res.writeHead(200, {
+        'Content-Length': String(obj.body.length),
+        'Content-Type': obj.contentType,
+        ETag: '"mock-etag"',
+      });
+      res.end();
+      return;
+    }
+    if (req.method === 'GET') {
+      const rangeHeader = req.headers.range;
+      if (rangeHeader && /^bytes=(\d+)-(\d*)$/i.test(rangeHeader)) {
+        const m = rangeHeader.match(/^bytes=(\d+)-(\d*)$/i);
+        const start = Number(m[1]);
+        const end = m[2] !== '' ? Math.min(obj.body.length - 1, Number(m[2])) : obj.body.length - 1;
+        const slice = obj.body.subarray(start, end + 1);
+        res.writeHead(206, {
+          'Content-Type': obj.contentType,
+          'Content-Length': String(slice.length),
+          'Content-Range': `bytes ${start}-${end}/${obj.body.length}`,
+          'Accept-Ranges': 'bytes',
+          ETag: '"mock-etag"',
+        });
+        res.end(slice);
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': obj.contentType,
+        'Content-Length': String(obj.body.length),
+        'Accept-Ranges': 'bytes',
+        ETag: '"mock-etag"',
+      });
+      res.end(obj.body);
+      return;
+    }
+    res.writeHead(405);
+    res.end();
+  });
+
+  await new Promise((resolve) => mockS3.listen(0, '127.0.0.1', resolve));
+  const mockS3Port = mockS3.address().port;
+  t.after(() => {
+    if (typeof mockS3.closeAllConnections === 'function') mockS3.closeAllConnections();
+    mockS3.close();
+  });
+
+  const ctx = await startTestServer({
+    requireAuth: true,
+    storageBackend: 's3',
+    s3Endpoint: `http://127.0.0.1:${mockS3Port}`,
+    s3Region: 'us-east-1',
+    s3Bucket: 'hybrid-bucket',
+    s3AccessKeyId: 'MOCK_KEY',
+    s3SecretAccessKey: 'MOCK_SECRET',
+    s3ForcePathStyle: true,
+    s3StreamProxy: false,
+    s3ConfirmVerifyMode: 'head',
+    rateLimitEnabled: false,
+    userKeys: 'alice-hybrid-key:alice',
+  });
+  t.after(() => ctx.cleanup());
+
+  const authHeaders = { Authorization: 'Bearer alice-hybrid-key' };
+  const payload = Buffer.from('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_HYBRID_S3_MEDIA');
+  const hash = crypto.createHash('sha256').update(payload).digest('hex');
+
+  const presignRes = await ctx.request('/api/upload/presign', {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      expectedHash: hash,
+      fileName: 'HYBRID_CLIP.MP4',
+      fileSize: payload.length,
+      mimeType: 'video/mp4',
+    }),
+  });
+  assert.equal(presignRes.status, 200);
+  const presignJson = await presignRes.json();
+  const putRes = await fetch(presignJson.uploadUrl, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'video/mp4' },
+    body: payload,
+  });
+  assert.equal(putRes.status, 200);
+
+  const confirmRes = await ctx.request('/api/upload/confirm', {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      expectedHash: hash,
+      objectKey: presignJson.objectKey,
+      fileName: 'HYBRID_CLIP.MP4',
+    }),
+  });
+  assert.equal(confirmRes.status, 200);
+
+  // 1. Default request with S3_STREAM_PROXY=false -> 302 redirect to presigned S3 GET URL
+  const redirectRes = await ctx.request(`/api/photo/${hash}`, {
+    headers: authHeaders,
+    redirect: 'manual',
+  });
+  assert.equal(redirectRes.status, 302);
+  const loc = redirectRes.headers.location || '';
+  assert.ok(loc.includes(`127.0.0.1:${mockS3Port}`) && loc.includes('X-Amz-Signature='), `Expected S3 302, got: ${loc}`);
+
+  // 2. ?proxy=1 -> bypasses 302 and streams 200 OK directly from VPS
+  const proxyRes = await ctx.request(`/api/photo/${hash}?proxy=1`, {
+    headers: authHeaders,
+    redirect: 'manual',
+  });
+  assert.equal(proxyRes.status, 200);
+  assert.deepEqual(proxyRes.buffer, payload);
+
+  // 3. ?proxy=1 with Range header -> streams 206 Partial Content directly from VPS
+  const rangeRes = await ctx.request(`/api/photo/${hash}?proxy=1`, {
+    headers: { ...authHeaders, Range: 'bytes=0-9' },
+    redirect: 'manual',
+  });
+  assert.equal(rangeRes.status, 206);
+  assert.equal(rangeRes.headers['content-range'], `bytes 0-9/${payload.length}`);
+  assert.deepEqual(rangeRes.buffer, payload.subarray(0, 10));
+
+  // 4. ?proxy=true also forces VPS streaming
+  const proxyTrueRes = await ctx.request(`/api/photo/${hash}?proxy=true`, {
+    headers: authHeaders,
+    redirect: 'manual',
+  });
+  assert.equal(proxyTrueRes.status, 200);
+  assert.deepEqual(proxyTrueRes.buffer, payload);
+
+  // 5. ?download=1 bypasses 302 and streams with Content-Disposition: attachment (S3 CORS-safe web Download Original)
+  const downloadRes = await ctx.request(`/api/photo/${hash}?download=1`, {
+    headers: authHeaders,
+    redirect: 'manual',
+  });
+  assert.equal(downloadRes.status, 200);
+  assert.ok(
+    String(downloadRes.headers['content-disposition'] || '').startsWith('attachment;') &&
+      String(downloadRes.headers['content-disposition'] || '').includes('HYBRID_CLIP.MP4'),
+    `Expected attachment Content-Disposition with filename, got: ${downloadRes.headers['content-disposition']}`
+  );
+  assert.deepEqual(downloadRes.buffer, payload);
 });

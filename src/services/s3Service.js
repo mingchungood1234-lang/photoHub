@@ -68,16 +68,29 @@ function normalizeS3Prefix(rawPrefix) {
     .replace(/^\/+|\/+$/g, '');
 }
 
+function stripNonBmpChars(str) {
+  return String(str || '')
+    .replace(/[\u{10000}-\u{10FFFF}]/gu, '')
+    .replace(/[\u200D\uFE0E\uFE0F]/g, '');
+}
+
 function buildS3ObjectKey({ folderName = null, year, dateFolder, hash, fileName, prefix = '' }) {
   const parts = [];
-  const cleanPrefix = normalizeS3Prefix(prefix);
+  const cleanPrefix = normalizeS3Prefix(stripNonBmpChars(prefix));
   if (cleanPrefix) parts.push(cleanPrefix);
-  const cleanFolder = normalizeS3Prefix(folderName);
+  const cleanFolder = normalizeS3Prefix(stripNonBmpChars(folderName));
   if (cleanFolder) parts.push(cleanFolder);
   if (year) parts.push(String(year));
   if (dateFolder) parts.push(String(dateFolder));
   const hashPrefix = String(hash || '').trim().toLowerCase().slice(0, 8);
-  const cleanName = path.basename(String(fileName || 'media.bin')).replace(/[<>:"/\\|?*\x00-\x1F]/g, '_');
+  const rawBase = path.basename(String(fileName || 'media.bin'));
+  const ext = stripNonBmpChars(path.extname(rawBase)).replace(/[<>:"/\\|?*\x00-\x1F\s]/g, '');
+  const stem = stripNonBmpChars(path.basename(rawBase, path.extname(rawBase)))
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .trim();
+  const cleanName = `${stem || 'media'}${ext}`;
   parts.push(hashPrefix ? `${hashPrefix}_${cleanName}` : cleanName);
   return parts.join('/');
 }
@@ -937,12 +950,196 @@ async function deleteS3ObjectsBatch({
   return { deletedCount, failedKeys, batches };
 }
 
+/**
+ * Initiates an S3 Multipart Upload (`POST /{key}?uploads`) and returns `{ uploadId, key }`.
+ */
+async function createMultipartUpload({
+  s3Config,
+  key,
+  objectKey,
+  contentType = 'application/octet-stream',
+}) {
+  const targetKey = String(key || objectKey || '').replace(/^\/+/, '');
+  if (!targetKey) {
+    const err = new Error('S3 object key is required for CreateMultipartUpload');
+    err.statusCode = 400;
+    throw err;
+  }
+  const initRes = await signedS3Fetch({
+    s3Config,
+    method: 'POST',
+    objectKey: targetKey,
+    query: { uploads: '' },
+    headers: { 'Content-Type': contentType || 'application/octet-stream' },
+  });
+  if (!initRes.ok) {
+    const errText = await initRes.text().catch(() => '');
+    const err = new Error(
+      `S3 CreateMultipartUpload failed (HTTP ${initRes.status})${errText ? `: ${errText.slice(0, 180)}` : ''}`
+    );
+    err.statusCode = 502;
+    throw err;
+  }
+  const initXml = await initRes.text();
+  const uploadIdMatch = initXml.match(/<UploadId>([^<]+)<\/UploadId>/);
+  if (!uploadIdMatch || !uploadIdMatch[1]) {
+    const err = new Error('S3 CreateMultipartUpload response missing UploadId');
+    err.statusCode = 502;
+    throw err;
+  }
+  return {
+    uploadId: uploadIdMatch[1].trim(),
+    key: targetKey,
+  };
+}
+
+/**
+ * Generates a pre-signed `PUT` URL for a single S3 Multipart UploadPart (`?partNumber=N&uploadId=...`).
+ */
+function presignUploadPart({
+  s3Config,
+  key,
+  objectKey,
+  uploadId,
+  partNumber,
+  expiresIn = 900,
+}) {
+  const targetKey = String(key || objectKey || '').replace(/^\/+/, '');
+  const cleanPart = Math.floor(Number(partNumber));
+  if (!targetKey || !uploadId || !Number.isFinite(cleanPart) || cleanPart < 1 || cleanPart > 10000) {
+    const err = new Error('Valid key, uploadId, and partNumber (1..10000) are required.');
+    err.statusCode = 400;
+    throw err;
+  }
+  return createPresignedUrl({
+    s3Config,
+    method: 'PUT',
+    objectKey: targetKey,
+    expiresIn,
+    query: {
+      partNumber: String(cleanPart),
+      uploadId: String(uploadId),
+    },
+  });
+}
+
+/**
+ * Finalizes an S3 Multipart Upload (`POST /{key}?uploadId=...`) with parts sorted ascending by PartNumber.
+ */
+async function completeMultipartUpload({
+  s3Config,
+  key,
+  objectKey,
+  uploadId,
+  parts = [],
+}) {
+  const targetKey = String(key || objectKey || '').replace(/^\/+/, '');
+  if (!targetKey || !uploadId || !Array.isArray(parts) || parts.length === 0) {
+    const err = new Error('Valid key, uploadId, and non-empty parts array are required.');
+    err.statusCode = 400;
+    throw err;
+  }
+  const sortedParts = parts
+    .map((p) => {
+      const num = Math.floor(Number(p.partNumber ?? p.PartNumber));
+      const rawEtag = String(p.etag ?? p.ETag ?? '').trim();
+      const quotedEtag =
+        rawEtag && !(rawEtag.startsWith('"') && rawEtag.endsWith('"'))
+          ? `"${rawEtag.replace(/^"+|"+$/g, '')}"`
+          : rawEtag;
+      return { partNumber: num, etag: quotedEtag };
+    })
+    .filter((p) => Number.isFinite(p.partNumber) && p.partNumber >= 1 && p.etag)
+    .sort((a, b) => a.partNumber - b.partNumber);
+
+  if (sortedParts.length === 0) {
+    const err = new Error('No valid multipart parts provided.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const completeXml =
+    `<CompleteMultipartUpload>` +
+    sortedParts
+      .map((p) => `<Part><PartNumber>${p.partNumber}</PartNumber><ETag>${escapeXml(p.etag)}</ETag></Part>`)
+      .join('') +
+    `</CompleteMultipartUpload>`;
+
+  const completeRes = await signedS3Fetch({
+    s3Config,
+    method: 'POST',
+    objectKey: targetKey,
+    query: { uploadId: String(uploadId) },
+    headers: {
+      'Content-Type': 'application/xml',
+      'Content-Length': String(Buffer.byteLength(completeXml, 'utf8')),
+    },
+    body: Buffer.from(completeXml, 'utf8'),
+  });
+  if (!completeRes.ok) {
+    const errText = await completeRes.text().catch(() => '');
+    const err = new Error(
+      `S3 CompleteMultipartUpload failed (HTTP ${completeRes.status})${errText ? `: ${errText.slice(0, 180)}` : ''}`
+    );
+    err.statusCode = 502;
+    throw err;
+  }
+  const completeBody = await completeRes.text().catch(() => '');
+  const etagMatch = completeBody.match(/<ETag>([^<]+)<\/ETag>/);
+  return {
+    key: targetKey,
+    etag: (etagMatch && etagMatch[1]) || completeRes.headers.get('etag') || null,
+    parts: sortedParts.length,
+  };
+}
+
+/**
+ * Aborts an in-progress S3 Multipart Upload (`DELETE /{key}?uploadId=...`).
+ */
+async function abortMultipartUpload({
+  s3Config,
+  key,
+  objectKey,
+  uploadId,
+}) {
+  const targetKey = String(key || objectKey || '').replace(/^\/+/, '');
+  if (!targetKey || !uploadId) {
+    const err = new Error('Valid key and uploadId are required to abort multipart upload.');
+    err.statusCode = 400;
+    throw err;
+  }
+  const abortRes = await signedS3Fetch({
+    s3Config,
+    method: 'DELETE',
+    objectKey: targetKey,
+    query: { uploadId: String(uploadId) },
+  });
+  if (!abortRes.ok && abortRes.status !== 404) {
+    const errText = await abortRes.text().catch(() => '');
+    const err = new Error(
+      `S3 AbortMultipartUpload failed (HTTP ${abortRes.status})${errText ? `: ${errText.slice(0, 180)}` : ''}`
+    );
+    err.statusCode = 502;
+    throw err;
+  }
+  return {
+    aborted: true,
+    key: targetKey,
+    uploadId: String(uploadId),
+  };
+}
+
 module.exports = {
   isS3Configured,
   isPrimaryS3Backend,
+  stripNonBmpChars,
   buildS3ObjectKey,
   buildS3ProxyKey,
   createPresignedUrl,
+  createMultipartUpload,
+  presignUploadPart,
+  completeMultipartUpload,
+  abortMultipartUpload,
   signedS3Fetch,
   putS3Buffer,
   uploadFileToS3,

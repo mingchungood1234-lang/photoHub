@@ -307,6 +307,32 @@ final class PhotoLibraryService {
         return nil
     }
 
+    /// Verifies that `localIdentifier` still exists in Apple Photos and is a genuine full-resolution
+    /// original (not a tiny compressed PhotoHub proxy).
+    static func isLiveNonProxyOriginalAsset(
+        localIdentifier: String,
+        expectedOriginalSize: Int64 = 0
+    ) -> Bool {
+        let cleanId = localIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return false }
+        let tracker = LocalProxyTracker.shared
+        guard !tracker.isKnownProxy(assetId: cleanId) else { return false }
+        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [cleanId], options: nil)
+        guard let asset = fetched.firstObject else { return false }
+        let info = inspectAssetResourcesWithSize(for: asset)
+        if info.proxyMatch != nil {
+            return false
+        }
+        if expectedOriginalSize > 0,
+           let localBytes = info.fileSizeBytes,
+           localBytes > 0,
+           localBytes < 600 * 1024,
+           localBytes * 5 < expectedOriginalSize {
+            return false
+        }
+        return true
+    }
+
     /// Checks if a live full-resolution original (never a compressed proxy) for `photo` already exists
     /// in Apple Photos, so Restore never inserts a duplicate original copy.
     static func findExistingLiveOriginalAssetId(
@@ -315,15 +341,15 @@ final class PhotoLibraryService {
     ) -> String? {
         let tracker = LocalProxyTracker.shared
         if let restoredId = tracker.liveRestoredAssetId(forMasterHash: photo.hash),
-           !tracker.isKnownProxy(assetId: restoredId) {
+           isLiveNonProxyOriginalAsset(localIdentifier: restoredId, expectedOriginalSize: photo.size) {
             return restoredId
         }
         if let uploadedId = tracker.liveUploadedOriginalAssetId(forMasterHash: photo.hash),
-           !tracker.isKnownProxy(assetId: uploadedId) {
+           isLiveNonProxyOriginalAsset(localIdentifier: uploadedId, expectedOriginalSize: photo.size) {
             return uploadedId
         }
         if let matchedId = findMatchingOriginalAssetIdInPhotos(for: photo, precomputedOriginalMap: precomputedOriginalMap),
-           !tracker.isKnownProxy(assetId: matchedId) {
+           isLiveNonProxyOriginalAsset(localIdentifier: matchedId, expectedOriginalSize: photo.size) {
             return matchedId
         }
         return nil

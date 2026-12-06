@@ -721,10 +721,15 @@ final class BackgroundBackupManager: NSObject, ObservableObject, UNUserNotificat
             }
 
             if !inProcessCandidates.isEmpty && !Task.isCancelled && !counters.isQuotaHit {
+                let knownExistingHashes = await PhotoBackupPipeline.precheckExistingHashes(
+                    for: inProcessCandidates,
+                    apiClient: apiClient
+                )
                 let indexedInProcess = inProcessCandidates.enumerated().map { (index: $0.offset, candidate: $0.element) }
                 let queue = AsyncWorkQueue(indexedInProcess)
                 let commitGate = keepLocal ? OrderedCommitGate() : nil
-                let workerCount = min(3, inProcessCandidates.count)
+                let largeUploadSemaphore = AsyncSemaphore(value: PhotoBackupPipeline.maxLargeVideoConcurrency)
+                let workerCount = PhotoBackupPipeline.recommendedConcurrency(for: inProcessCandidates)
                 await withTaskGroup(of: Void.self) { group in
                     for _ in 0..<workerCount {
                         group.addTask { [weak self] in
@@ -754,6 +759,8 @@ final class BackgroundBackupManager: NSObject, ObservableObject, UNUserNotificat
                                         cacheScopeKey: cacheScope,
                                         videoSemaphore: videoSemaphore,
                                         photosSaveSemaphore: photosSaveSemaphore,
+                                        largeUploadSemaphore: largeUploadSemaphore,
+                                        knownExistingHashes: knownExistingHashes,
                                         commitGate: commitGate,
                                         commitIndex: work.index,
                                         onStageChange: { _ in }

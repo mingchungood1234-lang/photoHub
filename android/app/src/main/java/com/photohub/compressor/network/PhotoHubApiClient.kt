@@ -82,6 +82,36 @@ private class StreamingFileRequestBody(
     }
 }
 
+private class StreamingFileSliceRequestBody(
+    private val file: File,
+    private val offset: Long,
+    private val length: Long,
+    private val mediaType: okhttp3.MediaType?
+) : RequestBody() {
+    override fun contentType(): okhttp3.MediaType? = mediaType
+    override fun contentLength(): Long = length
+
+    override fun writeTo(sink: BufferedSink) {
+        RandomAccessFile(file, "r").use { raf ->
+            val channel: FileChannel = raf.channel
+            channel.position(offset)
+            val byteBuf = ByteBuffer.allocate(64 * 1024)
+            var remaining = length
+            while (remaining > 0L) {
+                byteBuf.clear()
+                if (remaining < byteBuf.capacity().toLong()) {
+                    byteBuf.limit(remaining.toInt())
+                }
+                val read = channel.read(byteBuf)
+                if (read <= 0) break
+                byteBuf.flip()
+                sink.write(byteBuf.array(), 0, read)
+                remaining -= read.toLong()
+            }
+        }
+    }
+}
+
 /**
  * Process-wide OkHttp connection & HTTP/2 socket pool shared across all PhotoHub API clients,
  * matching iOS URLSession pooling so TLS handshakes and connections stay warm.
@@ -509,6 +539,86 @@ class PhotoHubApiClient(
         }
     }
 
+    private fun isRetryableStatusCode(code: Int): Boolean =
+        code == 429 || (code >= 500 && code != 507)
+
+    private fun retryDelayMs(attempt: Int, retryAfterHeader: String? = null): Long {
+        val expMs = RETRY_BACKOFF_MS[attempt.coerceIn(0, RETRY_BACKOFF_MS.lastIndex)]
+        val headerMs = retryAfterHeader?.trim()?.toDoubleOrNull()?.let { (it * 1000.0).toLong() } ?: 0L
+        return maxOf(expMs, headerMs).coerceAtMost(30_000L)
+    }
+
+    private suspend fun executeJsonWithBackoff(request: Request): Pair<Int, String> {
+        var lastError: Throwable? = null
+        for (attempt in 0..RETRY_BACKOFF_MS.size) {
+            currentCoroutineContext().ensureActive()
+            try {
+                client.newCall(request).execute().use { resp ->
+                    val text = resp.body?.string().orEmpty()
+                    if (isRetryableStatusCode(resp.code) && attempt < RETRY_BACKOFF_MS.size) {
+                        delay(retryDelayMs(attempt, resp.header("Retry-After")))
+                        return@use
+                    }
+                    if (!resp.isSuccessful) {
+                        throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
+                    }
+                    return resp.code to text
+                }
+            } catch (apiErr: ApiHttpException) {
+                if (!isRetryableStatusCode(apiErr.statusCode) || attempt >= RETRY_BACKOFF_MS.size) {
+                    throw apiErr
+                }
+                lastError = apiErr
+                delay(retryDelayMs(attempt))
+            } catch (t: Throwable) {
+                if (t is kotlinx.coroutines.CancellationException) throw t
+                lastError = t
+                if (attempt < RETRY_BACKOFF_MS.size) {
+                    delay(retryDelayMs(attempt))
+                } else {
+                    throw t
+                }
+            }
+        }
+        throw lastError ?: IOException("Request failed after retries")
+    }
+
+    /**
+     * Batch pre-check against `POST /api/upload/check-hashes` in chunks of 100.
+     * Returns lowercased SHA-256 hashes already backed up on the server.
+     */
+    suspend fun checkExistingHashes(hashes: List<String>): Set<String> = withContext(Dispatchers.IO) {
+        val cleaned = hashes
+            .map { it.trim().lowercase(Locale.US) }
+            .filter { it.length in 16..128 }
+            .distinct()
+        if (cleaned.isEmpty()) return@withContext emptySet()
+
+        val existingSet = HashSet<String>()
+        val jsonMediaType = "application/json; charset=utf-8".toMediaTypeOrNull()
+        for (chunk in cleaned.chunked(100)) {
+            currentCoroutineContext().ensureActive()
+            val payload = JSONObject().apply {
+                val arr = JSONArray()
+                chunk.forEach { arr.put(it) }
+                put("hashes", arr)
+            }.toString()
+            val req = Request.Builder()
+                .url(makeUrl("/api/upload/check-hashes"))
+                .post(payload.toRequestBody(jsonMediaType))
+                .applyAuth()
+                .build()
+            val (_, text) = executeJsonWithBackoff(req)
+            val json = JSONObject(text)
+            val existingArr = json.optJSONArray("existing") ?: continue
+            for (i in 0 until existingArr.length()) {
+                val h = existingArr.optString(i).trim().lowercase(Locale.US)
+                if (h.isNotEmpty()) existingSet.add(h)
+            }
+        }
+        existingSet
+    }
+
     suspend fun checkHashesBatch(hashes: List<String>): Map<String, CheckResponse> = withContext(Dispatchers.IO) {
         val cleaned = hashes
             .map { it.trim().lowercase() }
@@ -830,6 +940,214 @@ class PhotoHubApiClient(
         }
     }
 
+    /**
+     * Direct-to-S3 Multipart Upload (`/api/upload/multipart/init|part-urls|complete|abort`) for large files (> 50 MB).
+     * Streams 16 MB parts directly from `RandomAccessFile` / `FileChannel` (64 KB buffer, zero full-file RAM buffering)
+     * with bounded 3-way part concurrency, exponential backoff (2s, 4s, 8s), ETag capture, and `/abort` on failure.
+     */
+    suspend fun uploadMasterMultipartS3(
+        file: File,
+        filename: String,
+        mimeType: String,
+        createdAtMs: Long?,
+        expectedSha256: String,
+        gpsLat: Double? = null,
+        gpsLng: Double? = null,
+        onProgress: ((Double) -> Unit)? = null
+    ): UploadConfirmResponse = withContext(Dispatchers.IO) {
+        val fileSize = file.length()
+        if (fileSize <= 0L) throw IOException("Cannot upload empty file: $filename")
+
+        val jsonMediaType = "application/json; charset=utf-8".toMediaTypeOrNull()
+        val octetMediaType = "application/octet-stream".toMediaTypeOrNull()
+        val dateStr = if (createdAtMs != null && createdAtMs > 0L) {
+            DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(
+                Instant.ofEpochMilli(createdAtMs).atZone(java.time.ZoneId.systemDefault())
+            )
+        } else {
+            ""
+        }
+
+        // 1. Initialize S3 Multipart Upload session on backend
+        val initPayload = JSONObject().apply {
+            put("hash", expectedSha256.lowercase(Locale.US))
+            put("filename", filename)
+            put("sizeBytes", fileSize)
+            put("mimeType", mimeType)
+            if (dateStr.isNotEmpty()) {
+                put("capturedAt", dateStr)
+                put("createdAt", dateStr)
+            }
+            if (gpsLat != null && gpsLng != null) {
+                put("gpsLat", gpsLat)
+                put("gpsLng", gpsLng)
+            }
+        }.toString()
+
+        val initReq = Request.Builder()
+            .url(makeUrl("/api/upload/multipart/init"))
+            .applyAuth()
+            .post(initPayload.toRequestBody(jsonMediaType))
+            .build()
+        val (_, initText) = executeJsonWithBackoff(initReq)
+        val initJson = JSONObject(initText)
+        if (!initJson.optBoolean("success", false)) {
+            throw ApiHttpException(500, initJson.optString("error", "Multipart upload init failed"))
+        }
+
+        if (initJson.optBoolean("alreadyExists", false)) {
+            onProgress?.invoke(1.0)
+            val existing = parseUploadConfirm(initJson)
+            ensureChecksumConfirmed(existing, expectedSha256)
+            return@withContext existing
+        }
+
+        val uploadId = initJson.optString("uploadId").takeIf { it.isNotBlank() }
+            ?: throw IOException("Server did not return uploadId for S3 multipart upload")
+        val partSize = initJson.optInt("partSizeBytes", S3_MULTIPART_PART_BYTES).coerceAtLeast(5 * 1024 * 1024)
+        val totalParts = initJson.optInt(
+            "totalParts",
+            ((fileSize + partSize.toLong() - 1L) / partSize.toLong()).toInt()
+        ).coerceAtLeast(1)
+
+        try {
+            // 2. Request presigned part URLs in batches of up to 20
+            val presignedParts = ArrayList<Pair<Int, String>>(totalParts)
+            var nextPart = 1
+            while (nextPart <= totalParts) {
+                currentCoroutineContext().ensureActive()
+                val batchEnd = minOf(totalParts, nextPart + 19)
+                val partNumbersArr = JSONArray()
+                for (p in nextPart..batchEnd) partNumbersArr.put(p)
+                val expectedBatchCount = batchEnd - nextPart + 1
+                nextPart = batchEnd + 1
+
+                val urlPayload = JSONObject().apply {
+                    put("uploadId", uploadId)
+                    put("partNumbers", partNumbersArr)
+                }.toString()
+                val urlReq = Request.Builder()
+                    .url(makeUrl("/api/upload/multipart/part-urls"))
+                    .applyAuth()
+                    .post(urlPayload.toRequestBody(jsonMediaType))
+                    .build()
+                val (_, urlText) = executeJsonWithBackoff(urlReq)
+                val urlJson = JSONObject(urlText)
+                val urlsArr = urlJson.optJSONArray("urls")
+                    ?: throw IOException("Missing urls array in multipart part-urls response")
+                if (urlsArr.length() != expectedBatchCount) {
+                    throw IOException("Unexpected multipart part-urls count")
+                }
+                for (i in 0 until urlsArr.length()) {
+                    val item = urlsArr.getJSONObject(i)
+                    val pNum = item.optInt("partNumber", 0)
+                    val pUrl = item.optString("url").takeIf { it.isNotBlank() }
+                        ?: throw IOException("Missing URL for multipart part $pNum")
+                    presignedParts.add(pNum to pUrl)
+                }
+            }
+
+            // 3. Stream 16 MB parts via RandomAccessFile/FileChannel with up to 3 concurrent parts & backoff
+            val completedBytes = AtomicLong(0L)
+            val partSemaphore = Semaphore(S3_MULTIPART_MAX_CONCURRENT_PARTS)
+            val completedParts: List<Pair<Int, String>> = coroutineScope {
+                presignedParts.map { (partNumber, putUrl) ->
+                    async(Dispatchers.IO) {
+                        partSemaphore.withPermit {
+                            currentCoroutineContext().ensureActive()
+                            val offset = (partNumber - 1).toLong() * partSize.toLong()
+                            val length = minOf(partSize.toLong(), fileSize - offset)
+                            if (length <= 0L) throw IOException("Invalid multipart slice length for part $partNumber")
+
+                            var lastError: Throwable? = null
+                            for (attempt in 0..RETRY_BACKOFF_MS.size) {
+                                currentCoroutineContext().ensureActive()
+                                val partBody = StreamingFileSliceRequestBody(file, offset, length, octetMediaType)
+                                val partReq = Request.Builder()
+                                    .url(putUrl)
+                                    .put(partBody)
+                                    .build()
+                                try {
+                                    client.newCall(partReq).execute().use { resp ->
+                                        val bodyText = resp.body?.string().orEmpty()
+                                        if (isRetryableStatusCode(resp.code) && attempt < RETRY_BACKOFF_MS.size) {
+                                            delay(retryDelayMs(attempt, resp.header("Retry-After")))
+                                            return@use
+                                        }
+                                        if (!resp.isSuccessful) {
+                                            throw ApiHttpException(resp.code, parseErrorMessage(resp.code, bodyText))
+                                        }
+                                        val eTag = resp.header("ETag")?.trim()?.takeIf { it.isNotEmpty() }
+                                            ?: throw IOException("Missing ETag header for multipart part $partNumber")
+                                        val done = completedBytes.addAndGet(length)
+                                        onProgress?.invoke((done.toDouble() / fileSize.toDouble()).coerceIn(0.0, 0.99))
+                                        return@withPermit partNumber to eTag
+                                    }
+                                } catch (apiErr: ApiHttpException) {
+                                    if (!isRetryableStatusCode(apiErr.statusCode) || attempt >= RETRY_BACKOFF_MS.size) {
+                                        throw apiErr
+                                    }
+                                    lastError = apiErr
+                                    delay(retryDelayMs(attempt))
+                                } catch (t: Throwable) {
+                                    if (t is kotlinx.coroutines.CancellationException) throw t
+                                    lastError = t
+                                    if (attempt < RETRY_BACKOFF_MS.size) {
+                                        delay(retryDelayMs(attempt))
+                                    } else {
+                                        throw t
+                                    }
+                                }
+                            }
+                            throw lastError ?: IOException("Multipart part $partNumber failed")
+                        }
+                    }
+                }.awaitAll()
+            }.sortedBy { it.first }
+
+            // 4. Finalize multipart upload on backend
+            val partsArr = JSONArray()
+            for ((partNumber, eTag) in completedParts) {
+                partsArr.put(
+                    JSONObject().apply {
+                        put("PartNumber", partNumber)
+                        put("ETag", eTag)
+                    }
+                )
+            }
+            val completePayload = JSONObject().apply {
+                put("uploadId", uploadId)
+                put("parts", partsArr)
+            }.toString()
+            val completeReq = Request.Builder()
+                .url(makeUrl("/api/upload/multipart/complete"))
+                .applyAuth()
+                .post(completePayload.toRequestBody(jsonMediaType))
+                .build()
+            val (_, completeText) = executeJsonWithBackoff(completeReq)
+            val parsed = parseUploadConfirm(JSONObject(completeText))
+            ensureChecksumConfirmed(parsed, expectedSha256)
+            onProgress?.invoke(1.0)
+            parsed
+        } catch (t: Throwable) {
+            abortMultipartUploadS3(uploadId)
+            throw t
+        }
+    }
+
+    private fun abortMultipartUploadS3(uploadId: String) {
+        if (uploadId.isBlank()) return
+        runCatching {
+            val payload = JSONObject().apply { put("uploadId", uploadId) }.toString()
+            val req = Request.Builder()
+                .url(makeUrl("/api/upload/multipart/abort"))
+                .applyAuth()
+                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
+                .build()
+            client.newCall(req).execute().close()
+        }
+    }
+
     suspend fun uploadMasterPresigned(
         file: File,
         filename: String,
@@ -866,11 +1184,8 @@ class PhotoHubApiClient(
             .post(presignPayload.toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
             .build()
 
-        val presignJson: JSONObject = client.newCall(presignReq).execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
-            JSONObject(text)
-        }
+        val (_, presignText) = executeJsonWithBackoff(presignReq)
+        val presignJson = JSONObject(presignText)
 
         if (presignJson.optBoolean("alreadyExists", false)) {
             val existing = UploadConfirmResponse(
@@ -892,13 +1207,48 @@ class PhotoHubApiClient(
         val objectKey = presignJson.optString("objectKey").takeIf { it.isNotBlank() }
             ?: throw IOException("Missing S3 presign objectKey")
 
-        val putReq = Request.Builder()
-            .url(uploadUrl)
-            .put(StreamingFileRequestBody(file, mimeType.toMediaTypeOrNull(), onProgress))
-            .build()
-        client.newCall(putReq).execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
+        var lastPutErr: Throwable? = null
+        var putSucceeded = false
+        for (attempt in 0..RETRY_BACKOFF_MS.size) {
+            currentCoroutineContext().ensureActive()
+            val putReq = Request.Builder()
+                .url(uploadUrl)
+                .put(StreamingFileRequestBody(file, mimeType.toMediaTypeOrNull(), onProgress))
+                .build()
+            try {
+                client.newCall(putReq).execute().use { resp ->
+                    val text = resp.body?.string().orEmpty()
+                    if (isRetryableStatusCode(resp.code) && attempt < RETRY_BACKOFF_MS.size) {
+                        onProgress?.invoke(0.0)
+                        delay(retryDelayMs(attempt, resp.header("Retry-After")))
+                        return@use
+                    }
+                    if (!resp.isSuccessful) {
+                        throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
+                    }
+                    putSucceeded = true
+                }
+                if (putSucceeded) break
+            } catch (apiErr: ApiHttpException) {
+                if (!isRetryableStatusCode(apiErr.statusCode) || attempt >= RETRY_BACKOFF_MS.size) {
+                    throw apiErr
+                }
+                lastPutErr = apiErr
+                onProgress?.invoke(0.0)
+                delay(retryDelayMs(attempt))
+            } catch (t: Throwable) {
+                if (t is kotlinx.coroutines.CancellationException) throw t
+                lastPutErr = t
+                if (attempt < RETRY_BACKOFF_MS.size) {
+                    onProgress?.invoke(0.0)
+                    delay(retryDelayMs(attempt))
+                } else {
+                    throw t
+                }
+            }
+        }
+        if (!putSucceeded) {
+            throw lastPutErr ?: IOException("Presigned S3 upload failed")
         }
 
         val confirmPayload = JSONObject().apply {
@@ -919,13 +1269,10 @@ class PhotoHubApiClient(
             .post(confirmPayload.toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
             .build()
 
-        client.newCall(confirmReq).execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
-            val parsed = parseUploadConfirm(JSONObject(text))
-            ensureChecksumConfirmed(parsed, expectedSha256)
-            parsed
-        }
+        val (_, confirmText) = executeJsonWithBackoff(confirmReq)
+        val parsed = parseUploadConfirm(JSONObject(confirmText))
+        ensureChecksumConfirmed(parsed, expectedSha256)
+        parsed
     }
 
     suspend fun registerProxy(
@@ -1125,22 +1472,41 @@ class PhotoHubApiClient(
         }
     }
 
-    suspend fun downloadPhotoPreviewData(hash: String, size: String? = null): ByteArray = withContext(Dispatchers.IO) {
-        val query = if (size == "thumb") "?size=thumb" else ""
-        val builder = Request.Builder()
-            .url(makeUrl("/api/photo/$hash/preview$query"))
-            .get()
-            .applyAuth()
-        if (size == "thumb") {
-            // Request compact 360px SSD-cached WebP (Android BitmapFactory decodes WebP natively) with JPEG fallback
-            builder.header("Accept", "image/webp,image/jpeg,image/*;q=0.8")
+    private suspend fun <T> withMediaProxyFallback(block: suspend (forceProxy: Boolean) -> T): T {
+        if (shouldUseProxyFallbackForMedia()) {
+            return block(true)
         }
-        client.newCall(builder.build()).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                val errText = resp.body?.string().orEmpty()
-                throw ApiHttpException(resp.code, parseErrorMessage(resp.code, errText))
+        return try {
+            val result = block(false)
+            recordDirectS3Success()
+            result
+        } catch (err: Throwable) {
+            if (!shouldRetryWithProxyFallback(err)) throw err
+            recordDirectS3Failure()
+            currentCoroutineContext().ensureActive()
+            block(true)
+        }
+    }
+
+    suspend fun downloadPhotoPreviewData(hash: String, size: String? = null): ByteArray = withContext(Dispatchers.IO) {
+        withMediaProxyFallback { forceProxy ->
+            val basePath = if (size == "thumb") "/api/photo/$hash/preview?size=thumb" else "/api/photo/$hash/preview"
+            val finalPath = if (forceProxy) appendProxyQuery(basePath) else basePath
+            val builder = Request.Builder()
+                .url(makeUrl(finalPath))
+                .get()
+                .applyAuth()
+            if (size == "thumb") {
+                // Request compact 360px SSD-cached WebP (Android BitmapFactory decodes WebP natively) with JPEG fallback
+                builder.header("Accept", "image/webp,image/jpeg,image/*;q=0.8")
             }
-            resp.body?.bytes() ?: ByteArray(0)
+            client.newCall(builder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val errText = resp.body?.string().orEmpty()
+                    throw ApiHttpException(resp.code, parseErrorMessage(resp.code, errText))
+                }
+                resp.body?.bytes() ?: ByteArray(0)
+            }
         }
     }
 
@@ -1215,6 +1581,10 @@ class PhotoHubApiClient(
             downloadWithParallelRanges(path, destDir, preferredFilename, fallback, expectedSizeBytes, onProgress)
         } catch (_: SegmentedFallbackException) {
             streamDownloadToDirectory(path, destDir, preferredFilename, fallback, onProgress)
+        } catch (err: Throwable) {
+            if (!shouldRetryWithProxyFallback(err)) throw err
+            recordDirectS3Failure()
+            streamDownloadToDirectory(path, destDir, preferredFilename, fallback, onProgress)
         }
     }
 
@@ -1237,7 +1607,8 @@ class PhotoHubApiClient(
         expectedSizeBytes: Long?,
         onProgress: ((downloadedBytes: Long, totalBytes: Long?) -> Unit)?
     ): DownloadedFileResult = withContext(Dispatchers.IO) {
-        val origUrl = makeUrl(path)
+        val effectivePath = if (shouldUseProxyFallbackForMedia()) appendProxyQuery(path) else path
+        val origUrl = makeUrl(effectivePath)
         val initialWindow = if (expectedSizeBytes != null && expectedSizeBytes >= 16L * 1024L * 1024L) {
             minOf(4L * 1024L * 1024L, maxOf(INITIAL_RANGE_BYTES, expectedSizeBytes / 5L))
         } else {
@@ -1416,38 +1787,41 @@ class PhotoHubApiClient(
         fallbackFilename: String,
         onProgress: ((downloadedBytes: Long, totalBytes: Long?) -> Unit)?
     ): DownloadedFileResult = withContext(Dispatchers.IO) {
-        val req = Request.Builder()
-            .url(makeUrl(path))
-            .get()
-            .applyAuth()
-            .build()
+        withMediaProxyFallback { forceProxy ->
+            val effectivePath = if (forceProxy) appendProxyQuery(path) else path
+            val req = Request.Builder()
+                .url(makeUrl(effectivePath))
+                .get()
+                .applyAuth()
+                .build()
 
-        destDir.mkdirs()
-        val partFile = File(destDir, ".part_${UUID.randomUUID().toString().take(8)}")
+            destDir.mkdirs()
+            val partFile = File(destDir, ".part_${UUID.randomUUID().toString().take(8)}")
 
-        try {
-            var suggestedName = fallbackFilename
-            var downloaded = 0L
+            try {
+                var suggestedName = fallbackFilename
+                var downloaded = 0L
 
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    val errText = resp.body?.string().orEmpty()
-                    throw ApiHttpException(resp.code, parseErrorMessage(resp.code, errText))
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val errText = resp.body?.string().orEmpty()
+                        throw ApiHttpException(resp.code, parseErrorMessage(resp.code, errText))
+                    }
+                    suggestedName = resolveDownloadFilename(
+                        preferredFilename = preferredFilename,
+                        contentDisposition = resp.header("Content-Disposition"),
+                        fallbackFilename = fallbackFilename
+                    )
+                    val body = resp.body ?: throw IOException("Empty download response")
+                    val totalLen = body.contentLength().takeIf { it > 0L }
+                    downloaded = streamBodyToPartFile(body, partFile, totalLen, onProgress)
                 }
-                suggestedName = resolveDownloadFilename(
-                    preferredFilename = preferredFilename,
-                    contentDisposition = resp.header("Content-Disposition"),
-                    fallbackFilename = fallbackFilename
-                )
-                val body = resp.body ?: throw IOException("Empty download response")
-                val totalLen = body.contentLength().takeIf { it > 0L }
-                downloaded = streamBodyToPartFile(body, partFile, totalLen, onProgress)
-            }
 
-            promotePartFile(partFile, destDir, suggestedName, downloaded)
-        } catch (err: Exception) {
-            partFile.delete()
-            throw err
+                promotePartFile(partFile, destDir, suggestedName, downloaded)
+            } catch (err: Exception) {
+                partFile.delete()
+                throw err
+            }
         }
     }
 
@@ -1519,6 +1893,54 @@ class PhotoHubApiClient(
         private const val CHUNK_RESUME_PREFS = "photohub_android_chunked_resume_v1"
         private const val CHUNKED_UPLOAD_THRESHOLD_BYTES = 16L * 1024L * 1024L
         private const val CHUNKED_UPLOAD_PART_BYTES = 5 * 1024 * 1024
+        const val S3_MULTIPART_THRESHOLD_BYTES = 50L * 1024L * 1024L
+        private const val S3_MULTIPART_PART_BYTES = 16 * 1024 * 1024
+        private const val S3_MULTIPART_MAX_CONCURRENT_PARTS = 3
+        private val RETRY_BACKOFF_MS = longArrayOf(2_000L, 4_000L, 8_000L)
+
+        // Hybrid S3 streaming fallback state: after 2 consecutive direct-S3 failures,
+        // route media requests through VPS (?proxy=1) for 10 minutes before probing direct S3 again.
+        private val directS3Lock = Any()
+        private var consecutiveDirectS3Failures = 0
+        private var directS3FallbackUntilMs = 0L
+        private const val DIRECT_S3_COOLDOWN_MS = 10L * 60L * 1000L
+
+        fun shouldUseProxyFallbackForMedia(): Boolean = synchronized(directS3Lock) {
+            if (directS3FallbackUntilMs <= 0L) return@synchronized false
+            if (System.currentTimeMillis() < directS3FallbackUntilMs) {
+                true
+            } else {
+                directS3FallbackUntilMs = 0L
+                consecutiveDirectS3Failures = 0
+                false
+            }
+        }
+
+        fun recordDirectS3Success() = synchronized(directS3Lock) {
+            consecutiveDirectS3Failures = 0
+            directS3FallbackUntilMs = 0L
+        }
+
+        fun recordDirectS3Failure() = synchronized(directS3Lock) {
+            consecutiveDirectS3Failures += 1
+            if (consecutiveDirectS3Failures >= 2) {
+                directS3FallbackUntilMs = System.currentTimeMillis() + DIRECT_S3_COOLDOWN_MS
+            }
+        }
+
+        fun shouldRetryWithProxyFallback(err: Throwable): Boolean {
+            if (err is kotlinx.coroutines.CancellationException) return false
+            if (err is IOException) return true
+            if (err is ApiHttpException) {
+                return err.statusCode == 400 || err.statusCode == 403 || err.statusCode >= 500
+            }
+            return false
+        }
+
+        fun appendProxyQuery(path: String): String {
+            if (path.contains("proxy=1") || path.contains("proxy=true")) return path
+            return if (path.contains('?')) "$path&proxy=1" else "$path?proxy=1"
+        }
     }
 
     fun invalidatePhotosEtagCache() {
