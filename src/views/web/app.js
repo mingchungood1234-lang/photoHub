@@ -6508,6 +6508,9 @@
   async function downloadLightboxOriginal() {
     const photo = state.visibleFlatPhotos[state.lightboxIndex];
     if (!photo) return;
+    const dlBtn = $('lbDownloadBtn');
+    if (dlBtn && dlBtn.disabled) return;
+    if (dlBtn) dlBtn.disabled = true;
     const dlBar = $('lbDownloadBar');
     const dlFill = $('lbDownloadFill');
     const dlText = $('lbDownloadText');
@@ -6562,6 +6565,7 @@
     } catch (err) {
       showToast(`Download failed: ${err.message}`, 'rose');
     } finally {
+      if (dlBtn) dlBtn.disabled = false;
       setTimeout(() => dlBar.classList.add('hidden'), 900);
     }
   }
