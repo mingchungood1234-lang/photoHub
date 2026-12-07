@@ -6,7 +6,6 @@
  * Node's built-in `http` or `https` server, and starts listening on `PORT`.
  * Also exports `{ createApp }` so `test/server.test.js` can spin up isolated test servers.
  */
-
 const fs = require('fs');
 const http = require('http');
 const https = require('https');
@@ -159,5 +158,4 @@ if (require.main === module) {
       process.exit(1);
     });
 }
-
 module.exports = { createApp };

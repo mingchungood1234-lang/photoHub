@@ -80,6 +80,7 @@ const { QuotaReservationService } = require('./services/quotaReservationService'
 const { PendingS3UploadStore } = require('./services/pendingS3UploadStore');
 const { runStorageHygiene, runPaygDailyBillingSweep } = require('./services/storageHygieneService');
 const { runMetadataBackup } = require('./services/metadataBackupService');
+const { createHomeNodeRoutes } = require('./routes/homeNodeRoutes');
 const { mountRoutes } = require('./routes');
 
 async function createApp(configOverrides = {}) {
@@ -386,6 +387,10 @@ async function createApp(configOverrides = {}) {
     express.raw({ type: '*/*', limit: '1mb' }),
     (req, res, next) => controllers.billingController.handleWebhook(req, res, next)
   );
+
+  // Home Storage Node internal `/files/*` streaming routes MUST be mounted before `express.json()`
+  // so raw binary `PUT /files/*` uploads stream straight to disk without body-parser interference.
+  app.use('/', createHomeNodeRoutes({ config }));
 
   // Allow larger JSON payload ONLY on base64 proxy registration; tighten all other JSON endpoints to 2 MB to prevent OOM floods
   app.use(['/api/proxy/register', '/api/web-node/proxy/register'], express.json({ limit: '25mb' }));

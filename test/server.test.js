@@ -9821,7 +9821,7 @@ test('84. Server-Driven Hybrid Storage: home_node streaming + Range proxy, S3 au
       res.end(JSON.stringify({ error: 'Unauthorized node key' }));
       return;
     }
-    if (u.pathname === '/health') {
+    if (u.pathname === '/api/health') {
       if (!homeHealthy) {
         res.writeHead(503);
         res.end('offline');
@@ -10116,7 +10116,7 @@ test('85. HOME_NODE_ALLOWED_USERS fail-closed allowlist: owner routes to home_no
       res.end();
       return;
     }
-    if (req.url === '/health') {
+    if (req.url === '/api/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true }));
       return;
@@ -10344,4 +10344,126 @@ test('86. Shared Storage Pool blocks non-admin users from joining an admin-only 
   const blockedBody = await blockedInviteRes.json();
   assert.equal(blockedBody.error, 'ADMIN_ONLY_STORAGE_NODE');
   assert.equal(blockedBody.message, 'You cannot share an admin-only storage node pool.');
+});
+
+test('87. Home Storage Node /files/* routes (PUT/GET/Range/DELETE), X-Node-Key auth, traversal guard, and /api/health check', async (t) => {
+  const { checkHomeNodeHealth, resetHomeNodeHealthCache } = require('../src/services/homeNodeService');
+  resetHomeNodeHealthCache();
+
+  const NODE_KEY = 'home-node-secret-key-87';
+  const ctx = await startTestServer({
+    homeNodeApiKey: NODE_KEY,
+    rateLimitEnabled: false,
+  });
+  const ctxUnconfigured = await startTestServer({
+    homeNodeApiKey: '',
+    rateLimitEnabled: false,
+  });
+
+  const nodeServer = http.createServer(ctx.app);
+  await new Promise((r) => nodeServer.listen(0, '127.0.0.1', r));
+  const liveNodeUrl = `http://127.0.0.1:${nodeServer.address().port}`;
+
+  t.after(async () => {
+    resetHomeNodeHealthCache();
+    await new Promise((r) => nodeServer.close(r));
+    await ctx.cleanup();
+    await ctxUnconfigured.cleanup();
+  });
+
+  // 1. checkHomeNodeHealth targets /api/health on a live photoHub instance
+  const health = await checkHomeNodeHealth({ url: liveNodeUrl, apiKey: NODE_KEY }, { force: true });
+  assert.equal(health.online, true);
+  assert.equal(health.statusCode, 200);
+
+  const filePath = '/files/alice/2026/2026-12-07/clip_test.mp4';
+  const payload = Buffer.from('0123456789ABCDEF-HOME-NODE-VIDEO-STREAM-PAYLOAD');
+
+  // 2. Unconfigured HOME_NODE_API_KEY returns 503
+  const uncfgRes = await ctxUnconfigured.request(filePath, {
+    method: 'PUT',
+    headers: { 'X-Node-Key': NODE_KEY, 'Content-Type': 'video/mp4' },
+    body: payload,
+  });
+  assert.equal(uncfgRes.status, 503);
+
+  // 3. Missing or wrong X-Node-Key returns 401 on PUT, GET, DELETE
+  assert.equal(
+    (await ctx.request(filePath, { method: 'PUT', body: payload })).status,
+    401
+  );
+  assert.equal(
+    (await ctx.request(filePath, { method: 'PUT', headers: { 'X-Node-Key': 'wrong-key' }, body: payload })).status,
+    401
+  );
+  assert.equal(
+    (await ctx.request(filePath, { method: 'GET', headers: { 'X-Node-Key': 'wrong-key' } })).status,
+    401
+  );
+  assert.equal(
+    (await ctx.request(filePath, { method: 'DELETE', headers: { 'X-Node-Key': 'wrong-key' } })).status,
+    401
+  );
+
+  // 4. Path traversal is rejected with 400
+  const trav1 = await ctx.request('/files/..%2Fetc%2Fpasswd', {
+    method: 'PUT',
+    headers: { 'X-Node-Key': NODE_KEY },
+    body: Buffer.from('bad'),
+  });
+  assert.equal(trav1.status, 400);
+
+  const trav2 = await ctx.request('/files/alice/..%2F..%2Fsecret.txt', {
+    method: 'GET',
+    headers: { 'X-Node-Key': NODE_KEY },
+  });
+  assert.equal(trav2.status, 400);
+
+  // 5. Valid PUT streams atomically to disk -> 201 Created with bytesWritten
+  const putRes = await ctx.request(filePath, {
+    method: 'PUT',
+    headers: { 'X-Node-Key': NODE_KEY, 'Content-Type': 'video/mp4' },
+    body: payload,
+  });
+  assert.equal(putRes.status, 201);
+  const putBody = await putRes.json();
+  assert.equal(putBody.ok, true);
+  assert.equal(putBody.bytesWritten, payload.length);
+
+  // 6. Full GET -> 200 OK with video/mp4 & Accept-Ranges: bytes
+  const getFull = await ctx.request(filePath, {
+    method: 'GET',
+    headers: { 'X-Node-Key': NODE_KEY },
+  });
+  assert.equal(getFull.status, 200);
+  assert.equal(getFull.headers['content-type'], 'video/mp4');
+  assert.equal(getFull.headers['accept-ranges'], 'bytes');
+  assert.equal(getFull.headers['content-length'], String(payload.length));
+  assert.deepEqual(getFull.buffer, payload);
+
+  // 7. Range GET (bytes=0-15) -> 206 Partial Content
+  const getRange = await ctx.request(filePath, {
+    method: 'GET',
+    headers: { 'X-Node-Key': NODE_KEY, Range: 'bytes=0-15' },
+  });
+  assert.equal(getRange.status, 206);
+  assert.equal(getRange.headers['content-range'], `bytes 0-15/${payload.length}`);
+  assert.equal(getRange.headers['content-length'], '16');
+  assert.equal(getRange.buffer.toString('utf8'), '0123456789ABCDEF');
+
+  // 8. DELETE removes file -> 200 OK, subsequent GET -> 404, second DELETE -> 200 OK (idempotent)
+  const del1 = await ctx.request(filePath, {
+    method: 'DELETE',
+    headers: { 'X-Node-Key': NODE_KEY },
+  });
+  assert.equal(del1.status, 200);
+  assert.equal(
+    (await ctx.request(filePath, { method: 'GET', headers: { 'X-Node-Key': NODE_KEY } })).status,
+    404
+  );
+  const del2 = await ctx.request(filePath, {
+    method: 'DELETE',
+    headers: { 'X-Node-Key': NODE_KEY },
+  });
+  assert.equal(del2.status, 200);
 });

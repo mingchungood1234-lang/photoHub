@@ -63,7 +63,7 @@ function buildHomeNodeFileUrl(baseUrl, nodePath) {
 }
 
 /**
- * Lightweight cached health check (`GET ${HOME_NODE_URL}/health`, 1500ms timeout, 15s cache).
+ * Lightweight cached health check (`GET ${HOME_NODE_URL}/api/health`, 1500ms timeout, 15s cache).
  */
 async function checkHomeNodeHealth(configOrObj, { force = false, timeoutMs = DEFAULT_HEALTH_TIMEOUT_MS } = {}) {
   const { url, apiKey } = getHomeNodeSettings(configOrObj);
