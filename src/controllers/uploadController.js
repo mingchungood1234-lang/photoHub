@@ -36,6 +36,7 @@ const {
 } = require('../services/s3Service');
 const {
   canUseHomeNode,
+  normalizeHomeNodePath,
   resolveUploadBackend,
   putStreamToHomeNode,
   deleteFromHomeNode,
@@ -242,17 +243,21 @@ function createUploadController({
               });
               const tempId = cleanExp || `home_${Date.now()}_${Math.random().toString(16).slice(2, 10)}`;
               const safeName = sanitizeFilename(originalName, mimeType, tempId);
-              const nodePath = buildS3ObjectKey({
+              const nodePath = normalizeHomeNodePath(
                 folderName,
-                year,
-                dateFolder,
-                hash: tempId,
-                fileName: safeName,
-                prefix: '',
-              });
+                buildS3ObjectKey({
+                  folderName,
+                  year,
+                  dateFolder,
+                  hash: tempId,
+                  fileName: safeName,
+                  prefix: '',
+                })
+              );
               const putRes = await putStreamToHomeNode({
                 config,
                 nodePath,
+                userFolder: folderName,
                 readableStream: req,
                 contentLength: contentLenHeader > 0 ? contentLenHeader : null,
                 contentType: mimeType,
@@ -519,17 +524,21 @@ function createUploadController({
               createdAt,
             });
             const safeName = sanitizeFilename(customName, mimeType, actualSha);
-            const nodePath = buildS3ObjectKey({
+            const nodePath = normalizeHomeNodePath(
               folderName,
-              year,
-              dateFolder,
-              hash: actualSha,
-              fileName: safeName,
-              prefix: '',
-            });
+              buildS3ObjectKey({
+                folderName,
+                year,
+                dateFolder,
+                hash: actualSha,
+                fileName: safeName,
+                prefix: '',
+              })
+            );
             const putRes = await putStreamToHomeNode({
               config,
               nodePath,
+              userFolder: folderName,
               readableStream: Readable.from([buffer]),
               contentLength: buffer.length,
               contentType: mimeType || 'application/octet-stream',
@@ -620,7 +629,7 @@ function createUploadController({
           source: 'multipart',
         });
         const displayPath =
-          result.storageType === 's3' || !folderName
+          result.storageType === 's3' || result.storageType === 'home_node' || !folderName
             ? result.savedPath
             : `${folderName}/${result.savedPath}`;
 
@@ -858,9 +867,10 @@ function createUploadController({
         }
 
         if (useHomeNode) {
+          const canonicalNodePath = normalizeHomeNodePath(folderName, objectKey);
           const putToken = createGatewayPutToken(
             {
-              objectKey,
+              objectKey: canonicalNodePath,
               folderName: folderName || '',
               ownerId: req.userContext.sub || req.userContext.email || folderName || '',
               ownerEmail: req.userContext.email || '',
@@ -883,7 +893,7 @@ function createUploadController({
 
           if (pendingS3UploadStore) {
             await pendingS3UploadStore.record({
-              objectKey,
+              objectKey: canonicalNodePath,
               folderName,
               expectedHash: cleanHash,
               expectedSize: effectiveSize,
@@ -904,7 +914,7 @@ function createUploadController({
             strategy: 'gateway_proxy',
             storageBackend: 'home_node',
             uploadUrl,
-            objectKey,
+            objectKey: canonicalNodePath,
             expiresIn: 900,
             ...(effectiveSize > 0
               ? { requiredHeaders: { 'Content-Length': String(effectiveSize) } }
@@ -1016,6 +1026,7 @@ function createUploadController({
           putRes = await putStreamToHomeNode({
             config,
             nodePath: tokenData.objectKey,
+            userFolder: tokenData.folderName || '',
             readableStream: req,
             contentLength: contentLengthHeader > 0 ? contentLengthHeader : null,
             contentType: req.headers['content-type'] || tokenData.mimeType || 'application/octet-stream',
@@ -2011,7 +2022,7 @@ function createUploadController({
           source: 'chunked-web',
         });
         const displayPath =
-          result.storageType === 's3' || !folderName
+          result.storageType === 's3' || result.storageType === 'home_node' || !folderName
             ? result.savedPath
             : `${folderName}/${result.savedPath}`;
         console.log(

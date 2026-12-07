@@ -26,6 +26,8 @@ const {
   streamS3ObjectToResponse,
 } = require('../services/s3Service');
 const {
+  normalizeHomeNodePath,
+  buildHomeNodeCandidatePaths,
   streamFromHomeNode,
   fetchBufferFromHomeNode,
   createHomeNodeReadStream,
@@ -513,7 +515,7 @@ function createPhotoController({ config }) {
         err.statusCode = 403;
         throw err;
       }
-      const nodePath = record.nodePath || record.relativePath;
+      const nodePath = normalizeHomeNodePath(folderName, record.nodePath || record.relativePath);
       if (nodePath) {
         await deleteFromHomeNode({ config, nodePath });
       }
@@ -982,7 +984,7 @@ function createPhotoController({ config }) {
           if (!sourcePath && !sourceBuffer && isMasterHomeNode && !isVideo && (record.nodePath || record.relativePath)) {
             sourceBuffer = await fetchBufferFromHomeNode({
               config,
-              nodePath: record.nodePath || record.relativePath,
+              nodePath: normalizeHomeNodePath(folderName, record.nodePath || record.relativePath),
               maxBytes: 25 * 1024 * 1024,
             }).catch(() => null);
           }
@@ -1146,13 +1148,14 @@ function createPhotoController({ config }) {
         const isMasterHomeNodeFull =
           record.storageBackend === 'home_node' || record.storageType === 'home_node';
         if (isMasterHomeNodeFull) {
-          const nodePath = record.nodePath || record.relativePath;
+          const primaryNodePath = record.nodePath || record.relativePath;
+          const fallbackPaths = buildHomeNodeCandidatePaths(folderName, record);
           if (masterIsNonBrowser) {
             const servedConverted = await tryServeBrowserSafePreview({
               loadSourceBuffer: () =>
                 fetchBufferFromHomeNode({
                   config,
-                  nodePath,
+                  nodePath: normalizeHomeNodePath(folderName, primaryNodePath),
                   maxBytes: 25 * 1024 * 1024,
                 }).catch(() => null),
             });
@@ -1166,7 +1169,17 @@ function createPhotoController({ config }) {
           }
           await streamFromHomeNode({
             config,
-            nodePath,
+            nodePath: primaryNodePath,
+            userFolder: folderName,
+            fallbackPaths,
+            onResolvedPath: async (matchedPath) => {
+              if (matchedPath && record.nodePath !== matchedPath) {
+                record.nodePath = matchedPath;
+                record.storageBackend = 'home_node';
+                record.storageType = 'home_node';
+                await hashIndex.set(masterHash, record);
+              }
+            },
             req,
             res,
             contentType: inferMediaContentType(record.originalName || record.relativePath),
@@ -1654,7 +1667,7 @@ function createPhotoController({ config }) {
           const name = record.originalName || path.basename(record.relativePath || `${found.masterHash.slice(0, 12)}.bin`);
 
           if (record.storageBackend === 'home_node' || record.storageType === 'home_node') {
-            const nodePath = record.nodePath || record.relativePath;
+            const nodePath = normalizeHomeNodePath(req.userContext.folderName, record.nodePath || record.relativePath);
             if (nodePath) {
               entries.push({
                 name,
@@ -1846,9 +1859,22 @@ function createPhotoController({ config }) {
               error: 'Forbidden: you do not own this home storage file.',
             });
           }
+          const userFolder = (req.userContext && req.userContext.folderName) || '';
+          const primaryNodePath = record.nodePath || record.relativePath;
+          const fallbackPaths = buildHomeNodeCandidatePaths(userFolder, record);
           await streamFromHomeNode({
             config,
-            nodePath: record.nodePath || record.relativePath,
+            nodePath: primaryNodePath,
+            userFolder,
+            fallbackPaths,
+            onResolvedPath: async (matchedPath) => {
+              if (matchedPath && record.nodePath !== matchedPath) {
+                record.nodePath = matchedPath;
+                record.storageBackend = 'home_node';
+                record.storageType = 'home_node';
+                await req.userContext.hashIndex.set(lookupResult.masterHash, record);
+              }
+            },
             req,
             res,
             contentType: inferMediaContentType(record.originalName || record.relativePath),

@@ -294,7 +294,7 @@ struct ServerPhotoMapView: View {
         }
         guard !valid.isEmpty else { return }
         if valid.count == 1, let first = valid.first {
-            flyTo(lat: first.latitude, lng: first.longitude, delta: 0.05)
+            flyTo(lat: first.latitude, lng: first.longitude, delta: 0.08)
             return
         }
         var minLat = valid[0].latitude
@@ -311,9 +311,15 @@ struct ServerPhotoMapView: View {
             latitude: (minLat + maxLat) / 2.0,
             longitude: (minLng + maxLng) / 2.0
         )
+        let latDiff = maxLat - minLat
+        let lngDiff = maxLng - minLng
+        if latDiff < 0.01 && lngDiff < 0.01 {
+            flyTo(lat: center.latitude, lng: center.longitude, delta: 0.08)
+            return
+        }
         let span = MKCoordinateSpan(
-            latitudeDelta: max(0.02, (maxLat - minLat) * 1.4),
-            longitudeDelta: max(0.02, (maxLng - minLng) * 1.4)
+            latitudeDelta: max(0.06, latDiff * 1.45),
+            longitudeDelta: max(0.06, lngDiff * 1.45)
         )
         region = MKCoordinateRegion(center: center, span: span)
         regionRevision += 1

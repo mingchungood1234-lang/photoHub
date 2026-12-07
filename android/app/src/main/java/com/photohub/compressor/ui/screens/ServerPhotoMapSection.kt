@@ -115,14 +115,48 @@ fun ServerPhotoMapSection(
             LatLng(lat, lng)
         }
         if (coords.isEmpty()) return
-        if (coords.size == 1) {
-            map.animateCamera(CameraUpdateFactory.newLatLngZoom(coords.first(), 13.0), 450)
+
+        var minLat = coords[0].latitude
+        var maxLat = coords[0].latitude
+        var minLng = coords[0].longitude
+        var maxLng = coords[0].longitude
+        for (c in coords) {
+            if (c.latitude < minLat) minLat = c.latitude
+            if (c.latitude > maxLat) maxLat = c.latitude
+            if (c.longitude < minLng) minLng = c.longitude
+            if (c.longitude > maxLng) maxLng = c.longitude
+        }
+        val latSpan = maxLat - minLat
+        val lngSpan = maxLng - minLng
+        val center = LatLng((minLat + maxLat) / 2.0, (minLng + maxLng) / 2.0)
+
+        // Single pin or tight cluster (< 0.01° span): frame cleanly at city/neighborhood zoom 12.5
+        if (coords.size == 1 || (latSpan < 0.01 && lngSpan < 0.01)) {
+            map.animateCamera(
+                CameraUpdateFactory.newCameraPosition(
+                    CameraPosition.Builder().target(center).zoom(12.5).build()
+                ),
+                450
+            )
             return
         }
+
         val builder = LatLngBounds.Builder()
         coords.forEach { builder.include(it) }
         runCatching {
-            map.animateCamera(CameraUpdateFactory.newLatLngBounds(builder.build(), 96), 450)
+            val bounds = builder.build()
+            val fitted = map.getCameraForLatLngBounds(bounds, intArrayOf(96, 128, 96, 128))
+            if (fitted != null) {
+                val clampedZoom = fitted.zoom.coerceAtMost(13.0)
+                map.animateCamera(
+                    CameraUpdateFactory.newCameraPosition(
+                        CameraPosition.Builder(fitted).zoom(clampedZoom).build()
+                    ),
+                    450
+                )
+            } else {
+                map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds, 96), 450)
+            }
         }
     }
 
@@ -304,7 +338,18 @@ fun ServerPhotoMapSection(
                                 b.include(LatLng(la, ln))
                             }
                             runCatching {
-                                map.animateCamera(CameraUpdateFactory.newLatLngBounds(b.build(), 96), 450)
+                                val bounds = b.build()
+                                val fitted = map.getCameraForLatLngBounds(bounds, intArrayOf(96, 120, 96, 120))
+                                if (fitted != null) {
+                                    map.animateCamera(
+                                        CameraUpdateFactory.newCameraPosition(
+                                            CameraPosition.Builder(fitted).zoom(fitted.zoom.coerceAtMost(15.0)).build()
+                                        ),
+                                        450
+                                    )
+                                } else {
+                                    map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds, 96), 450)
+                                }
                             }
                         } else {
                             viewModel.selectMapCluster(cluster)

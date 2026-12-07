@@ -10768,3 +10768,122 @@ test('89. Chunked uploads (/api/upload/chunked/*) route allowlisted OAuth user t
   assert.equal(friendComplete.storageType, 's3');
   assert.equal(s3Objects.size, 1);
 });
+
+test('90. Home node canonical path normalization (no double prefix), 404 self-healing, and SQLite reconciliation CLI', async (t) => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { normalizeHomeNodePath, resetHomeNodeHealthCache } = require('../src/services/homeNodeService');
+  const { reconcileSqliteFile } = require('../scripts/reconcile-home-node');
+  resetHomeNodeHealthCache();
+
+  // 1. Unit assertions for normalizeHomeNodePath
+  assert.equal(normalizeHomeNodePath('mingchun', 'mingchun/2026/2026-12-07/a.jpg'), 'mingchun/2026/2026-12-07/a.jpg');
+  assert.equal(normalizeHomeNodePath('mingchun', 'mingchun/mingchun/2026/2026-12-07/a.jpg'), 'mingchun/2026/2026-12-07/a.jpg');
+  assert.equal(normalizeHomeNodePath('mingchun', '/2026//2026-12-07/a.jpg'), 'mingchun/2026/2026-12-07/a.jpg');
+
+  const NODE_KEY = 'reconcile-node-key-90';
+  const putPathsSeen = [];
+  const nodeCtx = await startTestServer({
+    homeNodeApiKey: NODE_KEY,
+    rateLimitEnabled: false,
+  });
+  const nodeServer = http.createServer((req, res) => {
+    if (req.method === 'PUT' && req.url.startsWith('/files/')) {
+      putPathsSeen.push(decodeURIComponent(req.url.slice('/files/'.length)));
+    }
+    return nodeCtx.app(req, res);
+  });
+  await new Promise((r) => nodeServer.listen(0, '127.0.0.1', r));
+  const liveNodeUrl = `http://127.0.0.1:${nodeServer.address().port}`;
+
+  const gwCtx = await startTestServer({
+    userKeys: 'mc_key_90:mingchun',
+    storageMode: 'hybrid',
+    homeNodeUrl: liveNodeUrl,
+    homeNodeApiKey: NODE_KEY,
+    homeNodeAllowedUsers: 'mingchun',
+    hybridPrimaryTarget: 'home_node',
+    hybridFallbackToS3: false,
+    rateLimitEnabled: false,
+  });
+
+  t.after(async () => {
+    resetHomeNodeHealthCache();
+    await new Promise((r) => nodeServer.close(r));
+    await gwCtx.cleanup();
+    await nodeCtx.cleanup();
+  });
+
+  // 2. Upload file to home_node -> PUT path must have single `mingchun/` prefix (never `mingchun/mingchun/`)
+  const payload = Buffer.from('CANONICAL-PATH-TEST-IMAGE-90');
+  const sha = crypto.createHash('sha256').update(payload).digest('hex');
+  const upRes = await (await gwCtx.request('/api/upload', {
+    method: 'POST',
+    headers: {
+      'X-API-Key': 'mc_key_90',
+      'Content-Type': 'image/jpeg',
+      'X-File-Name': 'CANONICAL_90.JPG',
+      'X-File-Sha256': sha,
+    },
+    body: payload,
+  })).json();
+  assert.equal(upRes.success, true);
+  assert.equal(upRes.storageBackend, 'home_node');
+  assert.equal(putPathsSeen.length, 1);
+  assert.ok(putPathsSeen[0].startsWith('mingchun/'), `Expected single mingchun/ prefix, got ${putPathsSeen[0]}`);
+  assert.ok(!putPathsSeen[0].startsWith('mingchun/mingchun/'), `Double prefix detected: ${putPathsSeen[0]}`);
+
+  // 3. Original fetch streams cleanly without double-prefixing
+  const dlRes = await gwCtx.request(`/api/photos/${sha}/original`, {
+    headers: { 'X-API-Key': 'mc_key_90' },
+  });
+  assert.equal(dlRes.status, 200);
+  assert.deepEqual(dlRes.buffer, payload);
+
+  // 4. Legacy SQLite row marked `s3` with `node_path = null` reconciled by scripts/reconcile-home-node.js
+  const dbPath = path.join(gwCtx.dataDir, 'hash-index-mingchun.sqlite');
+  const db = new DatabaseSync(dbPath);
+  const existingRow = db.prepare('SELECT payload FROM hash_records WHERE hash = ?').get(sha);
+  const legacyPayload = JSON.parse(existingRow.payload);
+  legacyPayload.storageType = 's3';
+  legacyPayload.storageBackend = 's3';
+  delete legacyPayload.nodePath;
+  // Simulate legacy relativePath without userFolder prefix
+  legacyPayload.relativePath = putPathsSeen[0].replace(/^mingchun\//, '');
+  db.prepare(`UPDATE hash_records SET storage_backend = 's3', node_path = NULL, payload = ? WHERE hash = ?`).run(
+    JSON.stringify(legacyPayload),
+    sha
+  );
+  db.close();
+
+  // Dry-run reports 1 match without modifying DB
+  const drySummary = await reconcileSqliteFile({
+    dbPath,
+    userFolder: 'mingchun',
+    homeNodeUrl: liveNodeUrl,
+    homeNodeApiKey: NODE_KEY,
+    apply: false,
+  });
+  assert.equal(drySummary.matched_home_node, 1);
+  assert.equal(drySummary.updated, 1);
+  assert.equal(drySummary.backupPath, null);
+
+  // Apply creates backup and updates storage_backend='home_node', node_path, and payload.storageBackend
+  const applySummary = await reconcileSqliteFile({
+    dbPath,
+    userFolder: 'mingchun',
+    homeNodeUrl: liveNodeUrl,
+    homeNodeApiKey: NODE_KEY,
+    apply: true,
+  });
+  assert.equal(applySummary.matched_home_node, 1);
+  assert.equal(applySummary.updated, 1);
+  assert.ok(applySummary.backupPath);
+  await fsp.access(applySummary.backupPath);
+
+  const verifyDb = new DatabaseSync(dbPath, { readOnly: true });
+  const healed = verifyDb.prepare('SELECT storage_backend, node_path, payload FROM hash_records WHERE hash = ?').get(sha);
+  verifyDb.close();
+  assert.equal(healed.storage_backend, 'home_node');
+  assert.equal(healed.node_path, putPathsSeen[0]);
+  assert.equal(JSON.parse(healed.payload).storageBackend, 'home_node');
+});

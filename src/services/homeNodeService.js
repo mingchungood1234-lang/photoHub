@@ -51,9 +51,61 @@ function resetHomeNodeHealthCache() {
   healthCache.clear();
 }
 
-function buildHomeNodeFileUrl(baseUrl, nodePath) {
+function normalizeHomeNodePath(userFolder, rawPath) {
+  const cleanFolder = String(userFolder || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\/+|\/+$/g, '')
+    .replace(/\/+/g, '/');
+
+  let cleanPath = String(rawPath || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\/+|\/+$/g, '')
+    .replace(/\/+/g, '/');
+
+  if (!cleanPath) return '';
+
+  if (cleanFolder) {
+    // Strip any accidental repeated `<folder>/<folder>/...` prefix down to a single `<folder>/`
+    const doublePrefix = `${cleanFolder}/${cleanFolder}/`;
+    while (cleanPath.startsWith(doublePrefix)) {
+      cleanPath = cleanPath.slice(cleanFolder.length + 1);
+    }
+    if (cleanPath !== cleanFolder && !cleanPath.startsWith(`${cleanFolder}/`)) {
+      cleanPath = `${cleanFolder}/${cleanPath}`;
+    }
+  }
+  return cleanPath;
+}
+
+function buildHomeNodeCandidatePaths(userFolder, { nodePath = '', relativePath = '' } = {}) {
+  const candidates = [];
+  const add = (p) => {
+    const clean = String(p || '')
+      .trim()
+      .replace(/\\/g, '/')
+      .replace(/^\/+|\/+$/g, '')
+      .replace(/\/+/g, '/');
+    if (clean && !candidates.includes(clean)) {
+      candidates.push(clean);
+    }
+  };
+  if (nodePath) {
+    add(normalizeHomeNodePath(userFolder, nodePath));
+    add(nodePath);
+  }
+  if (relativePath) {
+    add(normalizeHomeNodePath(userFolder, relativePath));
+    add(relativePath);
+  }
+  return candidates;
+}
+
+function buildHomeNodeFileUrl(baseUrl, nodePath, userFolder = '') {
   const cleanBase = normalizeBaseUrl(baseUrl);
-  const encodedPath = String(nodePath || '')
+  const canonical = userFolder ? normalizeHomeNodePath(userFolder, nodePath) : String(nodePath || '');
+  const encodedPath = canonical
     .replace(/\\/g, '/')
     .replace(/^\/+/, '')
     .split('/')
@@ -61,6 +113,38 @@ function buildHomeNodeFileUrl(baseUrl, nodePath) {
     .map((seg) => encodeURIComponent(seg))
     .join('/');
   return `${cleanBase}/files/${encodedPath}`;
+}
+
+/**
+ * Probes whether a file exists on `${HOME_NODE_URL}/files/${nodePath}` using `GET` + `Range: bytes=0-0`.
+ */
+async function probeHomeNodeFile({ config, nodePath, userFolder = '', timeoutMs = 3_000 }) {
+  const { url, apiKey } = getHomeNodeSettings(config);
+  if (!url || !nodePath) return false;
+  const targetUrl = buildHomeNodeFileUrl(url, nodePath, userFolder);
+  const parsed = new URL(targetUrl);
+  const transport = parsed.protocol === 'https:' ? https : http;
+  const headers = { Range: 'bytes=0-0' };
+  if (apiKey) headers['X-Node-Key'] = apiKey;
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+    const req = transport.request(parsed, { method: 'GET', headers, timeout: timeoutMs }, (res) => {
+      res.resume();
+      finish(res.statusCode === 200 || res.statusCode === 206);
+    });
+    req.on('timeout', () => {
+      req.destroy();
+      finish(false);
+    });
+    req.on('error', () => finish(false));
+    req.end();
+  });
 }
 
 /**
@@ -254,6 +338,7 @@ async function resolveUploadBackend(config, { user = null, s3Available = false, 
 async function putStreamToHomeNode({
   config,
   nodePath,
+  userFolder = '',
   readableStream,
   contentLength = null,
   contentType = 'application/octet-stream',
@@ -268,7 +353,8 @@ async function putStreamToHomeNode({
     throw err;
   }
 
-  const targetUrl = buildHomeNodeFileUrl(url, nodePath);
+  const canonicalPath = userFolder ? normalizeHomeNodePath(userFolder, nodePath) : normalizeHomeNodePath('', nodePath);
+  const targetUrl = buildHomeNodeFileUrl(url, canonicalPath);
   const parsed = new URL(targetUrl);
   const transport = parsed.protocol === 'https:' ? https : http;
 
@@ -368,6 +454,9 @@ async function putStreamToHomeNode({
 async function streamFromHomeNode({
   config,
   nodePath,
+  userFolder = '',
+  fallbackPaths = [],
+  onResolvedPath = null,
   req,
   res,
   contentType = 'application/octet-stream',
@@ -382,111 +471,148 @@ async function streamFromHomeNode({
     throw err;
   }
 
-  const targetUrl = buildHomeNodeFileUrl(url, nodePath);
-  const parsed = new URL(targetUrl);
-  const transport = parsed.protocol === 'https:' ? https : http;
-
-  const headers = {};
-  if (apiKey) headers['X-Node-Key'] = apiKey;
-  if (req && req.headers && req.headers.range) {
-    headers.Range = req.headers.range;
+  const candidateQueue = [];
+  const pushCandidate = (p) => {
+    const clean = String(p || '')
+      .trim()
+      .replace(/\\/g, '/')
+      .replace(/^\/+|\/+$/g, '')
+      .replace(/\/+/g, '/');
+    if (clean && !candidateQueue.includes(clean)) {
+      candidateQueue.push(clean);
+    }
+  };
+  if (nodePath) {
+    pushCandidate(userFolder ? normalizeHomeNodePath(userFolder, nodePath) : nodePath);
+    pushCandidate(nodePath);
   }
-  if (req && req.headers && req.headers['if-none-match']) {
-    headers['If-None-Match'] = req.headers['if-none-match'];
+  for (const fp of Array.isArray(fallbackPaths) ? fallbackPaths : []) {
+    pushCandidate(fp);
   }
 
-  const method = req && req.method === 'HEAD' ? 'HEAD' : 'GET';
+  const tryCandidateAt = (idx) => {
+    const currentPath = candidateQueue[idx];
+    const targetUrl = buildHomeNodeFileUrl(url, currentPath);
+    const parsed = new URL(targetUrl);
+    const transport = parsed.protocol === 'https:' ? https : http;
 
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    let headersReceived = false;
-    const finish = (err) => {
-      if (settled) return;
-      settled = true;
-      if (err) reject(err);
-      else resolve(true);
-    };
+    const headers = {};
+    if (apiKey) headers['X-Node-Key'] = apiKey;
+    if (req && req.headers && req.headers.range) {
+      headers.Range = req.headers.range;
+    }
+    if (req && req.headers && req.headers['if-none-match']) {
+      headers['If-None-Match'] = req.headers['if-none-match'];
+    }
 
-    const upReq = transport.request(
-      parsed,
-      { method, headers, timeout: connectTimeoutMs },
-      (upRes) => {
-        headersReceived = true;
-        // Disable the short connect timeout once upstream headers arrive so large 4K video streams don't abort mid-stream
-        upReq.setTimeout(0);
-        if (upRes.statusCode === 404) {
-          upRes.resume();
-          if (!res.headersSent) {
-            res.status(404).json({ success: false, error: 'Photo file not found on home storage node.' });
+    const method = req && req.method === 'HEAD' ? 'HEAD' : 'GET';
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let headersReceived = false;
+      const finish = (err) => {
+        if (settled) return;
+        settled = true;
+        if (err) reject(err);
+        else resolve(true);
+      };
+
+      const upReq = transport.request(
+        parsed,
+        { method, headers, timeout: connectTimeoutMs },
+        (upRes) => {
+          headersReceived = true;
+          // Disable the short connect timeout once upstream headers arrive so large 4K video streams don't abort mid-stream
+          upReq.setTimeout(0);
+          if (upRes.statusCode === 404) {
+            upRes.resume();
+            if (idx + 1 < candidateQueue.length) {
+              return tryCandidateAt(idx + 1).then(() => finish(), (e) => finish(e));
+            }
+            if (!res.headersSent) {
+              res.status(404).json({ success: false, error: 'Photo file not found on home storage node.' });
+            }
+            return finish();
           }
-          return finish();
-        }
-        if (upRes.statusCode >= 500 || upRes.statusCode === 401 || upRes.statusCode === 403) {
-          upRes.resume();
-          if (!res.headersSent) {
-            res.status(503).json({
-              success: false,
-              error: `Home storage node returned HTTP ${upRes.statusCode}.`,
-            });
+          if (upRes.statusCode >= 500 || upRes.statusCode === 401 || upRes.statusCode === 403) {
+            upRes.resume();
+            if (!res.headersSent) {
+              res.status(503).json({
+                success: false,
+                error: `Home storage node returned HTTP ${upRes.statusCode}.`,
+              });
+            }
+            return finish();
           }
+
+          if (typeof onResolvedPath === 'function' && currentPath !== nodePath) {
+            Promise.resolve(onResolvedPath(currentPath)).catch(() => {});
+          }
+
+          const forwardHeaders = {
+            'Content-Type': upRes.headers['content-type'] || contentType || 'application/octet-stream',
+            'Accept-Ranges': 'bytes',
+            'Cache-Control': 'private, max-age=31536000, immutable',
+            'X-Accel-Buffering': 'no',
+          };
+          if (upRes.headers['content-length']) forwardHeaders['Content-Length'] = upRes.headers['content-length'];
+          if (upRes.headers['content-range']) forwardHeaders['Content-Range'] = upRes.headers['content-range'];
+          if (upRes.headers.etag) forwardHeaders.ETag = upRes.headers.etag;
+          if (contentDisposition) forwardHeaders['Content-Disposition'] = contentDisposition;
+          if (masterHash) forwardHeaders['X-Master-Sha256'] = masterHash;
+          forwardHeaders['X-Storage-Backend'] = 'home_node';
+
+          res.writeHead(upRes.statusCode || 200, forwardHeaders);
+          if (method === 'HEAD') {
+            upRes.resume();
+            res.end();
+            return finish();
+          }
+
+          const onClose = () => {
+            upReq.destroy();
+            upRes.destroy();
+            finish();
+          };
+          res.once('close', onClose);
+          upRes.on('error', (err) => {
+            res.removeListener('close', onClose);
+            finish(err);
+          });
+          upRes.on('end', () => {
+            res.removeListener('close', onClose);
+            finish();
+          });
+          upRes.pipe(res);
+        }
+      );
+
+      upReq.on('timeout', () => {
+        if (!headersReceived) {
+          upReq.destroy(new Error(`Home node connect timed out after ${connectTimeoutMs}ms`));
+        }
+      });
+      upReq.on('error', (err) => {
+        if (!res.headersSent) {
+          res.status(503).json({
+            success: false,
+            error: `Home storage node unreachable: ${err.message}`,
+          });
           return finish();
         }
-
-        const forwardHeaders = {
-          'Content-Type': upRes.headers['content-type'] || contentType || 'application/octet-stream',
-          'Accept-Ranges': 'bytes',
-          'Cache-Control': 'private, max-age=31536000, immutable',
-          'X-Accel-Buffering': 'no',
-        };
-        if (upRes.headers['content-length']) forwardHeaders['Content-Length'] = upRes.headers['content-length'];
-        if (upRes.headers['content-range']) forwardHeaders['Content-Range'] = upRes.headers['content-range'];
-        if (upRes.headers.etag) forwardHeaders.ETag = upRes.headers.etag;
-        if (contentDisposition) forwardHeaders['Content-Disposition'] = contentDisposition;
-        if (masterHash) forwardHeaders['X-Master-Sha256'] = masterHash;
-        forwardHeaders['X-Storage-Backend'] = 'home_node';
-
-        res.writeHead(upRes.statusCode || 200, forwardHeaders);
-        if (method === 'HEAD') {
-          upRes.resume();
-          res.end();
-          return finish();
-        }
-
-        const onClose = () => {
-          upReq.destroy();
-          upRes.destroy();
-          finish();
-        };
-        res.once('close', onClose);
-        upRes.on('error', (err) => {
-          res.removeListener('close', onClose);
-          finish(err);
-        });
-        upRes.on('end', () => {
-          res.removeListener('close', onClose);
-          finish();
-        });
-        upRes.pipe(res);
-      }
-    );
-
-    upReq.on('timeout', () => {
-      if (!headersReceived) {
-        upReq.destroy(new Error(`Home node connect timed out after ${connectTimeoutMs}ms`));
-      }
+        return finish(err);
+      });
+      upReq.end();
     });
-    upReq.on('error', (err) => {
-      if (!res.headersSent) {
-        res.status(503).json({
-          success: false,
-          error: `Home storage node unreachable: ${err.message}`,
-        });
-        return finish();
-      }
-      return finish(err);
-    });
-    upReq.end();
-  });
+  };
+
+  if (candidateQueue.length === 0) {
+    if (!res.headersSent) {
+      res.status(404).json({ success: false, error: 'Photo file path is missing.' });
+    }
+    return false;
+  }
+  return tryCandidateAt(0);
 }
 
 /**
@@ -713,7 +839,10 @@ module.exports = {
   getHomeNodeSettings,
   isHomeNodeConfigured,
   resetHomeNodeHealthCache,
+  normalizeHomeNodePath,
+  buildHomeNodeCandidatePaths,
   buildHomeNodeFileUrl,
+  probeHomeNodeFile,
   checkHomeNodeHealth,
   resolveUploadBackend,
   putStreamToHomeNode,

@@ -26,7 +26,7 @@ const {
   uploadFileToS3,
   headS3Object,
 } = require('./s3Service');
-const { putStreamToHomeNode } = require('./homeNodeService');
+const { putStreamToHomeNode, normalizeHomeNodePath } = require('./homeNodeService');
 const {
   EXIF_SCHEMA_VERSION,
   parseMediaExifFromBuffer,
@@ -977,18 +977,22 @@ async function finalizeStagedUpload({
 
     const useHomeNode = Boolean(homeNodeConfig);
     if (useHomeNode) {
-      const nodePath = buildS3ObjectKey({
+      const nodePath = normalizeHomeNodePath(
         folderName,
-        year,
-        dateFolder,
-        hash: actualHash,
-        fileName: safeName,
-        prefix: '',
-      });
+        buildS3ObjectKey({
+          folderName,
+          year,
+          dateFolder,
+          hash: actualHash,
+          fileName: safeName,
+          prefix: '',
+        })
+      );
       try {
         await putStreamToHomeNode({
           config: homeNodeConfig,
           nodePath,
+          userFolder: folderName,
           readableStream: fs.createReadStream(stagingPath),
           contentLength: totalBytes,
           contentType: mimeType || 'application/octet-stream',

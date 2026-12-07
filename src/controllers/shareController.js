@@ -22,7 +22,7 @@ const {
   createPresignedUrl,
   streamS3ObjectToResponse,
 } = require('../services/s3Service');
-const { streamFromHomeNode } = require('../services/homeNodeService');
+const { streamFromHomeNode, buildHomeNodeCandidatePaths } = require('../services/homeNodeService');
 const { isVideoFilename } = require('../services/proxyService');
 const {
   streamZipToResponse,
@@ -449,9 +449,12 @@ function createShareController({ config, shareStore, contextService, albumStore 
           return res.status(404).json({ success: false, error: 'Video preview unavailable.' });
         }
         if (record.storageBackend === 'home_node' || record.storageType === 'home_node') {
+          const shareFolder = share.folderName && share.folderName !== '__ROOT__' ? share.folderName : '';
           await streamFromHomeNode({
             config,
             nodePath: record.nodePath || record.relativePath,
+            userFolder: shareFolder,
+            fallbackPaths: buildHomeNodeCandidatePaths(shareFolder, record),
             req,
             res,
             masterHash: normHash,
@@ -601,9 +604,12 @@ function createShareController({ config, shareStore, contextService, albumStore 
           }
         }
         if (record.storageBackend === 'home_node' || record.storageType === 'home_node') {
+          const shareFolder = share.folderName && share.folderName !== '__ROOT__' ? share.folderName : '';
           await streamFromHomeNode({
             config,
             nodePath: record.nodePath || record.relativePath,
+            userFolder: shareFolder,
+            fallbackPaths: buildHomeNodeCandidatePaths(shareFolder, record),
             req,
             res,
             masterHash: normHash,

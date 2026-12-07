@@ -29,6 +29,7 @@ const {
 } = require('../services/s3Service');
 const {
   isHomeNodeConfigured,
+  normalizeHomeNodePath,
   downloadHomeNodeToFile,
 } = require('../services/homeNodeService');
 
@@ -431,7 +432,7 @@ function createProxyController({ config }) {
           sourcePath = path.join(tmpWorkDir, safeSrcName);
           await downloadHomeNodeToFile({
             config,
-            nodePath: record.nodePath || record.relativePath,
+            nodePath: normalizeHomeNodePath(folderName, record.nodePath || record.relativePath),
             destPath: sourcePath,
           });
         } else if (isMasterS3) {
