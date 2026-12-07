@@ -8,8 +8,9 @@ WORKDIR /app
 COPY package*.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
-# Copy application source
+# Copy application source and scripts
 COPY src ./src
+COPY scripts ./scripts
 
 # Create default directories
 RUN mkdir -p /storage /app/data
