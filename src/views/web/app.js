@@ -1468,6 +1468,789 @@
     }
   }
 
+  // ==================== SHARED STORAGE POOL (ACCOUNT & DEVICES) ====================
+  const POOL_BYTES_PER_GB = 1000 * 1000 * 1000;
+  const sharedPoolState = {
+    pool: null,
+    inviteOpen: false,
+    inviteMode: 'unlimited',
+    inviteCapGb: '',
+    lastInviteUrl: '',
+    editingMemberId: null,
+  };
+
+  function createPoolSvg(kind) {
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(svgNS, 'svg');
+    svg.setAttribute('class', 'pool-svg-icon');
+    svg.setAttribute('width', '18');
+    svg.setAttribute('height', '18');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.75');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    const paths = {
+      'user-plus': [
+        '<path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path>',
+        '<circle cx="8.5" cy="7" r="4"></circle>',
+        '<line x1="20" y1="8" x2="20" y2="14"></line>',
+        '<line x1="23" y1="11" x2="17" y2="11"></line>',
+      ],
+      copy: [
+        '<rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>',
+        '<path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>',
+      ],
+      'log-out': [
+        '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>',
+        '<polyline points="16 17 21 12 16 7"></polyline>',
+        '<line x1="21" y1="12" x2="9" y2="12"></line>',
+      ],
+      link: [
+        '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path>',
+        '<path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>',
+      ],
+    };
+    svg.innerHTML = (paths[kind] || []).join('');
+    return svg;
+  }
+
+  function extractPoolInviteToken(raw) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return '';
+    try {
+      if (/^https?:\/\//i.test(trimmed)) {
+        const parsed = new URL(trimmed);
+        const tokenParam = parsed.searchParams.get('token');
+        if (tokenParam) return tokenParam.trim();
+      }
+    } catch (_) {
+      // Fall through to query regex
+    }
+    const match = trimmed.match(/[?&]token=([^&#\s]+)/i);
+    if (match && match[1]) {
+      try {
+        return decodeURIComponent(match[1]).trim();
+      } catch (_) {
+        return match[1].trim();
+      }
+    }
+    return trimmed;
+  }
+
+  async function syncProfileStorageAfterPoolChange() {
+    try {
+      const res = await apiFetch('/api/storage');
+      if (!res.ok) return;
+      const data = await res.json().catch(() => ({}));
+      const storage = data.storage || data;
+      if (storage && typeof storage === 'object') {
+        updateStorageBanner(storage);
+      }
+    } catch (_) {
+      // Non-blocking sync
+    }
+  }
+
+  async function loadSharedStoragePool() {
+    const bodyEl = $('poolDynamicBody');
+    if (!$('accountSharedStorageCard') || !bodyEl) return;
+    try {
+      const res = await apiFetch('/api/storage-pool');
+      const data = await res.json().catch(() => ({}));
+      let pool = res.ok && data && data.pool ? data.pool : null;
+
+      if (!pool) {
+        const meRes = await apiFetch('/api/me');
+        const meData = await meRes.json().catch(() => ({}));
+        if (meRes.ok && meData) {
+          const totalQuotaBytes = Math.max(0, Number(meData.quotaBytes) || 0);
+          const selfUsedBytes = Math.max(0, Number(meData.usedBytes) || 0);
+          const poolFreeBytes = Math.max(0, totalQuotaBytes - selfUsedBytes);
+          pool = {
+            role: 'owner',
+            totalQuotaBytes,
+            selfUsedBytes,
+            othersUsedBytes: 0,
+            poolUsedBytes: selfUsedBytes,
+            poolFreeBytes,
+            friendCount: 0,
+            maxFriends: 5,
+            remainingFriendSlots: 5,
+            members: [],
+          };
+        }
+      }
+
+      if (!pool) {
+        bodyEl.textContent = '';
+        const err = document.createElement('div');
+        err.className = 'muted-text';
+        err.style.fontSize = '12.5px';
+        err.textContent = 'Shared storage details are unavailable right now.';
+        bodyEl.appendChild(err);
+        return;
+      }
+
+      sharedPoolState.pool = pool;
+      renderSharedStoragePool(pool);
+    } catch (err) {
+      bodyEl.textContent = '';
+      const msg = document.createElement('div');
+      msg.className = 'pool-inline-error';
+      msg.textContent = (err && err.message) || 'Could not load shared storage pool.';
+      bodyEl.appendChild(msg);
+    }
+  }
+
+  function renderSharedStoragePool(pool) {
+    const usageSummaryEl = $('poolUsageSummary');
+    const slotsPillEl = $('poolSlotsPill');
+    const barSelfEl = $('poolBarSelf');
+    const barOthersEl = $('poolBarOthers');
+    const barFreeEl = $('poolBarFree');
+    const legendEl = $('poolLegend');
+    const bodyEl = $('poolDynamicBody');
+    if (!bodyEl) return;
+
+    const total = Math.max(0, Number(pool.totalQuotaBytes) || 0);
+    const selfUsed = Math.max(0, Number(pool.selfUsedBytes ?? pool.yourUsedBytes) || 0);
+    const othersUsed = Math.max(0, Number(pool.othersUsedBytes ?? pool.otherMembersUsedBytes) || 0);
+    const poolUsed = Math.max(0, Number(pool.poolUsedBytes ?? (selfUsed + othersUsed)) || 0);
+    const poolFree = Math.max(0, Number(pool.poolFreeBytes ?? Math.max(0, total - poolUsed)) || 0);
+    const members = Array.isArray(pool.members) ? pool.members : [];
+    const friendCount = Number.isFinite(Number(pool.friendCount)) ? Number(pool.friendCount) : members.length;
+    const maxFriends = Math.max(1, Number(pool.maxFriends) || 5);
+    const remainingSlots = Number.isFinite(Number(pool.remainingFriendSlots))
+      ? Math.max(0, Number(pool.remainingFriendSlots))
+      : Math.max(0, maxFriends - friendCount);
+    const isMember = pool.role === 'member';
+
+    if (usageSummaryEl) {
+      usageSummaryEl.textContent = `${formatBytes(poolUsed)} / ${total > 0 ? formatBytes(total) : 'Unlimited'}`;
+    }
+
+    if (slotsPillEl) {
+      if (isMember) {
+        slotsPillEl.textContent = 'Shared pool member';
+        slotsPillEl.classList.remove('hidden');
+      } else {
+        slotsPillEl.textContent = `${friendCount} of ${maxFriends} friends`;
+        slotsPillEl.classList.remove('hidden');
+      }
+    }
+
+    const denom = total > 0 ? total : Math.max(1, selfUsed + othersUsed + poolFree);
+    const selfPct = Math.min(100, (selfUsed / denom) * 100);
+    const othersPct = Math.min(100 - selfPct, (othersUsed / denom) * 100);
+    const freePct = Math.max(0, 100 - selfPct - othersPct);
+
+    if (barSelfEl) {
+      barSelfEl.style.width = `${selfPct}%`;
+      barSelfEl.classList.toggle('is-nonzero', selfUsed > 0);
+    }
+    if (barOthersEl) {
+      barOthersEl.style.width = `${othersPct}%`;
+      barOthersEl.classList.toggle('is-nonzero', othersUsed > 0);
+    }
+    if (barFreeEl) {
+      barFreeEl.style.width = `${freePct}%`;
+      barFreeEl.classList.toggle('is-nonzero', poolFree > 0);
+    }
+
+    if (legendEl) {
+      legendEl.textContent = '';
+      const legendItems = [
+        { cls: 'pool-dot--self', label: `You · ${formatBytes(selfUsed)}` },
+        { cls: 'pool-dot--others', label: `Other members · ${formatBytes(othersUsed)}` },
+        { cls: 'pool-dot--free', label: `Free · ${formatBytes(poolFree)}` },
+      ];
+      for (const item of legendItems) {
+        const span = document.createElement('span');
+        span.className = 'pool-legend-item';
+        const dot = document.createElement('span');
+        dot.className = `pool-dot ${item.cls}`;
+        const txt = document.createElement('span');
+        txt.textContent = item.label;
+        span.appendChild(dot);
+        span.appendChild(txt);
+        legendEl.appendChild(span);
+      }
+    }
+
+    bodyEl.textContent = '';
+
+    // ---- MEMBER VIEW (strict privacy: zero other members' names/emails) ----
+    if (isMember) {
+      const footer = document.createElement('div');
+      footer.className = 'pool-member-view-footer';
+
+      const capWrap = document.createElement('div');
+      capWrap.style.display = 'flex';
+      capWrap.style.alignItems = 'center';
+      capWrap.style.gap = '6px';
+      capWrap.style.flexWrap = 'wrap';
+
+      const capVal = Number(pool.personalCapBytes) || 0;
+      const capBadge = document.createElement('span');
+      capBadge.className = 'pool-cap-badge';
+      capBadge.textContent = capVal > 0 ? `Your personal cap: ${formatBytes(capVal)}` : 'Shared pool · No personal cap';
+      capWrap.appendChild(capBadge);
+
+      const leaveBtn = document.createElement('button');
+      leaveBtn.type = 'button';
+      leaveBtn.className = 'btn-danger btn-xs';
+      leaveBtn.style.display = 'inline-flex';
+      leaveBtn.style.alignItems = 'center';
+      leaveBtn.style.gap = '6px';
+      leaveBtn.appendChild(createPoolSvg('log-out'));
+      const leaveLbl = document.createElement('span');
+      leaveLbl.textContent = 'Leave Pool';
+      leaveBtn.appendChild(leaveLbl);
+      leaveBtn.addEventListener('click', () => {
+        openConfirmModal(
+          'Leave Shared Storage Pool?',
+          'You will return to your own storage plan. Your photos and videos will NOT be deleted.',
+          async () => {
+            try {
+              const res = await apiFetch('/api/storage-pool/leave', { method: 'POST' });
+              const data = await res.json().catch(() => ({}));
+              if (!res.ok) throw new Error(data.error || 'Could not leave storage pool');
+              showToast('Left the shared storage pool.', 'mint');
+              await loadSharedStoragePool();
+              await syncProfileStorageAfterPoolChange();
+            } catch (err) {
+              showToast(err.message || 'Could not leave storage pool', 'rose');
+            }
+          },
+          'Leave Pool',
+          { danger: true }
+        );
+      });
+
+      footer.appendChild(capWrap);
+      footer.appendChild(leaveBtn);
+      bodyEl.appendChild(footer);
+      return;
+    }
+
+    // ---- OWNER VIEW (or not yet in a pool) ----
+    const actionBar = document.createElement('div');
+    actionBar.className = 'pool-action-bar';
+
+    const inviteToggleBtn = document.createElement('button');
+    inviteToggleBtn.type = 'button';
+    inviteToggleBtn.className = 'btn-primary btn-xs';
+    inviteToggleBtn.id = 'poolInviteFriendBtn';
+    inviteToggleBtn.appendChild(createPoolSvg('user-plus'));
+    const inviteBtnLabel = document.createElement('span');
+    inviteBtnLabel.textContent = sharedPoolState.inviteOpen ? 'Close Invite' : 'Invite Friend';
+    inviteToggleBtn.appendChild(inviteBtnLabel);
+
+    if (remainingSlots <= 0) {
+      inviteToggleBtn.disabled = true;
+      inviteToggleBtn.title = `All ${maxFriends} friend slots are full. Remove a member to invite someone new.`;
+      sharedPoolState.inviteOpen = false;
+    } else {
+      inviteToggleBtn.addEventListener('click', () => {
+        sharedPoolState.inviteOpen = !sharedPoolState.inviteOpen;
+        renderSharedStoragePool(pool);
+      });
+    }
+    actionBar.appendChild(inviteToggleBtn);
+
+    if (remainingSlots <= 0) {
+      const fullHint = document.createElement('span');
+      fullHint.className = 'pool-hint';
+      fullHint.textContent = `All ${maxFriends} friend slots are full.`;
+      actionBar.appendChild(fullHint);
+    }
+    bodyEl.appendChild(actionBar);
+
+    // Invite Friend Form
+    if (sharedPoolState.inviteOpen && remainingSlots > 0) {
+      const form = document.createElement('div');
+      form.className = 'pool-invite-form';
+
+      const toggleRow = document.createElement('div');
+      toggleRow.className = 'pool-cap-toggle';
+
+      const btnUnlim = document.createElement('button');
+      btnUnlim.type = 'button';
+      btnUnlim.className = `pool-cap-opt${sharedPoolState.inviteMode === 'unlimited' ? ' is-active' : ''}`;
+      btnUnlim.textContent = 'Unlimited (Shared Pool)';
+      btnUnlim.addEventListener('click', () => {
+        sharedPoolState.inviteMode = 'unlimited';
+        renderSharedStoragePool(pool);
+      });
+
+      const btnCustom = document.createElement('button');
+      btnCustom.type = 'button';
+      btnCustom.className = `pool-cap-opt${sharedPoolState.inviteMode === 'custom' ? ' is-active' : ''}`;
+      btnCustom.textContent = 'Custom Cap (GB)';
+      btnCustom.addEventListener('click', () => {
+        sharedPoolState.inviteMode = 'custom';
+        renderSharedStoragePool(pool);
+      });
+
+      toggleRow.appendChild(btnUnlim);
+      toggleRow.appendChild(btnCustom);
+      form.appendChild(toggleRow);
+
+      const maxGbStr = (poolFree / POOL_BYTES_PER_GB).toFixed(1);
+      const hint = document.createElement('div');
+      hint.className = 'pool-hint';
+      hint.textContent = `Available to share: up to ${maxGbStr} GB (${formatBytes(poolFree)})`;
+      form.appendChild(hint);
+
+      const errorEl = document.createElement('div');
+      errorEl.className = 'pool-inline-error hidden';
+
+      let capInput = null;
+      if (sharedPoolState.inviteMode === 'custom') {
+        const inputRow = document.createElement('div');
+        inputRow.className = 'pool-cap-input-row';
+        capInput = document.createElement('input');
+        capInput.type = 'number';
+        capInput.className = 'pool-text-input';
+        capInput.min = '0.1';
+        capInput.step = '0.1';
+        capInput.placeholder = `Cap in GB (max ${maxGbStr})`;
+        capInput.value = sharedPoolState.inviteCapGb;
+        inputRow.appendChild(capInput);
+        form.appendChild(inputRow);
+      }
+
+      const submitBtn = document.createElement('button');
+      submitBtn.type = 'button';
+      submitBtn.className = 'btn-primary btn-xs';
+      submitBtn.textContent = 'Generate Invite Link';
+      submitBtn.style.alignSelf = 'flex-start';
+
+      const validateInviteCap = () => {
+        if (sharedPoolState.inviteMode !== 'custom') {
+          errorEl.classList.add('hidden');
+          errorEl.textContent = '';
+          submitBtn.disabled = false;
+          return true;
+        }
+        const raw = capInput ? capInput.value.trim() : '';
+        sharedPoolState.inviteCapGb = raw;
+        const gb = Number(raw);
+        if (poolFree <= 0) {
+          errorEl.textContent = 'No free storage available to allocate a custom cap.';
+          errorEl.classList.remove('hidden');
+          submitBtn.disabled = true;
+          return false;
+        }
+        if (!raw || !Number.isFinite(gb) || gb <= 0) {
+          errorEl.textContent = 'Enter a cap greater than 0 GB.';
+          errorEl.classList.remove('hidden');
+          submitBtn.disabled = true;
+          return false;
+        }
+        const capBytes = Math.round(gb * POOL_BYTES_PER_GB);
+        if (capBytes > poolFree) {
+          errorEl.textContent = `Cap exceeds available free space (max ${maxGbStr} GB).`;
+          errorEl.classList.remove('hidden');
+          submitBtn.disabled = true;
+          return false;
+        }
+        errorEl.classList.add('hidden');
+        errorEl.textContent = '';
+        submitBtn.disabled = false;
+        return true;
+      };
+
+      if (capInput) {
+        capInput.addEventListener('input', validateInviteCap);
+      }
+      validateInviteCap();
+
+      submitBtn.addEventListener('click', async () => {
+        if (!validateInviteCap()) return;
+        submitBtn.disabled = true;
+        try {
+          const payload = {
+            personalCapBytes:
+              sharedPoolState.inviteMode === 'custom'
+                ? Math.round(Number(sharedPoolState.inviteCapGb) * POOL_BYTES_PER_GB)
+                : null,
+          };
+          const res = await apiFetch('/api/storage-pool/invites', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || !data.invite || !data.invite.shareUrl) {
+            throw new Error(data.error || 'Could not create invite link');
+          }
+          sharedPoolState.lastInviteUrl = data.invite.shareUrl;
+          showToast('Invite link created!', 'mint');
+          renderSharedStoragePool(pool);
+        } catch (err) {
+          errorEl.textContent = (err && err.message) || 'Could not create invite link.';
+          errorEl.classList.remove('hidden');
+          submitBtn.disabled = false;
+        }
+      });
+
+      form.appendChild(errorEl);
+      form.appendChild(submitBtn);
+      bodyEl.appendChild(form);
+    }
+
+    // Generated Invite Link Result
+    if (sharedPoolState.lastInviteUrl) {
+      const resBox = document.createElement('div');
+      resBox.className = 'pool-invite-result';
+
+      const resLabel = document.createElement('div');
+      resLabel.className = 'pool-hint';
+      resLabel.style.fontWeight = '700';
+      resLabel.style.color = 'var(--ink)';
+      resLabel.textContent = 'Private Invite Link (valid 48 hours)';
+
+      const linkRow = document.createElement('div');
+      linkRow.className = 'pool-invite-link-row';
+
+      const linkInput = document.createElement('input');
+      linkInput.type = 'text';
+      linkInput.readOnly = true;
+      linkInput.className = 'pool-text-input';
+      linkInput.value = sharedPoolState.lastInviteUrl;
+      linkInput.addEventListener('focus', () => linkInput.select());
+
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'btn-primary btn-xs';
+      copyBtn.style.display = 'inline-flex';
+      copyBtn.style.alignItems = 'center';
+      copyBtn.style.gap = '6px';
+      copyBtn.appendChild(createPoolSvg('copy'));
+      const copyLbl = document.createElement('span');
+      copyLbl.textContent = 'Copy Link';
+      copyBtn.appendChild(copyLbl);
+      copyBtn.addEventListener('click', async () => {
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(sharedPoolState.lastInviteUrl);
+          } else {
+            linkInput.select();
+            document.execCommand('copy');
+          }
+          showToast('Invite link copied to clipboard.', 'mint');
+        } catch (_) {
+          linkInput.select();
+          showToast('Link selected — press Ctrl+C to copy.', 'mint');
+        }
+      });
+
+      linkRow.appendChild(linkInput);
+      linkRow.appendChild(copyBtn);
+      resBox.appendChild(resLabel);
+      resBox.appendChild(linkRow);
+      bodyEl.appendChild(resBox);
+    }
+
+    // Members List (Owner only)
+    if (members.length > 0) {
+      const listWrap = document.createElement('div');
+      listWrap.className = 'pool-members-list';
+
+      for (const m of members) {
+        const card = document.createElement('div');
+        card.className = 'pool-member-card';
+
+        const row = document.createElement('div');
+        row.className = 'pool-member-row';
+
+        const displayName = String(m.displayName || m.name || m.email || 'Member').trim();
+        const emailText = String(m.email || '').trim();
+        const initial = (displayName[0] || 'M').toUpperCase();
+
+        const avatar = document.createElement('div');
+        avatar.className = 'pool-avatar';
+        avatar.textContent = initial;
+
+        const info = document.createElement('div');
+        info.className = 'pool-member-info';
+
+        const nameEl = document.createElement('div');
+        nameEl.className = 'pool-member-name';
+        nameEl.textContent = displayName;
+        info.appendChild(nameEl);
+
+        if (emailText) {
+          const emailEl = document.createElement('div');
+          emailEl.className = 'pool-member-email';
+          emailEl.textContent = emailText;
+          emailEl.title = emailText;
+          info.appendChild(emailEl);
+        }
+
+        const usageRow = document.createElement('div');
+        usageRow.className = 'pool-member-usage';
+        const usedSpan = document.createElement('span');
+        usedSpan.textContent = `${formatBytes(m.usedBytes)} used`;
+        usageRow.appendChild(usedSpan);
+
+        const capBadge = document.createElement('span');
+        capBadge.className = 'pool-cap-badge';
+        const mCap = Number(m.personalCapBytes) || 0;
+        capBadge.textContent = mCap > 0 ? `Cap: ${formatBytes(mCap)}` : 'Unlimited';
+        usageRow.appendChild(capBadge);
+        info.appendChild(usageRow);
+
+        const actions = document.createElement('div');
+        actions.className = 'pool-member-actions';
+
+        const editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.className = 'btn-soft btn-xs';
+        editBtn.textContent = sharedPoolState.editingMemberId === m.userId ? 'Cancel' : 'Edit Cap';
+        editBtn.addEventListener('click', () => {
+          sharedPoolState.editingMemberId = sharedPoolState.editingMemberId === m.userId ? null : m.userId;
+          renderSharedStoragePool(pool);
+        });
+
+        const removeBtn = document.createElement('button');
+        removeBtn.type = 'button';
+        removeBtn.className = 'btn-danger btn-xs';
+        removeBtn.textContent = 'Remove';
+        removeBtn.addEventListener('click', () => {
+          openConfirmModal(
+            'Remove Member from Pool?',
+            `Remove ${displayName} from your Shared Storage Pool? Their photos and videos will NOT be deleted — they will simply return to their own storage plan.`,
+            async () => {
+              try {
+                const res = await apiFetch(`/api/storage-pool/members/${encodeURIComponent(m.userId)}`, {
+                  method: 'DELETE',
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(data.error || 'Could not remove member');
+                showToast(`${displayName} removed from pool.`, 'mint');
+                await loadSharedStoragePool();
+              } catch (err) {
+                showToast(err.message || 'Could not remove member', 'rose');
+              }
+            },
+            'Remove',
+            { danger: true }
+          );
+        });
+
+        actions.appendChild(editBtn);
+        actions.appendChild(removeBtn);
+
+        row.appendChild(avatar);
+        row.appendChild(info);
+        row.appendChild(actions);
+        card.appendChild(row);
+
+        // Inline Edit Cap Panel
+        if (sharedPoolState.editingMemberId === m.userId) {
+          const editBox = document.createElement('div');
+          editBox.className = 'pool-edit-cap-box';
+
+          let editMode = mCap > 0 ? 'custom' : 'unlimited';
+          const maxAllowedBytes = poolFree + Math.max(0, Number(m.usedBytes) || 0);
+          const maxAllowedGb = (maxAllowedBytes / POOL_BYTES_PER_GB).toFixed(1);
+
+          const editToggle = document.createElement('div');
+          editToggle.className = 'pool-cap-toggle';
+          const optUnlim = document.createElement('button');
+          optUnlim.type = 'button';
+          optUnlim.className = `pool-cap-opt${editMode === 'unlimited' ? ' is-active' : ''}`;
+          optUnlim.textContent = 'Unlimited';
+          const optCustom = document.createElement('button');
+          optCustom.type = 'button';
+          optCustom.className = `pool-cap-opt${editMode === 'custom' ? ' is-active' : ''}`;
+          optCustom.textContent = 'Custom Cap (GB)';
+          editToggle.appendChild(optUnlim);
+          editToggle.appendChild(optCustom);
+          editBox.appendChild(editToggle);
+
+          const editHint = document.createElement('div');
+          editHint.className = 'pool-hint';
+          editHint.textContent = `Available cap limit for ${displayName}: up to ${maxAllowedGb} GB`;
+          editBox.appendChild(editHint);
+
+          const editInputRow = document.createElement('div');
+          editInputRow.className = 'pool-cap-input-row';
+          const editInput = document.createElement('input');
+          editInput.type = 'number';
+          editInput.className = 'pool-text-input';
+          editInput.min = '0.1';
+          editInput.step = '0.1';
+          editInput.placeholder = `Cap in GB (max ${maxAllowedGb})`;
+          editInput.value = mCap > 0 ? (mCap / POOL_BYTES_PER_GB).toFixed(1) : '';
+          editInputRow.appendChild(editInput);
+          editInputRow.classList.toggle('hidden', editMode !== 'custom');
+          editBox.appendChild(editInputRow);
+
+          const editErr = document.createElement('div');
+          editErr.className = 'pool-inline-error hidden';
+          editBox.appendChild(editErr);
+
+          const saveCapBtn = document.createElement('button');
+          saveCapBtn.type = 'button';
+          saveCapBtn.className = 'btn-primary btn-xs';
+          saveCapBtn.textContent = 'Save Cap';
+          saveCapBtn.style.alignSelf = 'flex-start';
+
+          const validateEdit = () => {
+            if (editMode !== 'custom') {
+              editErr.classList.add('hidden');
+              saveCapBtn.disabled = false;
+              return true;
+            }
+            const gb = Number(editInput.value.trim());
+            if (!Number.isFinite(gb) || gb <= 0) {
+              editErr.textContent = 'Enter a cap greater than 0 GB.';
+              editErr.classList.remove('hidden');
+              saveCapBtn.disabled = true;
+              return false;
+            }
+            const capBytes = Math.round(gb * POOL_BYTES_PER_GB);
+            if (capBytes > maxAllowedBytes) {
+              editErr.textContent = `Cap exceeds available space (max ${maxAllowedGb} GB).`;
+              editErr.classList.remove('hidden');
+              saveCapBtn.disabled = true;
+              return false;
+            }
+            editErr.classList.add('hidden');
+            saveCapBtn.disabled = false;
+            return true;
+          };
+
+          optUnlim.addEventListener('click', () => {
+            editMode = 'unlimited';
+            optUnlim.classList.add('is-active');
+            optCustom.classList.remove('is-active');
+            editInputRow.classList.add('hidden');
+            validateEdit();
+          });
+          optCustom.addEventListener('click', () => {
+            editMode = 'custom';
+            optCustom.classList.add('is-active');
+            optUnlim.classList.remove('is-active');
+            editInputRow.classList.remove('hidden');
+            validateEdit();
+          });
+          editInput.addEventListener('input', validateEdit);
+          validateEdit();
+
+          saveCapBtn.addEventListener('click', async () => {
+            if (!validateEdit()) return;
+            saveCapBtn.disabled = true;
+            try {
+              const payload = {
+                personalCapBytes:
+                  editMode === 'custom' ? Math.round(Number(editInput.value.trim()) * POOL_BYTES_PER_GB) : null,
+              };
+              const res = await apiFetch(`/api/storage-pool/members/${encodeURIComponent(m.userId)}`, {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+              });
+              const data = await res.json().catch(() => ({}));
+              if (!res.ok) throw new Error(data.error || 'Could not update cap');
+              sharedPoolState.editingMemberId = null;
+              showToast('Member storage cap updated.', 'mint');
+              await loadSharedStoragePool();
+            } catch (err) {
+              editErr.textContent = (err && err.message) || 'Could not update cap.';
+              editErr.classList.remove('hidden');
+              saveCapBtn.disabled = false;
+            }
+          });
+
+          editBox.appendChild(saveCapBtn);
+          card.appendChild(editBox);
+        }
+
+        listWrap.appendChild(card);
+      }
+      bodyEl.appendChild(listWrap);
+    }
+
+    // Manual Join with Invite Link (shown when user is not yet sharing with anyone)
+    if (friendCount === 0) {
+      const joinBox = document.createElement('div');
+      joinBox.className = 'pool-join-box';
+
+      const joinLabel = document.createElement('div');
+      joinLabel.className = 'pool-hint';
+      joinLabel.textContent = 'Have an invite link from a friend? Join their Shared Storage Pool:';
+      joinBox.appendChild(joinLabel);
+
+      const joinRow = document.createElement('div');
+      joinRow.className = 'pool-join-row';
+
+      const joinInput = document.createElement('input');
+      joinInput.type = 'text';
+      joinInput.className = 'pool-text-input';
+      joinInput.id = 'poolJoinInviteInput';
+      joinInput.placeholder = 'Paste invite link or token…';
+      joinInput.autocomplete = 'off';
+
+      const joinBtn = document.createElement('button');
+      joinBtn.type = 'button';
+      joinBtn.className = 'btn-soft btn-xs';
+      joinBtn.id = 'poolJoinInviteBtn';
+      joinBtn.style.display = 'inline-flex';
+      joinBtn.style.alignItems = 'center';
+      joinBtn.style.gap = '6px';
+      joinBtn.appendChild(createPoolSvg('link'));
+      const joinBtnLbl = document.createElement('span');
+      joinBtnLbl.textContent = 'Join Pool';
+      joinBtn.appendChild(joinBtnLbl);
+
+      const joinErr = document.createElement('div');
+      joinErr.className = 'pool-inline-error hidden';
+
+      joinBtn.addEventListener('click', async () => {
+        const token = extractPoolInviteToken(joinInput.value);
+        if (!token) {
+          joinErr.textContent = 'Paste a valid invite link or token first.';
+          joinErr.classList.remove('hidden');
+          return;
+        }
+        joinErr.classList.add('hidden');
+        joinBtn.disabled = true;
+        try {
+          const res = await apiFetch('/api/storage-pool/join', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ token }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error || 'Could not join storage pool');
+          joinInput.value = '';
+          sharedPoolState.inviteOpen = false;
+          sharedPoolState.lastInviteUrl = '';
+          showToast(`Joined ${data.ownerName || 'shared'} storage pool!`, 'mint');
+          await loadSharedStoragePool();
+          await syncProfileStorageAfterPoolChange();
+        } catch (err) {
+          joinErr.textContent = (err && err.message) || 'Invalid or expired invite link.';
+          joinErr.classList.remove('hidden');
+          joinBtn.disabled = false;
+        }
+      });
+
+      joinRow.appendChild(joinInput);
+      joinRow.appendChild(joinBtn);
+      joinBox.appendChild(joinRow);
+      joinBox.appendChild(joinErr);
+      bodyEl.appendChild(joinBox);
+    }
+  }
+
   async function openAccountSecurityModal() {
     const modal = $('accountSecurityModal');
     const list = $('accountSessionsList');
@@ -1480,6 +2263,7 @@
     }
     list.innerHTML = '<div class="muted-text" style="padding:8px 0;">Loading active devices…</div>';
     modal.classList.remove('hidden');
+    loadSharedStoragePool();
     try {
       const res = await apiFetch('/api/auth/sessions');
       const data = await res.json().catch(() => ({}));

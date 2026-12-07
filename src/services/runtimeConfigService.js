@@ -17,6 +17,12 @@ const RUNTIME_CONFIG_FILENAME = 'runtime-config.json';
 const EDITABLE_KEYS = [
   'clientGatewayUrl',
   'clientFallbackGatewayUrls',
+  'storageMode',
+  'directNodeMedia',
+  'homeNodeUrl',
+  'homeNodeApiKey',
+  'hybridPrimaryTarget',
+  'hybridFallbackToS3',
   's3Endpoint',
   's3Region',
   's3Bucket',
@@ -30,7 +36,7 @@ const EDITABLE_KEYS = [
   's3SecretAccessKey',
 ];
 
-const SECRET_KEYS = new Set(['s3AccessKeyId', 's3SecretAccessKey']);
+const SECRET_KEYS = new Set(['s3AccessKeyId', 's3SecretAccessKey', 'homeNodeApiKey']);
 
 function maskKeyPreview(raw) {
   const s = String(raw || '').trim();
@@ -50,6 +56,21 @@ function validateHttpsUrl(raw, fieldName) {
   }
   if (parsed.protocol !== 'https:') {
     throw new Error(`${fieldName} must use https://.`);
+  }
+  return trimmed;
+}
+
+function validateHttpOrHttpsUrl(raw, fieldName) {
+  const trimmed = String(raw || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`${fieldName} must be a valid http:// or https:// URL.`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`${fieldName} must use http:// or https://.`);
   }
   return trimmed;
 }
@@ -89,6 +110,12 @@ function snapshotBaseConfig(config) {
     clientFallbackGatewayUrls: Array.isArray(config.clientFallbackGatewayUrls)
       ? [...config.clientFallbackGatewayUrls]
       : [],
+    storageMode: String(config.storageMode || 's3'),
+    directNodeMedia: Boolean(config.directNodeMedia),
+    homeNodeUrl: String((config.homeNode && config.homeNode.url) || ''),
+    homeNodeApiKey: String((config.homeNode && config.homeNode.apiKey) || ''),
+    hybridPrimaryTarget: String(config.hybridPrimaryTarget || 'home_node'),
+    hybridFallbackToS3: config.hybridFallbackToS3 !== false,
     s3Endpoint: String((config.s3 && config.s3.endpoint) || ''),
     s3Region: String((config.s3 && config.s3.region) || 'us-east-1'),
     s3Bucket: String((config.s3 && config.s3.bucket) || ''),
@@ -149,6 +176,14 @@ class RuntimeConfigService {
     this.config.clientFallbackGatewayUrls = Array.isArray(this._effectiveValue('clientFallbackGatewayUrls'))
       ? [...this._effectiveValue('clientFallbackGatewayUrls')]
       : [];
+
+    this.config.storageMode = String(this._effectiveValue('storageMode') || 's3');
+    this.config.directNodeMedia = Boolean(this._effectiveValue('directNodeMedia'));
+    if (!this.config.homeNode) this.config.homeNode = {};
+    this.config.homeNode.url = String(this._effectiveValue('homeNodeUrl') || '');
+    this.config.homeNode.apiKey = String(this._effectiveValue('homeNodeApiKey') || '');
+    this.config.hybridPrimaryTarget = String(this._effectiveValue('hybridPrimaryTarget') || 'home_node');
+    this.config.hybridFallbackToS3 = Boolean(this._effectiveValue('hybridFallbackToS3'));
 
     if (!this.config.s3) this.config.s3 = {};
     this.config.s3.endpoint = String(this._effectiveValue('s3Endpoint') || '');
@@ -211,6 +246,36 @@ class RuntimeConfigService {
           break;
         case 'clientFallbackGatewayUrls':
           normalized.clientFallbackGatewayUrls = parseFallbackUrls(rawVal);
+          break;
+        case 'storageMode': {
+          const mode = String(rawVal || '').trim().toLowerCase();
+          if (mode !== 's3' && mode !== 'home_node' && mode !== 'hybrid') {
+            throw new Error('storageMode must be "s3", "home_node", or "hybrid".');
+          }
+          normalized.storageMode = mode;
+          break;
+        }
+        case 'directNodeMedia':
+          normalized.directNodeMedia = parseStrictBoolean(rawVal, 'directNodeMedia');
+          break;
+        case 'homeNodeUrl':
+          normalized.homeNodeUrl = validateHttpOrHttpsUrl(rawVal, 'homeNodeUrl');
+          break;
+        case 'homeNodeApiKey': {
+          const trimmed = String(rawVal || '').trim();
+          if (trimmed) normalized.homeNodeApiKey = trimmed;
+          break;
+        }
+        case 'hybridPrimaryTarget': {
+          const target = String(rawVal || '').trim().toLowerCase();
+          if (target !== 'home_node' && target !== 's3') {
+            throw new Error('hybridPrimaryTarget must be "home_node" or "s3".');
+          }
+          normalized.hybridPrimaryTarget = target;
+          break;
+        }
+        case 'hybridFallbackToS3':
+          normalized.hybridFallbackToS3 = parseStrictBoolean(rawVal, 'hybridFallbackToS3');
           break;
         case 's3Endpoint':
           normalized.s3Endpoint = validateHttpsUrl(rawVal, 's3Endpoint');
@@ -324,6 +389,13 @@ class RuntimeConfigService {
       clientFallbackGatewayUrls: Array.isArray(this.config.clientFallbackGatewayUrls)
         ? [...this.config.clientFallbackGatewayUrls]
         : [],
+      storageMode: this.config.storageMode || 's3',
+      directNodeMedia: Boolean(this.config.directNodeMedia),
+      homeNodeUrl: (this.config.homeNode && this.config.homeNode.url) || '',
+      hasHomeNodeApiKey: Boolean(this.config.homeNode && this.config.homeNode.apiKey),
+      homeNodeApiKeyPreview: maskKeyPreview(this.config.homeNode && this.config.homeNode.apiKey),
+      hybridPrimaryTarget: this.config.hybridPrimaryTarget || 'home_node',
+      hybridFallbackToS3: this.config.hybridFallbackToS3 !== false,
       s3Endpoint: (this.config.s3 && this.config.s3.endpoint) || '',
       s3Region: (this.config.s3 && this.config.s3.region) || 'us-east-1',
       s3Bucket: (this.config.s3 && this.config.s3.bucket) || '',
@@ -353,6 +425,7 @@ class RuntimeConfigService {
       this._hasOverride('s3AccessKeyId') || this._hasOverride('s3SecretAccessKey')
         ? 'override'
         : 'env';
+    sources.homeNodeApiKey = this._hasOverride('homeNodeApiKey') ? 'override' : 'env';
 
     const envDefaults = {};
     for (const key of EDITABLE_KEYS) {
@@ -375,4 +448,5 @@ module.exports = {
   EDITABLE_KEYS,
   maskKeyPreview,
   validateHttpsUrl,
+  validateHttpOrHttpsUrl,
 };

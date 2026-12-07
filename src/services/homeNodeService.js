@@ -1,0 +1,540 @@
+/**
+ * HOME STORAGE NODE SERVICE (Tailscale / VPN Proxied Storage + Cached Health)
+ *
+ * Allows the VPS Gateway to transparently stream uploads (`PUT`), downloads (`GET` with HTTP
+ * `Range` pass-through), and permanent deletions (`DELETE`) to an internal Home Storage Node
+ * (e.g., `http://100.104.10.46:3000`) authenticated with `X-Node-Key`.
+ *
+ * Security: `HOME_NODE_URL` and `HOME_NODE_API_KEY` are strictly server-only and NEVER
+ * exposed to regular mobile/web clients.
+ */
+
+const http = require('http');
+const https = require('https');
+const crypto = require('crypto');
+const { Transform } = require('stream');
+
+const HEALTH_CACHE_TTL_MS = 15_000;
+const DEFAULT_HEALTH_TIMEOUT_MS = 1_500;
+const EPHEMERAL_PUT_SECRET = crypto.randomBytes(32).toString('hex');
+
+const healthCache = new Map();
+
+function normalizeBaseUrl(raw) {
+  return String(raw || '').trim().replace(/\/+$/, '');
+}
+
+function getHomeNodeSettings(configOrObj) {
+  if (!configOrObj || typeof configOrObj !== 'object') {
+    return { url: '', apiKey: '' };
+  }
+  if (configOrObj.homeNode && typeof configOrObj.homeNode === 'object') {
+    return {
+      url: normalizeBaseUrl(configOrObj.homeNode.url),
+      apiKey: String(configOrObj.homeNode.apiKey || '').trim(),
+    };
+  }
+  return {
+    url: normalizeBaseUrl(configOrObj.url || configOrObj.homeNodeUrl),
+    apiKey: String(configOrObj.apiKey || configOrObj.homeNodeApiKey || '').trim(),
+  };
+}
+
+function isHomeNodeConfigured(configOrObj) {
+  const { url } = getHomeNodeSettings(configOrObj);
+  return Boolean(url);
+}
+
+function resetHomeNodeHealthCache() {
+  healthCache.clear();
+}
+
+function buildHomeNodeFileUrl(baseUrl, nodePath) {
+  const cleanBase = normalizeBaseUrl(baseUrl);
+  const encodedPath = String(nodePath || '')
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '')
+    .split('/')
+    .filter(Boolean)
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+  return `${cleanBase}/files/${encodedPath}`;
+}
+
+/**
+ * Lightweight cached health check (`GET ${HOME_NODE_URL}/health`, 1500ms timeout, 15s cache).
+ */
+async function checkHomeNodeHealth(configOrObj, { force = false, timeoutMs = DEFAULT_HEALTH_TIMEOUT_MS } = {}) {
+  const { url, apiKey } = getHomeNodeSettings(configOrObj);
+  if (!url) {
+    return {
+      configured: false,
+      online: false,
+      latencyMs: null,
+      checkedAt: new Date().toISOString(),
+      error: 'HOME_NODE_URL is not configured.',
+      cached: false,
+    };
+  }
+
+  const now = Date.now();
+  const cached = healthCache.get(url);
+  if (!force && cached && cached.expiresAt > now) {
+    return { ...cached.result, cached: true };
+  }
+
+  const startedAt = Date.now();
+  const targetUrl = `${url}/health`;
+  const headers = {};
+  if (apiKey) headers['X-Node-Key'] = apiKey;
+
+  const result = await new Promise((resolve) => {
+    let parsed;
+    try {
+      parsed = new URL(targetUrl);
+    } catch (err) {
+      return resolve({
+        configured: true,
+        online: false,
+        latencyMs: null,
+        checkedAt: new Date().toISOString(),
+        error: `Invalid HOME_NODE_URL: ${err.message}`,
+        cached: false,
+      });
+    }
+
+    const transport = parsed.protocol === 'https:' ? https : http;
+    let settled = false;
+    const finish = (payload) => {
+      if (settled) return;
+      settled = true;
+      resolve(payload);
+    };
+
+    const req = transport.request(
+      parsed,
+      { method: 'GET', headers, timeout: timeoutMs },
+      (res) => {
+        res.resume();
+        const latencyMs = Math.max(0, Date.now() - startedAt);
+        const ok = res.statusCode >= 200 && res.statusCode < 300;
+        finish({
+          configured: true,
+          online: ok,
+          statusCode: res.statusCode,
+          latencyMs,
+          checkedAt: new Date().toISOString(),
+          error: ok ? null : `Home node returned HTTP ${res.statusCode}`,
+          cached: false,
+        });
+      }
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error(`Timed out after ${timeoutMs}ms`));
+    });
+    req.on('error', (err) => {
+      finish({
+        configured: true,
+        online: false,
+        latencyMs: null,
+        checkedAt: new Date().toISOString(),
+        error: (err && err.message) || 'Connection failed',
+        cached: false,
+      });
+    });
+    req.end();
+  });
+
+  healthCache.set(url, {
+    result,
+    expiresAt: Date.now() + HEALTH_CACHE_TTL_MS,
+  });
+  return result;
+}
+
+/**
+ * Resolves the active upload backend ('s3' | 'home_node') based on `STORAGE_MODE`,
+ * `HYBRID_PRIMARY_TARGET`, `HYBRID_FALLBACK_TO_S3`, and cached Home Node health.
+ */
+async function resolveUploadBackend(config, { s3Available = false, forceHealth = false } = {}) {
+  const mode = String((config && config.storageMode) || 's3').trim().toLowerCase();
+  const homeConfigured = isHomeNodeConfigured(config);
+
+  if (mode === 's3') {
+    return { backend: 's3', mode, reason: 'storage_mode_s3' };
+  }
+
+  if (mode === 'home_node') {
+    if (!homeConfigured) {
+      return {
+        backend: 'home_node',
+        mode,
+        online: false,
+        reason: 'home_node_unconfigured',
+        error: 'HOME_NODE_URL is not configured.',
+      };
+    }
+    const health = await checkHomeNodeHealth(config, { force: forceHealth });
+    return {
+      backend: 'home_node',
+      mode,
+      online: health.online,
+      health,
+      reason: health.online ? 'storage_mode_home_node' : 'home_node_offline',
+    };
+  }
+
+  // Hybrid mode
+  const primary =
+    config && config.directNodeMedia === true
+      ? 'home_node'
+      : String((config && config.hybridPrimaryTarget) || 'home_node').trim().toLowerCase() === 's3'
+        ? 's3'
+        : 'home_node';
+  const fallbackToS3 = !config || config.hybridFallbackToS3 !== false;
+
+  if (primary === 's3') {
+    if (s3Available) {
+      return { backend: 's3', mode, reason: 'hybrid_primary_s3' };
+    }
+    if (homeConfigured) {
+      const health = await checkHomeNodeHealth(config, { force: forceHealth });
+      if (health.online) {
+        return { backend: 'home_node', mode, online: true, health, reason: 'hybrid_fallback_home_node' };
+      }
+      return { backend: 's3', mode, online: false, health, reason: 'hybrid_s3_unconfigured_home_offline' };
+    }
+    return { backend: 's3', mode, reason: 'hybrid_primary_s3' };
+  }
+
+  // Hybrid primary = home_node
+  if (homeConfigured) {
+    const health = await checkHomeNodeHealth(config, { force: forceHealth });
+    if (health.online) {
+      return { backend: 'home_node', mode, online: true, health, reason: 'hybrid_primary_home_node' };
+    }
+    if (fallbackToS3 && s3Available) {
+      return { backend: 's3', mode, online: false, health, reason: 'hybrid_fallback_s3' };
+    }
+    return { backend: 'home_node', mode, online: false, health, reason: 'home_node_offline_no_fallback' };
+  }
+
+  if (fallbackToS3 && s3Available) {
+    return { backend: 's3', mode, online: false, reason: 'hybrid_fallback_s3_unconfigured' };
+  }
+  return { backend: 'home_node', mode, online: false, reason: 'home_node_unconfigured' };
+}
+
+/**
+ * Streams an incoming HTTP body directly to `${HOME_NODE_URL}/files/${nodePath}` via `PUT`
+ * without buffering the file in RAM, while calculating live SHA-256 and byte length.
+ */
+async function putStreamToHomeNode({
+  config,
+  nodePath,
+  readableStream,
+  contentLength = null,
+  contentType = 'application/octet-stream',
+  expectedHash = '',
+  timeoutMs = 10 * 60 * 1000,
+}) {
+  const { url, apiKey } = getHomeNodeSettings(config);
+  if (!url) {
+    const err = new Error('HOME_NODE_URL is not configured.');
+    err.statusCode = 503;
+    throw err;
+  }
+
+  const targetUrl = buildHomeNodeFileUrl(url, nodePath);
+  const parsed = new URL(targetUrl);
+  const transport = parsed.protocol === 'https:' ? https : http;
+
+  const headers = {
+    'Content-Type': contentType || 'application/octet-stream',
+  };
+  if (apiKey) headers['X-Node-Key'] = apiKey;
+  if (expectedHash) headers['X-File-Sha256'] = String(expectedHash).trim().toLowerCase();
+  if (Number.isFinite(Number(contentLength)) && Number(contentLength) >= 0) {
+    headers['Content-Length'] = String(Math.floor(Number(contentLength)));
+  }
+
+  const hasher = crypto.createHash('sha256');
+  let bytesStreamed = 0;
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    const succeed = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+
+    const upReq = transport.request(
+      parsed,
+      { method: 'PUT', headers, timeout: timeoutMs },
+      (upRes) => {
+        const chunks = [];
+        upRes.on('data', (c) => {
+          if (chunks.length < 32) chunks.push(c);
+        });
+        upRes.on('end', () => {
+          const rawBody = Buffer.concat(chunks).toString('utf8');
+          if (upRes.statusCode >= 200 && upRes.statusCode < 300) {
+            succeed({
+              statusCode: upRes.statusCode,
+              sha256: hasher.digest('hex'),
+              size: bytesStreamed,
+              nodePath,
+              responseBody: rawBody,
+            });
+          } else {
+            const err = new Error(`Home node PUT failed with HTTP ${upRes.statusCode}: ${rawBody.slice(0, 200)}`);
+            err.statusCode = upRes.statusCode === 401 || upRes.statusCode === 403 ? 502 : upRes.statusCode || 502;
+            fail(err);
+          }
+        });
+      }
+    );
+
+    upReq.on('timeout', () => {
+      upReq.destroy(new Error('Home node PUT timed out'));
+    });
+    upReq.on('error', (err) => {
+      err.statusCode = err.statusCode || 502;
+      fail(err);
+    });
+
+    const meter = new Transform({
+      transform(chunk, _enc, cb) {
+        bytesStreamed += chunk.length;
+        hasher.update(chunk);
+        cb(null, chunk);
+      },
+    });
+
+    readableStream.on('error', (err) => {
+      upReq.destroy(err);
+      fail(err);
+    });
+    meter.on('error', (err) => {
+      upReq.destroy(err);
+      fail(err);
+    });
+
+    readableStream.pipe(meter).pipe(upReq);
+  });
+}
+
+/**
+ * Streams a file from `${HOME_NODE_URL}/files/${nodePath}` through the VPS Gateway to `res`,
+ * forwarding `Range`, `Content-Type`, `Content-Length`, `Content-Range`, and `Accept-Ranges`
+ * headers so mobile/web video players scrub smoothly.
+ */
+async function streamFromHomeNode({
+  config,
+  nodePath,
+  req,
+  res,
+  contentType = 'application/octet-stream',
+  contentDisposition = null,
+  masterHash = null,
+  timeoutMs = 30_000,
+}) {
+  const { url, apiKey } = getHomeNodeSettings(config);
+  if (!url) {
+    const err = new Error('HOME_NODE_URL is not configured.');
+    err.statusCode = 503;
+    throw err;
+  }
+
+  const targetUrl = buildHomeNodeFileUrl(url, nodePath);
+  const parsed = new URL(targetUrl);
+  const transport = parsed.protocol === 'https:' ? https : http;
+
+  const headers = {};
+  if (apiKey) headers['X-Node-Key'] = apiKey;
+  if (req && req.headers && req.headers.range) {
+    headers.Range = req.headers.range;
+  }
+  if (req && req.headers && req.headers['if-none-match']) {
+    headers['If-None-Match'] = req.headers['if-none-match'];
+  }
+
+  const method = req && req.method === 'HEAD' ? 'HEAD' : 'GET';
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(true);
+    };
+
+    const upReq = transport.request(
+      parsed,
+      { method, headers, timeout: timeoutMs },
+      (upRes) => {
+        if (upRes.statusCode === 404) {
+          upRes.resume();
+          if (!res.headersSent) {
+            res.status(404).json({ success: false, error: 'Photo file not found on home storage node.' });
+          }
+          return finish();
+        }
+        if (upRes.statusCode >= 500 || upRes.statusCode === 401 || upRes.statusCode === 403) {
+          upRes.resume();
+          if (!res.headersSent) {
+            res.status(502).json({
+              success: false,
+              error: `Home storage node returned HTTP ${upRes.statusCode}.`,
+            });
+          }
+          return finish();
+        }
+
+        const forwardHeaders = {
+          'Content-Type': upRes.headers['content-type'] || contentType || 'application/octet-stream',
+          'Accept-Ranges': upRes.headers['accept-ranges'] || 'bytes',
+          'Cache-Control': 'private, max-age=31536000, immutable',
+        };
+        if (upRes.headers['content-length']) forwardHeaders['Content-Length'] = upRes.headers['content-length'];
+        if (upRes.headers['content-range']) forwardHeaders['Content-Range'] = upRes.headers['content-range'];
+        if (upRes.headers.etag) forwardHeaders.ETag = upRes.headers.etag;
+        if (contentDisposition) forwardHeaders['Content-Disposition'] = contentDisposition;
+        if (masterHash) forwardHeaders['X-Master-Sha256'] = masterHash;
+        forwardHeaders['X-Storage-Backend'] = 'home_node';
+
+        res.writeHead(upRes.statusCode || 200, forwardHeaders);
+        if (method === 'HEAD') {
+          upRes.resume();
+          res.end();
+          return finish();
+        }
+
+        const onClose = () => {
+          upReq.destroy();
+          upRes.destroy();
+          finish();
+        };
+        res.once('close', onClose);
+        upRes.on('error', (err) => {
+          res.removeListener('close', onClose);
+          finish(err);
+        });
+        upRes.on('end', () => {
+          res.removeListener('close', onClose);
+          finish();
+        });
+        upRes.pipe(res);
+      }
+    );
+
+    upReq.on('timeout', () => {
+      upReq.destroy(new Error('Home node stream timed out'));
+    });
+    upReq.on('error', (err) => {
+      if (!res.headersSent) {
+        res.status(502).json({
+          success: false,
+          error: `Home storage node unreachable: ${err.message}`,
+        });
+        return finish();
+      }
+      return finish(err);
+    });
+    upReq.end();
+  });
+}
+
+/**
+ * Deletes a file from `${HOME_NODE_URL}/files/${nodePath}` via `DELETE`.
+ */
+async function deleteFromHomeNode({ config, nodePath, timeoutMs = 10_000 }) {
+  const { url, apiKey } = getHomeNodeSettings(config);
+  if (!url || !nodePath) return { deleted: false, skipped: true };
+
+  const targetUrl = buildHomeNodeFileUrl(url, nodePath);
+  const parsed = new URL(targetUrl);
+  const transport = parsed.protocol === 'https:' ? https : http;
+  const headers = {};
+  if (apiKey) headers['X-Node-Key'] = apiKey;
+
+  return new Promise((resolve, reject) => {
+    const req = transport.request(
+      parsed,
+      { method: 'DELETE', headers, timeout: timeoutMs },
+      (res) => {
+        res.resume();
+        if ((res.statusCode >= 200 && res.statusCode < 300) || res.statusCode === 404) {
+          resolve({ deleted: true, statusCode: res.statusCode });
+        } else {
+          const err = new Error(`Home node DELETE failed with HTTP ${res.statusCode}`);
+          err.statusCode = res.statusCode;
+          reject(err);
+        }
+      }
+    );
+    req.on('timeout', () => req.destroy(new Error('Home node DELETE timed out')));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+function getGatewayPutSecret(config) {
+  return String((config && config.authSessionSecret) || EPHEMERAL_PUT_SECRET);
+}
+
+function createGatewayPutToken(payload, config) {
+  const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getGatewayPutSecret(config))
+    .update(body)
+    .digest('base64url');
+  return `${body}.${sig}`;
+}
+
+function verifyGatewayPutToken(token, config) {
+  const raw = String(token || '').trim();
+  const dotIdx = raw.indexOf('.');
+  if (dotIdx <= 0) return null;
+  const body = raw.slice(0, dotIdx);
+  const sig = raw.slice(dotIdx + 1);
+  const expected = crypto
+    .createHmac('sha256', getGatewayPutSecret(config))
+    .update(body)
+    .digest('base64url');
+  const a = Buffer.from(sig, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (parsed.exp && Date.now() > Number(parsed.exp)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+module.exports = {
+  HEALTH_CACHE_TTL_MS,
+  DEFAULT_HEALTH_TIMEOUT_MS,
+  getHomeNodeSettings,
+  isHomeNodeConfigured,
+  resetHomeNodeHealthCache,
+  buildHomeNodeFileUrl,
+  checkHomeNodeHealth,
+  resolveUploadBackend,
+  putStreamToHomeNode,
+  streamFromHomeNode,
+  deleteFromHomeNode,
+  createGatewayPutToken,
+  verifyGatewayPutToken,
+};

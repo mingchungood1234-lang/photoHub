@@ -9784,4 +9784,313 @@ test('83. Pool owned by a 10 GB user stays strictly 10 GB after a second 10 GB u
   assert.equal(ownerPool50.pool.totalQuotaBytes, 50_000_000_000);
   assert.equal(friendPool50.pool.totalQuotaBytes, 50_000_000_000);
   assert.equal(friendMe50.storage.quotaBytes, 50_000_000_000);
+
+  // 4. Friend slot metadata & Web Gallery Shared Storage Pool UI assertions
+  assert.equal(ownerPoolBefore.pool.friendCount, 0);
+  assert.equal(ownerPoolBefore.pool.maxFriends, 5);
+  assert.equal(ownerPoolBefore.pool.remainingFriendSlots, 5);
+  assert.equal(ownerPool50.pool.friendCount, 1);
+  assert.equal(ownerPool50.pool.maxFriends, 5);
+  assert.equal(ownerPool50.pool.remainingFriendSlots, 4);
+  assert.equal(friendPool50.pool.role, 'member');
+  assert.equal(friendPool50.pool.members, undefined);
+
+  const webHtml = await fsp.readFile(path.resolve(__dirname, '..', 'src', 'views', 'web', 'index.html'), 'utf8');
+  const webCss = await fsp.readFile(path.resolve(__dirname, '..', 'src', 'views', 'web', 'styles.css'), 'utf8');
+  const webJs = await fsp.readFile(path.resolve(__dirname, '..', 'src', 'views', 'web', 'app.js'), 'utf8');
+  assert.ok(webHtml.includes('id="accountSharedStorageCard"'));
+  assert.ok(webHtml.includes("Only storage space is shared. Everyone's photos and videos stay 100% private."));
+  assert.ok(webCss.includes('#D96B27') && webCss.includes('#4A7C9B') && webCss.includes('#EFE6DC'));
+  assert.ok(webJs.includes('loadSharedStoragePool') && webJs.includes('/api/storage-pool/invites'));
+});
+
+test('84. Server-Driven Hybrid Storage: home_node streaming + Range proxy, S3 auto-failover + 302 redirect, delete dispatch, and zero client leakage', async (t) => {
+  const { resetHomeNodeHealthCache } = require('../src/services/homeNodeService');
+  resetHomeNodeHealthCache();
+
+  // 1. Mock Home Storage Node (validates X-Node-Key, supports /health, PUT/GET+Range/DELETE /files/*)
+  const homeFiles = new Map();
+  let homeHealthy = true;
+  let homeDeleteCount = 0;
+  const HOME_SECRET = 'super-secret-tailscale-node-key-84';
+
+  const homeServer = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    if (req.headers['x-node-key'] !== HOME_SECRET) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Unauthorized node key' }));
+      return;
+    }
+    if (u.pathname === '/health') {
+      if (!homeHealthy) {
+        res.writeHead(503);
+        res.end('offline');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (u.pathname.startsWith('/files/')) {
+      const key = decodeURIComponent(u.pathname.slice('/files/'.length));
+      if (req.method === 'PUT') {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          homeFiles.set(key, Buffer.concat(chunks));
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ stored: true, key }));
+        });
+        return;
+      }
+      if (req.method === 'GET' || req.method === 'HEAD') {
+        const buf = homeFiles.get(key);
+        if (!buf) {
+          res.writeHead(404);
+          res.end('not found');
+          return;
+        }
+        const range = req.headers.range;
+        if (range && /^bytes=(\d+)-(\d*)$/.test(range)) {
+          const m = range.match(/^bytes=(\d+)-(\d*)$/);
+          const start = Number(m[1]);
+          const end = m[2] ? Math.min(buf.length - 1, Number(m[2])) : buf.length - 1;
+          const slice = buf.subarray(start, end + 1);
+          res.writeHead(206, {
+            'Content-Type': 'video/mp4',
+            'Accept-Ranges': 'bytes',
+            'Content-Range': `bytes ${start}-${end}/${buf.length}`,
+            'Content-Length': String(slice.length),
+          });
+          res.end(req.method === 'HEAD' ? undefined : slice);
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': 'video/mp4',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(buf.length),
+        });
+        res.end(req.method === 'HEAD' ? undefined : buf);
+        return;
+      }
+      if (req.method === 'DELETE') {
+        homeFiles.delete(key);
+        homeDeleteCount += 1;
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => homeServer.listen(0, '127.0.0.1', resolve));
+  const homeUrl = `http://127.0.0.1:${homeServer.address().port}`;
+
+  // 2. Mock S3 server
+  const s3Objects = new Map();
+  const s3Server = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    const key = decodeURIComponent(u.pathname.replace(/^\/test-bucket\//, ''));
+    if (req.method === 'PUT') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        s3Objects.set(key, Buffer.concat(chunks));
+        res.writeHead(200, { ETag: '"mock-etag"' });
+        res.end();
+      });
+      return;
+    }
+    if (req.method === 'HEAD') {
+      const buf = s3Objects.get(key);
+      if (!buf) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Length': String(buf.length), ETag: '"mock-etag"' });
+      res.end();
+      return;
+    }
+    if (req.method === 'DELETE') {
+      s3Objects.delete(key);
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(200);
+    res.end();
+  });
+
+  await new Promise((resolve) => s3Server.listen(0, '127.0.0.1', resolve));
+  const s3Url = `http://127.0.0.1:${s3Server.address().port}`;
+
+  const ctx = await startTestServer({
+    adminKey: 'hybrid-admin-key-84',
+    userKeys: 'alice_hybrid:alice',
+    storageBackend: 's3',
+    storageMode: 'hybrid',
+    directNodeMedia: false,
+    homeNodeUrl: homeUrl,
+    homeNodeApiKey: HOME_SECRET,
+    hybridPrimaryTarget: 'home_node',
+    hybridFallbackToS3: true,
+    s3Endpoint: s3Url,
+    s3Region: 'us-east-1',
+    s3Bucket: 'test-bucket',
+    s3AccessKeyId: 'AKIAHYBRID84',
+    s3SecretAccessKey: 'SECRET_HYBRID_84',
+    s3ForcePathStyle: true,
+    s3StreamProxy: false,
+    s3ConfirmVerifyMode: 'head',
+    rateLimitEnabled: false,
+  });
+
+  t.after(async () => {
+    resetHomeNodeHealthCache();
+    await ctx.cleanup();
+    await new Promise((r) => homeServer.close(r));
+    await new Promise((r) => s3Server.close(r));
+  });
+
+  const userHeaders = { 'X-API-Key': 'alice_hybrid', 'Content-Type': 'application/json' };
+  const adminHeaders = { 'X-Admin-Key': 'hybrid-admin-key-84', 'Content-Type': 'application/json' };
+
+  // A) Admin test-home-node reports online + latency
+  const testOnlineRes = await (await ctx.request('/api/admin/test-home-node', {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({}),
+  })).json();
+  assert.equal(testOnlineRes.success, true);
+  assert.equal(testOnlineRes.result.online, true);
+  assert.equal(typeof testOnlineRes.result.latencyMs, 'number');
+
+  // B) Hybrid mode with healthy Home Node -> routes presign to gateway_proxy -> PUT -> confirm -> home_node
+  const homePayload = Buffer.from('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-HOME-VIDEO');
+  const homeSha = crypto.createHash('sha256').update(homePayload).digest('hex');
+
+  const presignHome = await (await ctx.request('/api/upload/presign', {
+    method: 'POST',
+    headers: userHeaders,
+    body: JSON.stringify({
+      fileName: 'CLIP_HOME.MP4',
+      mimeType: 'video/mp4',
+      expectedHash: homeSha,
+      fileSize: homePayload.length,
+    }),
+  })).json();
+  assert.equal(presignHome.success, true);
+  assert.equal(presignHome.strategy, 'gateway_proxy');
+  assert.equal(presignHome.storageBackend, 'home_node');
+  assert.ok(presignHome.uploadUrl.includes('/api/upload/gateway-put?token='));
+
+  const putPath = new URL(presignHome.uploadUrl).pathname + new URL(presignHome.uploadUrl).search;
+  const putRes = await ctx.request(putPath, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'video/mp4', 'Content-Length': String(homePayload.length) },
+    body: homePayload,
+  });
+  assert.equal(putRes.status, 200);
+
+  const confirmHome = await (await ctx.request('/api/upload/confirm', {
+    method: 'POST',
+    headers: userHeaders,
+    body: JSON.stringify({
+      objectKey: presignHome.objectKey,
+      expectedHash: homeSha,
+      fileName: 'CLIP_HOME.MP4',
+    }),
+  })).json();
+  assert.equal(confirmHome.success, true);
+  assert.equal(confirmHome.storageBackend, 'home_node');
+
+  // Verify SQLite `storage_backend` & `node_path` columns persisted on disk
+  const { DatabaseSync } = require('node:sqlite');
+  const aliceDbPath = path.join(ctx.dataDir, 'hash-index-alice.sqlite');
+  const aliceDb = new DatabaseSync(aliceDbPath, { readOnly: true });
+  const homeRow = aliceDb
+    .prepare('SELECT storage_backend, node_path FROM hash_records WHERE hash = ?')
+    .get(homeSha);
+  aliceDb.close();
+  assert.equal(homeRow.storage_backend, 'home_node');
+  assert.equal(homeRow.node_path, presignHome.objectKey);
+
+  // C) Download home_node file via /api/photos/:hash/original with HTTP Range -> 206 Partial Content
+  const rangeRes = await ctx.request(`/api/photos/${homeSha}/original`, {
+    headers: { 'X-API-Key': 'alice_hybrid', Range: 'bytes=0-9' },
+  });
+  assert.equal(rangeRes.status, 206);
+  assert.equal(rangeRes.headers['x-storage-backend'], 'home_node');
+  assert.equal(rangeRes.headers['content-range'], `bytes 0-9/${homePayload.length}`);
+  assert.equal(rangeRes.buffer.toString('utf8'), '0123456789');
+
+  // D) Take Home Node offline -> hybrid auto-failover routes next upload to Direct S3 + 302 download
+  homeHealthy = false;
+  const testOfflineRes = await (await ctx.request('/api/admin/test-home-node', {
+    method: 'POST',
+    headers: adminHeaders,
+    body: JSON.stringify({}),
+  })).json();
+  assert.equal(testOfflineRes.result.online, false);
+
+  const s3Payload = Buffer.from('S3-FALLBACK-PHOTO-PAYLOAD-84');
+  const s3Sha = crypto.createHash('sha256').update(s3Payload).digest('hex');
+  const presignS3 = await (await ctx.request('/api/upload/presign', {
+    method: 'POST',
+    headers: userHeaders,
+    body: JSON.stringify({
+      fileName: 'FALLBACK_S3.JPG',
+      mimeType: 'image/jpeg',
+      expectedHash: s3Sha,
+      fileSize: s3Payload.length,
+    }),
+  })).json();
+  assert.equal(presignS3.success, true);
+  assert.equal(presignS3.strategy, 'direct_s3');
+  assert.equal(presignS3.storageBackend, 's3');
+  assert.ok(presignS3.uploadUrl.startsWith(s3Url));
+
+  // Put directly into mock S3 & confirm
+  const s3PutRes = await fetch(presignS3.uploadUrl, { method: 'PUT', body: s3Payload });
+  assert.equal(s3PutRes.status, 200);
+  const confirmS3 = await (await ctx.request('/api/upload/confirm', {
+    method: 'POST',
+    headers: userHeaders,
+    body: JSON.stringify({
+      objectKey: presignS3.objectKey,
+      expectedHash: s3Sha,
+      fileName: 'FALLBACK_S3.JPG',
+    }),
+  })).json();
+  assert.equal(confirmS3.success, true);
+
+  // Download S3 file -> 302 redirect (because s3StreamProxy: false)
+  const s3DownloadRes = await ctx.request(`/api/photos/${s3Sha}/original`, {
+    headers: { 'X-API-Key': 'alice_hybrid' },
+    redirect: 'manual',
+  });
+  assert.equal(s3DownloadRes.status, 302);
+  assert.ok(String(s3DownloadRes.headers.location || '').startsWith(s3Url));
+
+  // E) Permanent delete dispatches to home_node for home_node file
+  homeHealthy = true;
+  const delRes = await ctx.request(`/api/photo/${homeSha}`, {
+    method: 'DELETE',
+    headers: { 'X-API-Key': 'alice_hybrid' },
+  });
+  assert.equal(delRes.status, 200);
+  assert.equal(homeDeleteCount, 1);
+
+  // F) Security: HOME_NODE_URL and HOME_NODE_API_KEY never leak to non-admin endpoints or GET admin config
+  const clientConfigText = (await ctx.request('/api/client-config')).buffer.toString('utf8');
+  const meText = (await ctx.request('/api/me', { headers: { 'X-API-Key': 'alice_hybrid' } })).buffer.toString('utf8');
+  assert.ok(!clientConfigText.includes(homeUrl) && !clientConfigText.includes(HOME_SECRET));
+  assert.ok(!meText.includes(homeUrl) && !meText.includes(HOME_SECRET));
+
+  const overview = await (await ctx.request('/api/admin/overview', { headers: adminHeaders })).json();
+  assert.equal(overview.runtimeConfig.values.hasHomeNodeApiKey, true);
+  assert.ok(!JSON.stringify(overview).includes(HOME_SECRET), 'Raw HOME_NODE_API_KEY must never be returned by GET /api/admin/overview');
 });

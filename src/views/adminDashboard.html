@@ -762,6 +762,83 @@
 
       <div class="card">
         <div class="card-head">
+          <div>
+            <h3 class="card-title">
+              <svg class="ico" viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
+              Storage Routing (Hybrid)
+            </h3>
+            <p class="card-sub">Route uploads &amp; streams between Direct S3 and your internal Tailscale Home Server with zero mobile app changes.</p>
+          </div>
+          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+            <span id="homeNodeStatusBadge" class="badge muted">Not Configured</span>
+            <button id="configTestHomeNodeBtn" type="button" class="small">Test Home Node</button>
+            <button type="button" class="small" data-reset-group="hybrid">Reset Group to .env</button>
+          </div>
+        </div>
+        <div id="configHomeNodeTestOut" class="card-sub" style="margin-bottom:12px;"></div>
+        <div class="form-grid">
+          <div class="field">
+            <div class="field-head">
+              <label for="cfgStorageMode">Storage Routing Mode</label>
+              <span class="badge muted" data-source-for="storageMode">From .env</span>
+            </div>
+            <select id="cfgStorageMode">
+              <option value="s3">Direct S3 Only</option>
+              <option value="home_node">Home Server (via VPS Gateway)</option>
+              <option value="hybrid">Hybrid (Auto-Failover)</option>
+            </select>
+          </div>
+          <div class="field">
+            <div class="field-head">
+              <label for="cfgHybridPrimaryTarget">Primary Target (Hybrid Mode)</label>
+              <span class="badge muted" data-source-for="hybridPrimaryTarget">From .env</span>
+            </div>
+            <select id="cfgHybridPrimaryTarget">
+              <option value="home_node">Home Storage Node first</option>
+              <option value="s3">Direct S3 first</option>
+            </select>
+          </div>
+          <div class="field">
+            <div class="field-head">
+              <label for="cfgHomeNodeUrl">Home Node URL (Tailscale / Internal)</label>
+              <span class="badge muted" data-source-for="homeNodeUrl">From .env</span>
+            </div>
+            <input id="cfgHomeNodeUrl" type="url" placeholder="http://100.104.10.46:3000" />
+            <span class="field-hint">Strictly server-only — never exposed to mobile or web clients.</span>
+          </div>
+          <div class="field">
+            <div class="field-head">
+              <label for="cfgHomeNodeApiKey">Home Node API Key (Write-Only)</label>
+              <span class="badge muted" data-source-for="homeNodeApiKey">From .env</span>
+            </div>
+            <input id="cfgHomeNodeApiKey" type="password" placeholder="Leave blank to keep current X-Node-Key" autocomplete="off" />
+            <span id="homeNodeKeyStatus" class="field-hint">Current key: not set</span>
+          </div>
+          <div class="field">
+            <div class="field-head">
+              <label for="cfgHybridFallbackToS3">Auto-Fallback to S3 when Home Node is Offline</label>
+              <span class="badge muted" data-source-for="hybridFallbackToS3">From .env</span>
+            </div>
+            <div class="toggle-row">
+              <span class="field-hint">Seamlessly routes new uploads to S3 if Home Node fails health check</span>
+              <input id="cfgHybridFallbackToS3" type="checkbox" />
+            </div>
+          </div>
+          <div class="field">
+            <div class="field-head">
+              <label for="cfgDirectNodeMedia">Prefer Home Node First (Direct Node Media)</label>
+              <span class="badge muted" data-source-for="directNodeMedia">From .env</span>
+            </div>
+            <div class="toggle-row">
+              <span class="field-hint">Keep off for pure VPS gateway routing; enable to prioritize Home Node</span>
+              <input id="cfgDirectNodeMedia" type="checkbox" />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
           <h3 class="card-title">
             <svg class="ico" viewBox="0 0 24 24"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
             Quotas &amp; Transcoding
@@ -1109,6 +1186,17 @@
           : 0;
         $('cfgMaxUploadMb').value = Math.round((v.maxUploadBytes || 0) / (1024 * 1024));
         $('cfgTranscodeConcurrency').value = v.transcodeConcurrency || 1;
+        if ($('cfgStorageMode')) $('cfgStorageMode').value = v.storageMode || 's3';
+        if ($('cfgHybridPrimaryTarget')) $('cfgHybridPrimaryTarget').value = v.hybridPrimaryTarget || 'home_node';
+        if ($('cfgHomeNodeUrl')) $('cfgHomeNodeUrl').value = v.homeNodeUrl || '';
+        if ($('cfgHomeNodeApiKey')) $('cfgHomeNodeApiKey').value = '';
+        if ($('homeNodeKeyStatus')) {
+          $('homeNodeKeyStatus').textContent = v.hasHomeNodeApiKey
+            ? `Current key: ${v.homeNodeApiKeyPreview || 'configured'}`
+            : 'Current key: not set';
+        }
+        if ($('cfgHybridFallbackToS3')) $('cfgHybridFallbackToS3').checked = v.hybridFallbackToS3 !== false;
+        if ($('cfgDirectNodeMedia')) $('cfgDirectNodeMedia').checked = Boolean(v.directNodeMedia);
 
         document.querySelectorAll('[data-source-for]').forEach((badge) => {
           const key = badge.getAttribute('data-source-for');
@@ -1130,6 +1218,11 @@
             .split(/[\n,]+/)
             .map((x) => x.trim())
             .filter(Boolean),
+          storageMode: $('cfgStorageMode') ? $('cfgStorageMode').value : 's3',
+          hybridPrimaryTarget: $('cfgHybridPrimaryTarget') ? $('cfgHybridPrimaryTarget').value : 'home_node',
+          homeNodeUrl: $('cfgHomeNodeUrl') ? $('cfgHomeNodeUrl').value.trim() : '',
+          hybridFallbackToS3: $('cfgHybridFallbackToS3') ? $('cfgHybridFallbackToS3').checked : true,
+          directNodeMedia: $('cfgDirectNodeMedia') ? $('cfgDirectNodeMedia').checked : false,
           s3Endpoint: $('cfgS3Endpoint').value.trim(),
           s3Region: $('cfgS3Region').value.trim() || 'us-east-1',
           s3Bucket: $('cfgS3Bucket').value.trim(),
@@ -1146,8 +1239,10 @@
         };
         const ak = $('cfgS3AccessKeyId').value.trim();
         const sk = $('cfgS3SecretAccessKey').value.trim();
+        const hk = $('cfgHomeNodeApiKey') ? $('cfgHomeNodeApiKey').value.trim() : '';
         if (ak) patch.s3AccessKeyId = ak;
         if (sk) patch.s3SecretAccessKey = sk;
+        if (hk) patch.homeNodeApiKey = hk;
         return patch;
       }
 
@@ -1236,6 +1331,7 @@
           $('loginView').classList.add('hidden');
           $('appView').classList.remove('hidden');
           renderOverview(data);
+          renderHomeNodeStatus(data && data.server && data.server.homeNodeHealth);
           if (!configDirty) populateConfigForm(data.runtimeConfig);
           renderUsersTable();
           renderLogs(data);
@@ -1325,6 +1421,7 @@
       const RESET_GROUPS = {
         gateway: ['clientGatewayUrl', 'clientFallbackGatewayUrls'],
         s3: ['s3Endpoint', 's3Region', 's3Bucket', 's3ForcePathStyle', 's3StreamProxy', 's3ConfirmVerifyMode', 's3AccessKeyId', 's3SecretAccessKey'],
+        hybrid: ['storageMode', 'directNodeMedia', 'homeNodeUrl', 'homeNodeApiKey', 'hybridPrimaryTarget', 'hybridFallbackToS3'],
         quotas: ['defaultUserQuotaBytes', 'maxUploadBytes', 'transcodeConcurrency'],
       };
 
@@ -1355,8 +1452,52 @@
         }
       });
 
+      function renderHomeNodeStatus(health) {
+        const badge = $('homeNodeStatusBadge');
+        if (!badge) return;
+        if (!health || health.configured === false) {
+          badge.textContent = 'Not Configured';
+          badge.className = 'badge muted';
+          return;
+        }
+        if (health.online) {
+          badge.textContent = `Online · ${health.latencyMs ?? 0}ms`;
+          badge.className = 'badge green';
+        } else {
+          badge.textContent = 'Offline';
+          badge.className = 'badge red';
+        }
+      }
+
+      async function runHomeNodeTest() {
+        const outEl = $('configHomeNodeTestOut');
+        if (outEl) outEl.textContent = 'Testing Home Storage Node connectivity…';
+        try {
+          const body = {
+            homeNodeUrl: $('cfgHomeNodeUrl').value.trim(),
+            homeNodeApiKey: $('cfgHomeNodeApiKey').value.trim() || undefined,
+          };
+          const res = await apiFetch('/api/admin/test-home-node', { method: 'POST', body });
+          const r = res.result || {};
+          renderHomeNodeStatus(r);
+          if (r.online) {
+            if (outEl) outEl.innerHTML = `<span class="badge green">Online · ${r.latencyMs ?? 0}ms</span> Connected to Home Storage Node`;
+            showToast(`Home Node online (${r.latencyMs ?? 0}ms)`, 'success');
+          } else {
+            if (outEl) outEl.innerHTML = `<span class="badge red">Offline</span> ${escHtml(r.error || 'Unreachable')}`;
+            showToast(r.error || 'Home Node is offline', 'error');
+          }
+        } catch (err) {
+          if (outEl) outEl.innerHTML = `<span class="badge red">Error</span> ${escHtml(err.message || 'Test failed')}`;
+          showToast(err.message || 'Home Node test failed', 'error');
+        }
+      }
+
       $('overviewTestS3Btn').addEventListener('click', () => runS3Test($('overviewS3TestOut'), false));
       $('configTestS3Btn').addEventListener('click', () => runS3Test($('configS3TestOut'), true));
+      if ($('configTestHomeNodeBtn')) {
+        $('configTestHomeNodeBtn').addEventListener('click', () => runHomeNodeTest());
+      }
 
       $('userSearchInput').addEventListener('input', () => renderUsersTable());
 

@@ -74,6 +74,7 @@ const { ProxyQueueService } = require('./services/proxyQueueService');
 const { configureProxyService } = require('./services/proxyService');
 const { RuntimeConfigService } = require('./services/runtimeConfigService');
 const { resetS3RuntimeState } = require('./services/s3Service');
+const { resetHomeNodeHealthCache } = require('./services/homeNodeService');
 const { ChunkedUploadService } = require('./services/chunkedUploadService');
 const { QuotaReservationService } = require('./services/quotaReservationService');
 const { PendingS3UploadStore } = require('./services/pendingS3UploadStore');
@@ -88,6 +89,7 @@ async function createApp(configOverrides = {}) {
     config,
     onConfigApplied: (nextCfg) => {
       resetS3RuntimeState();
+      resetHomeNodeHealthCache();
       configureProxyService(nextCfg.videoTranscode);
       if (proxyQueue && nextCfg.videoTranscode && nextCfg.videoTranscode.proxyQueueConcurrency) {
         proxyQueue.setConcurrency(nextCfg.videoTranscode.proxyQueueConcurrency);
@@ -619,7 +621,7 @@ async function createApp(configOverrides = {}) {
   // Same-origin Gateway proxy for web gallery users assigned to a remote STORAGE_NODE
   // (eliminates CORS, HTTPS->HTTP mixed-content blocks, and private LAN/Tailscale node reachability issues).
   const WEB_PROXY_ALLOWED_PATH_RE =
-    /^\/(whoami|storage|auth\/sessions(?:\/revoke)?|account(?:\/delete)?|billing\/(?:plans|status|checkout|topup|cancel)|photos(?:\/(?:delete|protect-original|favorite|trash|trash\/restore|trash\/empty|download-zip|memories|map|cleanup-suggestions))?|photo\/[^/]+(?:\/(?:preview|video-proxy|protect-original|favorite|metadata))?|proxy\/(?:generate|register|[^/]+\/video)|albums(?:\/[^/]+(?:\/photos(?:\/remove)?)?)?|shares(?:\/[^/]+)?|upload(?:\/(?:presign|confirm|check-hashes|multipart\/(?:init|part-urls|complete|abort)|chunked\/(?:init|[^/]+(?:\/(?:complete|part\/\d+))?)))?|check(?:\/[^/]+)?)$/;
+    /^\/(whoami|me|storage|storage-pool(?:\/(?:invites|join|leave|members\/[^/]+))?|auth\/sessions(?:\/revoke)?|account(?:\/delete)?|billing\/(?:plans|status|checkout|topup|cancel)|photos(?:\/(?:delete|protect-original|favorite|trash|trash\/restore|trash\/empty|download-zip|memories|map|cleanup-suggestions|[^/]+\/original))?|photo\/[^/]+(?:\/(?:preview|video-proxy|protect-original|favorite|metadata))?|proxy\/(?:generate|register|[^/]+\/video)|albums(?:\/[^/]+(?:\/photos(?:\/remove)?)?)?|shares(?:\/[^/]+)?|upload(?:\/(?:presign|confirm|check-hashes|gateway-put|multipart\/(?:init|part-urls|complete|abort)|chunked\/(?:init|[^/]+(?:\/(?:complete|part\/\d+))?)))?|check(?:\/[^/]+)?)$/;
   app.use(async (req, res, next) => {
     if (!req.path.startsWith('/api/web-node/')) return next();
     const subPath = req.path.slice('/api/web-node'.length);

@@ -32,6 +32,13 @@ const {
   verifyS3ObjectChecksum,
   deleteS3Object,
 } = require('../services/s3Service');
+const {
+  resolveUploadBackend,
+  putStreamToHomeNode,
+  deleteFromHomeNode,
+  createGatewayPutToken,
+  verifyGatewayPutToken,
+} = require('../services/homeNodeService');
 const { safeDecodeURIComponent } = require('../middleware/securityMiddleware');
 
 function parseFavoriteFlag(raw) {
@@ -109,7 +116,17 @@ function createUploadController({
 
   // Fallback in-memory tracker for S3 multipart uploads if pendingS3UploadStore is not injected
   const fallbackMultipartSessions = new Map();
+  const verifiedHomeNodeUploads = new Map();
   const S3_MULTIPART_PART_SIZE_BYTES = 16 * 1024 * 1024; // 16 MiB
+
+  function resolveGatewayOrigin(req) {
+    const host = req && typeof req.get === 'function' ? req.get('host') : '';
+    const proto = (req && req.protocol) || 'http';
+    const configured = String((config && (config.clientGatewayUrl || config.publicUrl)) || '').trim().replace(/\/+$/, '');
+    if (configured) return configured;
+    if (host) return `${proto}://${host}`;
+    return 'http://127.0.0.1:3000';
+  }
 
   function getMultipartSession(uploadId) {
     const cleanId = String(uploadId || '').trim();
@@ -163,6 +180,122 @@ function createUploadController({
 
           const { storageDir, hashIndex, folderName } = req.userContext;
           const quotaBytes = contextService.getQuotaBytesForContext(req.userContext);
+
+          // Server-driven hybrid/home_node routing for raw binary streaming uploads
+          const rawMode = String((config && config.storageMode) || 's3').trim().toLowerCase();
+          if (rawMode === 'home_node' || rawMode === 'hybrid') {
+            const target = await resolveUploadBackend(config, { s3Available: isS3Configured(config.s3) });
+            if (target.backend === 'home_node') {
+              if (target.online === false) {
+                return res.status(503).json({
+                  success: false,
+                  canDelete: false,
+                  error: 'Home storage node is offline and S3 fallback is disabled.',
+                });
+              }
+              const cleanExp = String(expectedHash || '').trim().toLowerCase();
+              if (cleanExp && cleanExp.length === 64) {
+                const dup = await hashIndex.lookup(cleanExp);
+                if (dup.status !== 'missing' && dup.record) {
+                  const existing = dup.record;
+                  const isProxy = dup.status === 'proxy';
+                  return res.status(200).json({
+                    success: true,
+                    status: isProxy ? 'existing_proxy' : 'duplicate_verified',
+                    deduplicated: true,
+                    isProxy,
+                    canDelete: !isProxy && !existing.keepOriginalOnDevice,
+                    hash: dup.masterHash,
+                    serverSha256: existing.diskHash || existing.hash,
+                    savedPath: existing.relativePath,
+                    size: existing.size || 0,
+                    storageType: existing.storageType || 'home_node',
+                    storageBackend: existing.storageBackend || 'home_node',
+                    userFolder: folderName,
+                  });
+                }
+              }
+              const contentLenHeader = Number(req.headers['content-length'] || 0);
+              if (quotaBytes > 0 && contentLenHeader > 0) {
+                assertWithinQuota(hashIndex, quotaBytes, contentLenHeader);
+              }
+              const { year, dateFolder, takenAt } = resolveCaptureDate({
+                photoDate,
+                originalName,
+                createdAt,
+              });
+              const tempId = cleanExp || `home_${Date.now()}_${Math.random().toString(16).slice(2, 10)}`;
+              const safeName = sanitizeFilename(originalName, mimeType, tempId);
+              const nodePath = buildS3ObjectKey({
+                folderName,
+                year,
+                dateFolder,
+                hash: tempId,
+                fileName: safeName,
+                prefix: '',
+              });
+              const putRes = await putStreamToHomeNode({
+                config,
+                nodePath,
+                readableStream: req,
+                contentLength: contentLenHeader > 0 ? contentLenHeader : null,
+                contentType: mimeType,
+                expectedHash: cleanExp,
+              });
+              if (strictChecksum && cleanExp && putRes.sha256 !== cleanExp) {
+                await deleteFromHomeNode({ config, nodePath }).catch(() => {});
+                return res.status(422).json({
+                  success: false,
+                  canDelete: false,
+                  canReplaceWithProxy: false,
+                  error: `Checksum mismatch: expected ${cleanExp}, got ${putRes.sha256}`,
+                });
+              }
+              const geo = resolveGeoFields({ exifMeta: null, gpsLat, gpsLng, locationLabel });
+              const record = await hashIndex.set(putRes.sha256, {
+                hash: putRes.sha256,
+                diskHash: putRes.sha256,
+                storageType: 'home_node',
+                storageBackend: 'home_node',
+                nodePath,
+                relativePath: nodePath,
+                originalName: safeName,
+                size: putRes.size,
+                photoDate: dateFolder,
+                takenAt: takenAt || null,
+                gpsLat: geo.gpsLat,
+                gpsLng: geo.gpsLng,
+                locationLabel: geo.locationLabel,
+                isFavorite,
+                favoritedAt: isFavorite ? new Date().toISOString() : null,
+                uploadedAt: new Date().toISOString(),
+              });
+              const uploadSummary = await attachUploadSummary({
+                req,
+                hashIndex,
+                masterHash: putRes.sha256,
+                fallbackRecord: record,
+                mimeType,
+              });
+              return res.status(200).json({
+                success: true,
+                status: 'stored_verified',
+                checksumVerified: true,
+                canDelete: true,
+                canReplaceWithProxy: true,
+                hash: putRes.sha256,
+                serverSha256: putRes.sha256,
+                savedPath: nodePath,
+                nodePath,
+                size: putRes.size,
+                storageType: 'home_node',
+                storageBackend: 'home_node',
+                userFolder: folderName,
+                ...(uploadSummary.photo ? { photo: uploadSummary.photo } : {}),
+                ...(uploadSummary.storage ? { storage: uploadSummary.storage } : {}),
+              });
+            }
+          }
 
           const result = await storeAndVerifyStream({
             req,
@@ -435,7 +568,17 @@ function createUploadController({
 
     async presignUpload(req, res) {
       try {
-        if (!isS3Configured(config.s3)) {
+        const s3Available = isS3Configured(config.s3);
+        const routeDecision = await resolveUploadBackend(config, { s3Available });
+        const useHomeNode = routeDecision.backend === 'home_node';
+
+        if (useHomeNode && routeDecision.online === false) {
+          return res.status(503).json({
+            success: false,
+            error: 'Home storage node is offline and S3 fallback is disabled.',
+          });
+        }
+        if (!useHomeNode && !s3Available) {
           return res.status(501).json({
             success: false,
             error:
@@ -557,7 +700,7 @@ function createUploadController({
           assertWithinQuota(hashIndex, quotaBytes, effectiveSize);
         }
 
-        if (!isPrimaryS3Backend(config)) {
+        if (!useHomeNode && !isPrimaryS3Backend(config)) {
           try {
             await contextService.assertDiskFreeForUpload(effectiveSize);
           } catch (diskErr) {
@@ -566,6 +709,59 @@ function createUploadController({
             }
             throw diskErr;
           }
+        }
+
+        if (useHomeNode) {
+          const putToken = createGatewayPutToken(
+            {
+              objectKey,
+              folderName: folderName || '',
+              expectedHash: cleanHash,
+              expectedSize: effectiveSize,
+              fileName: safeName,
+              mimeType: mimeType || 'application/octet-stream',
+              photoDate: photoDate || '',
+              createdAt: createdAt || '',
+              isFavorite,
+              gpsLat: gpsLat ?? null,
+              gpsLng: gpsLng ?? null,
+              locationLabel: locationLabel ?? null,
+              exp: Date.now() + 900 * 1000,
+            },
+            config
+          );
+          const gatewayBase = resolveGatewayOrigin(req);
+          const uploadUrl = `${gatewayBase}/api/upload/gateway-put?token=${encodeURIComponent(putToken)}`;
+
+          if (pendingS3UploadStore) {
+            await pendingS3UploadStore.record({
+              objectKey,
+              folderName,
+              expectedHash: cleanHash,
+              expectedSize: effectiveSize,
+              expiresInSeconds: 900,
+              isFavorite,
+              photoDate: photoDate || '',
+              photoCreatedAt: createdAt || '',
+              gpsLat: gpsLat ?? null,
+              gpsLng: gpsLng ?? null,
+              locationLabel: locationLabel ?? null,
+              storageBackend: 'home_node',
+            });
+          }
+
+          return res.json({
+            success: true,
+            alreadyExists: false,
+            strategy: 'gateway_proxy',
+            storageBackend: 'home_node',
+            uploadUrl,
+            objectKey,
+            expiresIn: 900,
+            ...(effectiveSize > 0
+              ? { requiredHeaders: { 'Content-Length': String(effectiveSize) } }
+              : {}),
+          });
         }
 
         const uploadUrl = createPresignedUrl({
@@ -595,6 +791,8 @@ function createUploadController({
         return res.json({
           success: true,
           alreadyExists: false,
+          strategy: 'direct_s3',
+          storageBackend: 's3',
           uploadUrl,
           objectKey,
           expiresIn: 900,
@@ -612,19 +810,76 @@ function createUploadController({
       }
     },
 
+    /**
+     * Streaming gateway proxy PUT (`PUT /api/upload/gateway-put?token=...`)
+     * Streams the request body straight to `HOME_NODE_URL` without buffering the file in RAM.
+     */
+    async gatewayPutUpload(req, res) {
+      try {
+        const token = req.query && req.query.token;
+        const tokenData = verifyGatewayPutToken(token, config);
+        if (!tokenData || !tokenData.objectKey) {
+          return res.status(401).json({
+            success: false,
+            error: 'Invalid or expired gateway upload token.',
+          });
+        }
+
+        const contentLengthHeader = Number(req.headers['content-length'] || tokenData.expectedSize || 0);
+        const putRes = await putStreamToHomeNode({
+          config,
+          nodePath: tokenData.objectKey,
+          readableStream: req,
+          contentLength: contentLengthHeader > 0 ? contentLengthHeader : null,
+          contentType: req.headers['content-type'] || tokenData.mimeType || 'application/octet-stream',
+          expectedHash: tokenData.expectedHash || '',
+        });
+
+        if (tokenData.expectedHash && putRes.sha256 !== String(tokenData.expectedHash).toLowerCase()) {
+          await deleteFromHomeNode({ config, nodePath: tokenData.objectKey }).catch(() => {});
+          return res.status(422).json({
+            success: false,
+            error: `Checksum mismatch: expected ${tokenData.expectedHash}, got ${putRes.sha256}`,
+          });
+        }
+
+        verifiedHomeNodeUploads.set(tokenData.objectKey, {
+          objectKey: tokenData.objectKey,
+          nodePath: tokenData.objectKey,
+          folderName: tokenData.folderName || '',
+          sha256: putRes.sha256,
+          size: putRes.size,
+          fileName: tokenData.fileName || path.basename(tokenData.objectKey),
+          mimeType: tokenData.mimeType || 'application/octet-stream',
+          photoDate: tokenData.photoDate || '',
+          createdAt: tokenData.createdAt || '',
+          isFavorite: Boolean(tokenData.isFavorite),
+          gpsLat: tokenData.gpsLat ?? null,
+          gpsLng: tokenData.gpsLng ?? null,
+          locationLabel: tokenData.locationLabel ?? null,
+          verifiedAt: Date.now(),
+        });
+
+        return res.status(200).json({
+          success: true,
+          verified: true,
+          storageBackend: 'home_node',
+          objectKey: tokenData.objectKey,
+          sha256: putRes.sha256,
+          size: putRes.size,
+        });
+      } catch (err) {
+        return res.status(err.statusCode || 502).json({
+          success: false,
+          error: err.message || 'Gateway proxy upload to home node failed.',
+        });
+      }
+    },
+
     async confirmUpload(req, res) {
       let cleanObjectKey = '';
       let scopeKey = '__ROOT__';
       try {
-        if (!isS3Configured(config.s3)) {
-          return res.status(501).json({
-            success: false,
-            checksumVerified: false,
-            canReplaceWithProxy: false,
-            error: 'S3/MinIO is not configured on this server.',
-          });
-        }
-
         const { objectKey, expectedHash, fileName, photoDate, createdAt } = req.body || {};
         if (!objectKey || !expectedHash) {
           return res.status(400).json({
@@ -638,6 +893,105 @@ function createUploadController({
         cleanObjectKey = String(objectKey).trim();
         const { hashIndex, folderName } = req.userContext;
         scopeKey = folderName || '__ROOT__';
+
+        // Fast-path: Home Storage Node upload already streamed & SHA-256 verified via `/api/upload/gateway-put`
+        const homeUpload = verifiedHomeNodeUploads.get(cleanObjectKey);
+        if (homeUpload) {
+          const expectedFolder = homeUpload.folderName || '';
+          const callerFolder = folderName || '';
+          if (expectedFolder && expectedFolder !== callerFolder) {
+            return res.status(403).json({
+              success: false,
+              checksumVerified: false,
+              canReplaceWithProxy: false,
+              error: 'Forbidden: objectKey is outside your assigned storage prefix.',
+            });
+          }
+          const cleanExpected = String(expectedHash || '').trim().toLowerCase();
+          if (cleanExpected && homeUpload.sha256 !== cleanExpected) {
+            return res.status(422).json({
+              success: false,
+              checksumVerified: false,
+              canReplaceWithProxy: false,
+              error: `Checksum mismatch: expected ${cleanExpected}, got ${homeUpload.sha256}`,
+            });
+          }
+          const pendingEntry = pendingS3UploadStore ? pendingS3UploadStore.get(cleanObjectKey) : null;
+          const resolvedPhotoDate = photoDate || homeUpload.photoDate || (pendingEntry ? pendingEntry.photoDate : '');
+          const resolvedCreatedAt = createdAt || homeUpload.createdAt || (pendingEntry ? pendingEntry.photoCreatedAt : '');
+          const { dateFolder, takenAt } = resolveCaptureDate({
+            photoDate: resolvedPhotoDate,
+            originalName: fileName || homeUpload.fileName || path.basename(cleanObjectKey),
+            createdAt: resolvedCreatedAt,
+          });
+          const isFavorite =
+            parseFavoriteFlag((req.body && (req.body.isFavorite ?? req.body.favorite)) ?? req.headers['x-photo-favorite']) ||
+            Boolean(homeUpload.isFavorite) ||
+            Boolean(pendingEntry && pendingEntry.isFavorite);
+          const geo = resolveGeoFields({
+            exifMeta: null,
+            gpsLat: (req.body && req.body.gpsLat) ?? homeUpload.gpsLat ?? null,
+            gpsLng: (req.body && req.body.gpsLng) ?? homeUpload.gpsLng ?? null,
+            locationLabel: (req.body && req.body.locationLabel) ?? homeUpload.locationLabel ?? null,
+          });
+          const record = await hashIndex.set(homeUpload.sha256, {
+            hash: homeUpload.sha256,
+            diskHash: homeUpload.sha256,
+            storageType: 'home_node',
+            storageBackend: 'home_node',
+            nodePath: homeUpload.nodePath,
+            relativePath: homeUpload.nodePath,
+            originalName: sanitizeFilename(fileName || homeUpload.fileName || path.basename(cleanObjectKey), '', homeUpload.sha256),
+            size: homeUpload.size,
+            photoDate: dateFolder,
+            takenAt: takenAt || null,
+            gpsLat: geo.gpsLat,
+            gpsLng: geo.gpsLng,
+            locationLabel: geo.locationLabel,
+            isFavorite,
+            favoritedAt: isFavorite ? new Date().toISOString() : null,
+            uploadedAt: new Date().toISOString(),
+          });
+          verifiedHomeNodeUploads.delete(cleanObjectKey);
+          if (pendingS3UploadStore) {
+            await pendingS3UploadStore.remove(cleanObjectKey).catch(() => {});
+          }
+          if (quotaReservationService) {
+            quotaReservationService.release(scopeKey, cleanObjectKey);
+          }
+          const uploadSummary = await attachUploadSummary({
+            req,
+            hashIndex,
+            masterHash: homeUpload.sha256,
+            fallbackRecord: record,
+            mimeType: homeUpload.mimeType || req.body.mimeType || null,
+          });
+          return res.json({
+            success: true,
+            status: 'stored_verified',
+            checksumVerified: true,
+            canDelete: true,
+            canReplaceWithProxy: true,
+            hash: homeUpload.sha256,
+            serverSha256: homeUpload.sha256,
+            savedPath: homeUpload.nodePath,
+            nodePath: homeUpload.nodePath,
+            size: homeUpload.size,
+            storageType: 'home_node',
+            storageBackend: 'home_node',
+            ...(uploadSummary.photo ? { photo: uploadSummary.photo } : {}),
+            ...(uploadSummary.storage ? { storage: uploadSummary.storage } : {}),
+          });
+        }
+
+        if (!isS3Configured(config.s3)) {
+          return res.status(501).json({
+            success: false,
+            checksumVerified: false,
+            canReplaceWithProxy: false,
+            error: 'S3/MinIO is not configured on this server.',
+          });
+        }
         // CRITICAL: Enforce strict S3 tenant prefix & block path traversal so users cannot claim another tenant's objects
         if (
           !cleanObjectKey ||
@@ -767,6 +1121,7 @@ function createUploadController({
           hash: actualSha256,
           diskHash: actualSha256,
           storageType: 's3',
+          storageBackend: 's3',
           relativePath: cleanObjectKey,
           originalName: sanitizeFilename(fileName || path.basename(cleanObjectKey), '', actualSha256),
           size,
@@ -850,7 +1205,17 @@ function createUploadController({
       let objectKey = '';
       let scopeKey = '__ROOT__';
       try {
-        if (!isS3Configured(config.s3)) {
+        const s3Available = isS3Configured(config.s3);
+        const routeDecision = await resolveUploadBackend(config, { s3Available });
+        const useHomeNode = routeDecision.backend === 'home_node';
+
+        if (useHomeNode && routeDecision.online === false) {
+          return res.status(503).json({
+            success: false,
+            error: 'Home storage node is offline and S3 fallback is disabled.',
+          });
+        }
+        if (!useHomeNode && !s3Available) {
           return res.status(501).json({
             success: false,
             error: 'S3/IDrive e2 is not configured on this server.',
@@ -945,6 +1310,38 @@ function createUploadController({
           });
         } else {
           assertWithinQuota(hashIndex, quotaBytes, parsedSize);
+        }
+
+        if (useHomeNode) {
+          const putToken = createGatewayPutToken(
+            {
+              objectKey,
+              folderName: folderName || '',
+              expectedHash: cleanHash,
+              expectedSize: parsedSize,
+              fileName: safeName,
+              mimeType,
+              photoDate: capturedAt || '',
+              createdAt: createdAt || '',
+              isFavorite,
+              gpsLat: gpsLat ?? null,
+              gpsLng: gpsLng ?? null,
+              locationLabel: locationLabel ?? null,
+              exp: Date.now() + 3600 * 1000,
+            },
+            config
+          );
+          const gatewayBase = resolveGatewayOrigin(req);
+          const uploadUrl = `${gatewayBase}/api/upload/gateway-put?token=${encodeURIComponent(putToken)}`;
+          return res.json({
+            success: true,
+            alreadyExists: false,
+            strategy: 'gateway_proxy',
+            storageBackend: 'home_node',
+            uploadUrl,
+            objectKey,
+            expiresIn: 3600,
+          });
         }
 
         let created;
@@ -1163,6 +1560,7 @@ function createUploadController({
           hash: actualSha256,
           diskHash: actualSha256,
           storageType: 's3',
+          storageBackend: 's3',
           relativePath: cleanObjectKey,
           originalName: sanitizeFilename(pending.fileName || path.basename(cleanObjectKey), pending.mimeType || '', actualSha256),
           size,

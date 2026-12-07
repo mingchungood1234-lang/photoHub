@@ -35,6 +35,11 @@ function mountRoutes(app, { authMiddleware, adminAuthMiddleware, uploadMiddlewar
     app.use('/api/admin', adminAuthMiddleware, createAdminRoutes(controllers));
   }
 
+  // Signed presigned-style streaming PUT for Home Storage Node (authenticated via HMAC token)
+  if (controllers.uploadController && typeof controllers.uploadController.gatewayPutUpload === 'function') {
+    app.put('/api/upload/gateway-put', controllers.uploadController.gatewayPutUpload);
+  }
+
   // Protect all remaining `/api/*` endpoints (with failed-auth brute-force protection)
   if (securityGuards.authBruteForceLimiter) {
     app.use('/api', securityGuards.authBruteForceLimiter);

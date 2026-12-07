@@ -474,6 +474,31 @@ function getConfig(overrides = {}) {
       }
       return 'disk';
     })(),
+    // Server-driven hybrid routing mode: 's3' | 'home_node' | 'hybrid' (default 's3')
+    storageMode: (() => {
+      const raw = String(overrides.storageMode ?? process.env.STORAGE_MODE ?? 's3')
+        .trim()
+        .toLowerCase();
+      if (raw === 'home_node' || raw === 'hybrid' || raw === 's3') return raw;
+      return 's3';
+    })(),
+    // Internal Home Storage Node (Tailscale/VPN) — NEVER exposed to non-admin clients
+    homeNode: {
+      url: normalizeNodeUrl(overrides.homeNodeUrl ?? process.env.HOME_NODE_URL ?? '', 'http'),
+      apiKey: String(overrides.homeNodeApiKey ?? process.env.HOME_NODE_API_KEY ?? '').trim(),
+    },
+    hybridPrimaryTarget: (() => {
+      const raw = String(overrides.hybridPrimaryTarget ?? process.env.HYBRID_PRIMARY_TARGET ?? 'home_node')
+        .trim()
+        .toLowerCase();
+      return raw === 's3' ? 's3' : 'home_node';
+    })(),
+    hybridFallbackToS3:
+      String(
+        overrides.hybridFallbackToS3 ??
+          process.env.HYBRID_FALLBACK_TO_S3 ??
+          'true'
+      ).toLowerCase() !== 'false',
     // Optional S3 / MEGA S4 / MinIO / R2 configuration (leave STORAGE_BACKEND=disk to store directly on server)
     s3: {
       endpoint: (overrides.s3Endpoint ?? process.env.S3_ENDPOINT ?? '').trim(),

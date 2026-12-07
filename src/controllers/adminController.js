@@ -10,8 +10,9 @@
 const os = require('os');
 const path = require('path');
 const { isS3Configured, isPrimaryS3Backend, testS3Connection } = require('../services/s3Service');
+const { checkHomeNodeHealth, isHomeNodeConfigured } = require('../services/homeNodeService');
 const { getRecentErrorLogs } = require('../services/loggerService');
-const { validateHttpsUrl } = require('../services/runtimeConfigService');
+const { validateHttpsUrl, validateHttpOrHttpsUrl } = require('../services/runtimeConfigService');
 const {
   isVideoFilename,
   isNonBrowserImageFilename,
@@ -186,11 +187,17 @@ function createAdminController({
           sqliteJournalMode = 'unknown';
         }
 
+        const homeNodeHealth = isHomeNodeConfigured(config)
+          ? await checkHomeNodeHealth(config)
+          : { configured: false, online: false, latencyMs: null, error: null, cached: false };
+
         return res.json({
           success: true,
           server: {
             storageDir: config.storageDir,
             storageBackend: isPrimaryS3Backend(config) ? 's3' : 'disk',
+            storageMode: config.storageMode || 's3',
+            homeNodeHealth,
             s3Enabled: isS3Configured(config.s3),
             s3StreamProxy: Boolean(config.s3 && config.s3.streamProxy !== false),
             s3Bucket: (config.s3 && config.s3.bucket) || '',
@@ -687,6 +694,25 @@ function createAdminController({
         return res.json({ success: true, result });
       } catch (err) {
         return res.status(400).json({ success: false, error: err.message || 'S3 test failed.' });
+      }
+    },
+
+    async testHomeNode(req, res) {
+      try {
+        const draft = req.body && typeof req.body === 'object' ? req.body : {};
+        const active = (config && config.homeNode) || {};
+        let url = active.url || '';
+        if (draft.homeNodeUrl !== undefined) {
+          url = validateHttpOrHttpsUrl(draft.homeNodeUrl, 'homeNodeUrl');
+        }
+        const apiKey =
+          draft.homeNodeApiKey && String(draft.homeNodeApiKey).trim()
+            ? String(draft.homeNodeApiKey).trim()
+            : active.apiKey || '';
+        const result = await checkHomeNodeHealth({ url, apiKey }, { force: true });
+        return res.json({ success: true, result });
+      } catch (err) {
+        return res.status(400).json({ success: false, error: err.message || 'Home node test failed.' });
       }
     },
 

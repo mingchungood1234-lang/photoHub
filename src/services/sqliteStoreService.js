@@ -68,6 +68,8 @@ class SqliteHashStore {
         keep_original INTEGER NOT NULL DEFAULT 0,
         gps_lat REAL,
         gps_lng REAL,
+        storage_backend TEXT NOT NULL DEFAULT 's3',
+        node_path TEXT,
         updated_at TEXT NOT NULL,
         payload TEXT NOT NULL
       );
@@ -80,10 +82,21 @@ class SqliteHashStore {
       );
     `);
 
+    // Safe idempotent migration for existing databases created before hybrid storage
+    const cols = this.db.prepare('PRAGMA table_info(hash_records)').all();
+    const colNames = new Set(cols.map((c) => c && c.name));
+    if (!colNames.has('storage_backend')) {
+      this.db.exec(`ALTER TABLE hash_records ADD COLUMN storage_backend TEXT NOT NULL DEFAULT 's3'`);
+    }
+    if (!colNames.has('node_path')) {
+      this.db.exec(`ALTER TABLE hash_records ADD COLUMN node_path TEXT`);
+    }
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_hash_records_backend ON hash_records (storage_backend)');
+
     this._stmtUpsert = this.db.prepare(`
       INSERT INTO hash_records (
-        hash, photo_date, is_favorite, deleted_at, keep_original, gps_lat, gps_lng, updated_at, payload
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        hash, photo_date, is_favorite, deleted_at, keep_original, gps_lat, gps_lng, storage_backend, node_path, updated_at, payload
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(hash) DO UPDATE SET
         photo_date = excluded.photo_date,
         is_favorite = excluded.is_favorite,
@@ -91,11 +104,13 @@ class SqliteHashStore {
         keep_original = excluded.keep_original,
         gps_lat = excluded.gps_lat,
         gps_lng = excluded.gps_lng,
+        storage_backend = excluded.storage_backend,
+        node_path = excluded.node_path,
         updated_at = excluded.updated_at,
         payload = excluded.payload
     `);
     this._stmtDelete = this.db.prepare('DELETE FROM hash_records WHERE hash = ?');
-    this._stmtSelectAll = this.db.prepare('SELECT hash, payload FROM hash_records');
+    this._stmtSelectAll = this.db.prepare('SELECT hash, storage_backend, node_path, payload FROM hash_records');
     this._stmtSetMeta = this.db.prepare(`
       INSERT INTO meta (key, value) VALUES (?, ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value
@@ -114,6 +129,15 @@ class SqliteHashStore {
       try {
         const parsed = JSON.parse(row.payload);
         if (parsed && typeof parsed === 'object') {
+          if (!parsed.storageBackend) {
+            if (parsed.storageType === 'home_node') parsed.storageBackend = 'home_node';
+            else if (parsed.storageType === 's3') parsed.storageBackend = 's3';
+            else if (row.storage_backend && parsed.storageType !== 'disk') parsed.storageBackend = row.storage_backend;
+            else parsed.storageBackend = 'local';
+          }
+          if (!parsed.nodePath && row.node_path) {
+            parsed.nodePath = row.node_path;
+          }
           this._knownKeys.add(row.hash);
           out.push([row.hash, parsed]);
         }
@@ -141,6 +165,19 @@ class SqliteHashStore {
         const keepOrig = entry.keepOriginalOnDevice ? 1 : 0;
         const gpsLat = typeof entry.gpsLat === 'number' && Number.isFinite(entry.gpsLat) ? entry.gpsLat : null;
         const gpsLng = typeof entry.gpsLng === 'number' && Number.isFinite(entry.gpsLng) ? entry.gpsLng : null;
+        const storageBackend =
+          entry.storageBackend ||
+          (entry.storageType === 'home_node'
+            ? 'home_node'
+            : entry.storageType === 's3'
+              ? 's3'
+              : 'local');
+        const nodePath =
+          typeof entry.nodePath === 'string' && entry.nodePath.trim()
+            ? entry.nodePath.trim()
+            : storageBackend === 'home_node' && typeof entry.relativePath === 'string'
+              ? entry.relativePath
+              : null;
         this._stmtUpsert.run(
           hash,
           photoDate,
@@ -149,6 +186,8 @@ class SqliteHashStore {
           keepOrig,
           gpsLat,
           gpsLng,
+          storageBackend,
+          nodePath,
           nowIso,
           JSON.stringify(entry)
         );

@@ -26,6 +26,10 @@ const {
   streamS3ObjectToResponse,
 } = require('../services/s3Service');
 const {
+  streamFromHomeNode,
+  deleteFromHomeNode,
+} = require('../services/homeNodeService');
+const {
   isVideoFilename,
   isDngFilename,
   isNonBrowserImageFilename,
@@ -500,7 +504,12 @@ function createPhotoController({ config }) {
   async function deleteRecordFiles({ storageDir, folderName = null, record }) {
     if (!record) return 0;
 
-    if (record.storageType === 's3') {
+    if (record.storageBackend === 'home_node' || record.storageType === 'home_node') {
+      const nodePath = record.nodePath || record.relativePath;
+      if (nodePath) {
+        await deleteFromHomeNode({ config, nodePath }).catch(() => {});
+      }
+    } else if (record.storageType === 's3') {
       if (record.relativePath && isS3Configured(config.s3)) {
         await deleteS3Object({
           s3Config: config.s3,
@@ -1762,7 +1771,22 @@ function createPhotoController({ config }) {
           isAttachment ? 'attachment' : 'inline',
           rawDownloadName
         );
-        if (record.storageType === 's3') {
+        const effectiveBackend =
+          record.storageBackend ||
+          (record.storageType === 'home_node' ? 'home_node' : record.storageType === 's3' ? 's3' : 'local');
+        if (effectiveBackend === 'home_node') {
+          await streamFromHomeNode({
+            config,
+            nodePath: record.nodePath || record.relativePath,
+            req,
+            res,
+            contentType: inferMediaContentType(record.originalName || record.relativePath),
+            contentDisposition,
+            masterHash: lookupResult.masterHash,
+          });
+          return undefined;
+        }
+        if (effectiveBackend === 's3') {
           if (
             await serveS3Object(req, res, {
               objectKey: record.relativePath,

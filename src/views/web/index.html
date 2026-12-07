@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/web/styles.css?v=32" />
+  <link rel="stylesheet" href="/web/styles.css?v=33" />
 </head>
 <body>
   <!-- Animated Sunny Boot Splash Screen -->
@@ -978,6 +978,49 @@
         <button type="button" class="btn-primary btn-xs" id="accountManagePlanBtn">Manage Plan</button>
       </div>
 
+      <!-- Shared Storage Pool -->
+      <section id="accountSharedStorageCard" class="shared-pool-card" aria-label="Shared Storage Pool">
+        <div class="pool-privacy-banner" role="note">
+          <svg class="pool-svg-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="4" y="11" width="16" height="10" rx="2"></rect>
+            <path d="M8 11V7a4 4 0 0 1 8 0v4"></path>
+          </svg>
+          <span>Only storage space is shared. Everyone's photos and videos stay 100% private.</span>
+        </div>
+
+        <div class="pool-header-row">
+          <div class="pool-title-wrap">
+            <svg class="pool-svg-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path>
+              <circle cx="9" cy="7" r="4"></circle>
+              <path d="M22 21v-2a4 4 0 0 0-3-3.87"></path>
+              <path d="M16 3.13a4 4 0 0 1 0 7.75"></path>
+            </svg>
+            <strong>Shared Storage Pool</strong>
+          </div>
+          <div class="pool-header-meta">
+            <span class="pool-usage-summary" id="poolUsageSummary">—</span>
+            <span class="pool-slots-pill hidden" id="poolSlotsPill"></span>
+          </div>
+        </div>
+
+        <div class="pool-seg-bar" role="img" aria-label="Shared storage usage breakdown">
+          <div class="pool-seg-part pool-seg-self" id="poolBarSelf" style="width:0%"></div>
+          <div class="pool-seg-part pool-seg-others" id="poolBarOthers" style="width:0%"></div>
+          <div class="pool-seg-part pool-seg-free" id="poolBarFree" style="width:100%"></div>
+        </div>
+
+        <div class="pool-legend" id="poolLegend">
+          <span class="pool-legend-item"><span class="pool-dot pool-dot--self"></span><span>You · —</span></span>
+          <span class="pool-legend-item"><span class="pool-dot pool-dot--others"></span><span>Other members · —</span></span>
+          <span class="pool-legend-item"><span class="pool-dot pool-dot--free"></span><span>Free · —</span></span>
+        </div>
+
+        <div id="poolDynamicBody" class="pool-dynamic-body">
+          <div class="muted-text" style="font-size:12.5px;">Loading shared storage…</div>
+        </div>
+      </section>
+
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin:14px 0 8px;">
         <strong>Signed-In Devices</strong>
         <button type="button" class="btn-soft btn-xs" id="revokeAllSessionsBtn">Sign Out All Devices</button>
@@ -1073,6 +1116,6 @@
     </div>
   </footer>
 
-  <script src="/web/app.js?v=33" defer></script>
+  <script src="/web/app.js?v=34" defer></script>
 </body>
 </html>

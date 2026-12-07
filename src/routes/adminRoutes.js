@@ -15,6 +15,7 @@ function createAdminRoutes({ adminController }) {
   router.patch('/config', adminController.updateConfig);
   router.post('/config/reset', adminController.resetConfig);
   router.post('/test-s3', adminController.testS3);
+  router.post('/test-home-node', adminController.testHomeNode);
   router.post('/retry-failed-jobs', adminController.retryFailedJobs);
   router.post('/rescan', adminController.rescanStorage);
   router.post('/user-quota', adminController.updateUserQuota);

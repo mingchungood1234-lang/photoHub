@@ -6,6 +6,8 @@
  */
 
 function createStoragePoolController({ config, storagePoolService, contextService, userDirectory }) {
+  const maxFriends = Math.max(1, Number(config && config.maxStoragePoolFriends) || 5);
+
   function resolveCallerIdentity(req) {
     const uc = req.userContext || {};
     const sub = uc.sub || uc.userSub || '';
@@ -96,6 +98,9 @@ function createStoragePoolController({ config, storagePoolService, contextServic
         poolUsedBytes,
         poolFreeBytes,
         maxAllocatableCapBytes,
+        friendCount: 0,
+        maxFriends,
+        remainingFriendSlots: maxFriends,
         // Legacy aliases kept for backwards compatibility
         totalUsedBytes: poolUsedBytes,
         yourUsedBytes: selfUsedBytes,
@@ -137,6 +142,8 @@ function createStoragePoolController({ config, storagePoolService, contextServic
     const othersUsedBytes = Math.max(0, poolUsedBytes - selfUsedBytes);
     const poolFreeBytes = Math.max(0, totalQuotaBytes - poolUsedBytes);
     const maxAllocatableCapBytes = Math.max(0, totalQuotaBytes - selfUsedBytes);
+    const friendCount = membersOut.length;
+    const remainingFriendSlots = Math.max(0, maxFriends - friendCount);
 
     // Privacy gate: for role === 'member', NEVER return members array or other users' emails/names!
     if (!isOwner) {
@@ -148,6 +155,9 @@ function createStoragePoolController({ config, storagePoolService, contextServic
         poolUsedBytes,
         poolFreeBytes,
         maxAllocatableCapBytes,
+        friendCount,
+        maxFriends,
+        remainingFriendSlots,
         totalUsedBytes: poolUsedBytes,
         yourUsedBytes: selfUsedBytes,
         otherMembersUsedBytes: othersUsedBytes,
@@ -166,6 +176,9 @@ function createStoragePoolController({ config, storagePoolService, contextServic
       poolUsedBytes,
       poolFreeBytes,
       maxAllocatableCapBytes,
+      friendCount,
+      maxFriends,
+      remainingFriendSlots,
       totalUsedBytes: poolUsedBytes,
       yourUsedBytes: selfUsedBytes,
       otherMembersUsedBytes: othersUsedBytes,
@@ -190,10 +203,17 @@ function createStoragePoolController({ config, storagePoolService, contextServic
       try {
         const caller = resolveCallerIdentity(req);
         const body = req.body || {};
+        const livePool = await buildPoolPayload(caller);
+        if (livePool.role === 'owner' && livePool.remainingFriendSlots <= 0) {
+          return res.status(400).json({
+            success: false,
+            error: 'POOL_FRIEND_LIMIT_REACHED',
+            maxFriends: livePool.maxFriends,
+          });
+        }
         const hasCap = body.personalCapBytes !== null && body.personalCapBytes !== undefined;
         let validatedCap = null;
         if (hasCap) {
-          const livePool = await buildPoolPayload(caller);
           const cap = Number(body.personalCapBytes);
           const maxAllowedBytes = livePool.poolFreeBytes;
           if (!Number.isFinite(cap) || cap <= 0 || cap > maxAllowedBytes) {

@@ -24,6 +24,16 @@ function computeBufferSha256(buffer) {
   return crypto.createHash('sha256').update(buffer).digest('hex');
 }
 
+function isRemoteStorageRecord(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  return (
+    entry.storageType === 's3' ||
+    entry.storageType === 'home_node' ||
+    entry.storageBackend === 's3' ||
+    entry.storageBackend === 'home_node'
+  );
+}
+
 async function computeFileSha256(filePath) {
   return new Promise((resolve, reject) => {
     const hash = crypto.createHash('sha256');
@@ -245,7 +255,7 @@ class HashIndex {
       for (const [hash, entry] of entries) {
         if (entry && entry.relativePath) {
           const relSlash = String(entry.relativePath).replace(/\\/g, '/');
-          if (entry.storageType !== 's3' && this.shouldExcludePath && this.shouldExcludePath(relSlash, false)) {
+          if (!isRemoteStorageRecord(entry) && this.shouldExcludePath && this.shouldExcludePath(relSlash, false)) {
             prunedExcluded = true;
             continue;
           }
@@ -342,12 +352,12 @@ class HashIndex {
 
       for (const [hash, entry] of this.records.entries()) {
         const relSlash = String((entry && entry.relativePath) || '').replace(/\\/g, '/');
-        if (entry && entry.storageType !== 's3' && this.shouldExcludePath && relSlash && this.shouldExcludePath(relSlash, false)) {
+        if (entry && !isRemoteStorageRecord(entry) && this.shouldExcludePath && relSlash && this.shouldExcludePath(relSlash, false)) {
           this._deleteIndexedRecord(hash, entry);
           changed = true;
           continue;
         }
-        if (entry && entry.storageType === 's3') {
+        if (entry && isRemoteStorageRecord(entry)) {
           if (entry.relativePath) {
             indexedPaths.add(path.normalize(entry.relativePath));
           }
@@ -362,7 +372,7 @@ class HashIndex {
           } else {
             indexedPaths.add(path.normalize(entry.relativePath));
             const needsMetaBackfill =
-              entry.storageType !== 's3' &&
+              !isRemoteStorageRecord(entry) &&
               ((!entry.diskHash && (!entry.photoDate || !entry.takenAt)) ||
                 (typeof entry.gpsLat !== 'number' &&
                   (!entry._exifScanned || (entry._exifVersion || 0) < EXIF_SCHEMA_VERSION)));
@@ -490,7 +500,7 @@ class HashIndex {
     let changed = false;
 
     for (const [key, entry] of this.records.entries()) {
-      if (!entry || entry.deletedAt || entry.storageType === 's3' || !entry.relativePath) {
+      if (!entry || entry.deletedAt || isRemoteStorageRecord(entry) || !entry.relativePath) {
         continue;
       }
       const canonical = String(entry.diskHash || entry.hash || key).toLowerCase();
@@ -622,7 +632,7 @@ class HashIndex {
     const record = this.records.get(hash);
     if (!record) return null;
 
-    if (record.storageType === 's3') {
+    if (isRemoteStorageRecord(record)) {
       return withStat ? { record, stat: null } : record;
     }
 
@@ -1359,6 +1369,10 @@ class HashIndex {
       uploadedAt: entry.uploadedAt || '',
       savedPath: entry.relativePath,
       storageType: entry.storageType || 'disk',
+      storageBackend:
+        entry.storageBackend ||
+        (entry.storageType === 'home_node' ? 'home_node' : entry.storageType === 's3' ? 's3' : 'local'),
+      ...(entry.nodePath ? { nodePath: entry.nodePath } : {}),
       hasProxy: Boolean(entry.proxyHash || entry.proxyRelativePath),
       hasPreview: Boolean(entry.proxyRelativePath),
       proxyHash: entry.proxyHash || null,

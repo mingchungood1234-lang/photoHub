@@ -46,6 +46,7 @@ function createPhotoRoutes({ photoController, shareController, albumController, 
   router.post('/photo/:hash/metadata', photoController.updatePhotoMetadata);
   router.delete('/photo/:hash', photoController.deletePhoto);
   router.get('/photo/:hash', photoController.downloadMaster);
+  router.get('/photos/:hash/original', photoController.downloadMaster);
 
   if (albumController) {
     router.get('/albums', albumController.listAlbums);
