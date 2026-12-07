@@ -1518,36 +1518,17 @@ function createUploadController({
         }
 
         if (useHomeNode) {
-          const putToken = createGatewayPutToken(
-            {
-              objectKey,
-              folderName: folderName || '',
-              ownerId: req.userContext.sub || req.userContext.email || folderName || '',
-              ownerEmail: req.userContext.email || '',
-              expectedHash: cleanHash,
-              expectedSize: parsedSize,
-              fileName: safeName,
-              mimeType,
-              photoDate: capturedAt || '',
-              createdAt: createdAt || '',
-              isFavorite,
-              gpsLat: gpsLat ?? null,
-              gpsLng: gpsLng ?? null,
-              locationLabel: locationLabel ?? null,
-              exp: Date.now() + 3600 * 1000,
-            },
-            config
-          );
-          const gatewayBase = resolveGatewayOrigin(req);
-          const uploadUrl = `${gatewayBase}/api/upload/gateway-put?token=${encodeURIComponent(putToken)}`;
-          return res.json({
-            success: true,
-            alreadyExists: false,
-            strategy: 'gateway_proxy',
+          // Release any multipart reservation and tell existing Android/iOS clients (HTTP 501)
+          // to seamlessly switch to resumable 5 MB `/api/upload/chunked/*` uploads, which
+          // bypass reverse-proxy body limits and stream directly to `home_node` on completion.
+          if (quotaReservationService) {
+            quotaReservationService.release(scopeKey, objectKey);
+          }
+          return res.status(501).json({
+            success: false,
+            strategy: 'chunked_gateway',
             storageBackend: 'home_node',
-            uploadUrl,
-            objectKey,
-            expiresIn: 3600,
+            error: 'Home storage node uses resumable chunked upload (/api/upload/chunked/*).',
           });
         }
 

@@ -10738,8 +10738,24 @@ test('89. Chunked uploads (/api/upload/chunked/*) route allowlisted OAuth user t
   const ownerToken = await signIn({ sub: 'sub-owner-89', email: 'mingchungood1234@gmail.com', name: 'Owner' });
   const friendToken = await signIn({ sub: 'sub-friend-89', email: 'friend89@example.com', name: 'Friend' });
 
-  // 1. Allowlisted owner chunked upload lands on home_node (and NOT in S3)
+  // 0. Allowlisted owner calling /api/upload/multipart/init gets HTTP 501 so mobile clients fall back cleanly to /api/upload/chunked/*
   const ownerBuf = Buffer.from('OWNER-CHUNKED-4K-VIDEO-PAYLOAD-89');
+  const ownerSha = crypto.createHash('sha256').update(ownerBuf).digest('hex');
+  const mpInitRes = await gwCtx.request('/api/upload/multipart/init', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      hash: ownerSha,
+      filename: 'OWNER_4K.MP4',
+      mimeType: 'video/mp4',
+      sizeBytes: ownerBuf.length,
+    }),
+  });
+  assert.equal(mpInitRes.status, 501);
+  const mpInitBody = await mpInitRes.json();
+  assert.equal(mpInitBody.storageBackend, 'home_node');
+
+  // 1. Allowlisted owner chunked upload lands on home_node (and NOT in S3)
   const ownerComplete = await runChunkedUpload(ownerToken, 'OWNER_4K.MP4', ownerBuf);
   assert.equal(ownerComplete.success, true);
   assert.equal(ownerComplete.storageBackend, 'home_node');
