@@ -4711,7 +4711,7 @@
       showToast(`Downloading ${list.length} full-resolution original${list.length === 1 ? '' : 's'}…`, 'mint');
       if (list.length === 1) {
         const p = list[0];
-        const res = await apiFetch(`/api/photo/${encodeURIComponent(p.hash)}?download=1&proxy=1`);
+        const res = await apiFetch(`/api/photo/${encodeURIComponent(p.hash)}?download=1`);
         if (!res.ok) throw new Error(`Download failed (HTTP ${res.status})`);
         const blob = await res.blob();
         const url = URL.createObjectURL(blob);
@@ -7307,7 +7307,7 @@
     dlText.textContent = `Fetching ${photo.originalName}…`;
 
     try {
-      const res = await apiFetch(`/api/photo/${encodeURIComponent(photo.hash)}?download=1&proxy=1`);
+      const res = await apiFetch(`/api/photo/${encodeURIComponent(photo.hash)}?download=1`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
       const total = Number(res.headers.get('Content-Length')) || Number(photo.size) || 0;

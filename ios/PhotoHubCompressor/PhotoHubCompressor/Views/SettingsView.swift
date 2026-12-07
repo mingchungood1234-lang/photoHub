@@ -230,6 +230,34 @@ struct SettingsView: View {
                 }
             }
 
+            Divider()
+
+            NavigationLink {
+                SharedStorageView(settings: settings)
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "person.2.circle.fill")
+                        .font(.title3)
+                        .foregroundColor(PhotoHubPalette.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Shared Storage Pool")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundColor(PhotoHubPalette.ink)
+                        Text("Share cloud space privately with family & friends")
+                            .font(.caption2)
+                            .foregroundColor(PhotoHubPalette.muted)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.bold))
+                        .foregroundColor(PhotoHubPalette.muted)
+                }
+                .padding(.vertical, 2)
+            }
+            .buttonStyle(.plain)
+
+            Divider()
+
             HStack(spacing: 10) {
                 Button {
                     Task { await refreshAccountAndStorage() }

@@ -4391,6 +4391,194 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         return try JSONDecoder().decode(PhotoMapResponse.self, from: data)
     }
 
+    // MARK: - Private Shared Storage Pool APIs
+
+    struct StoragePoolMember: Codable, Identifiable, Equatable {
+        let userId: String
+        let displayName: String?
+        let name: String?
+        let email: String?
+        let usedBytes: Int64
+        let personalCapBytes: Int64?
+        let joinedAt: String?
+
+        var id: String { userId }
+        var resolvedName: String {
+            let trimmedDisplay = (displayName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedDisplay.isEmpty { return trimmedDisplay }
+            let trimmedName = (name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedName.isEmpty { return trimmedName }
+            let trimmedEmail = (email ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmedEmail.isEmpty ? "Member" : trimmedEmail
+        }
+    }
+
+    struct StoragePoolInvite: Codable, Identifiable, Equatable {
+        let token: String
+        let shareUrl: String?
+        let personalCapBytes: Int64?
+        let expiresAt: String?
+        let createdAt: String?
+
+        var id: String { token }
+    }
+
+    struct StoragePoolInfo: Codable, Equatable {
+        let role: String
+        let ownerId: String?
+        let ownerName: String?
+        let ownerEmail: String?
+        let totalQuotaBytes: Int64
+        let selfUsedBytes: Int64?
+        let othersUsedBytes: Int64?
+        let poolUsedBytes: Int64?
+        let poolFreeBytes: Int64?
+        let maxAllocatableCapBytes: Int64?
+        let friendCount: Int?
+        let maxFriends: Int?
+        let remainingFriendSlots: Int?
+        let personalCapBytes: Int64?
+        let members: [StoragePoolMember]?
+        let activeInvites: [StoragePoolInvite]?
+
+        var effectiveSelfUsedBytes: Int64 { max(0, selfUsedBytes ?? 0) }
+        var effectiveOthersUsedBytes: Int64 { max(0, othersUsedBytes ?? 0) }
+        var effectivePoolUsedBytes: Int64 {
+            max(0, poolUsedBytes ?? (effectiveSelfUsedBytes + effectiveOthersUsedBytes))
+        }
+        var effectivePoolFreeBytes: Int64 {
+            max(0, poolFreeBytes ?? max(0, totalQuotaBytes - effectivePoolUsedBytes))
+        }
+        var effectiveFriendCount: Int { friendCount ?? (members?.count ?? 0) }
+        var effectiveMaxFriends: Int { max(1, maxFriends ?? 5) }
+        var effectiveRemainingSlots: Int {
+            max(0, remainingFriendSlots ?? (effectiveMaxFriends - effectiveFriendCount))
+        }
+    }
+
+    struct StoragePoolJoinResult: Codable, Equatable {
+        let success: Bool
+        let joined: Bool?
+        let ownerName: String?
+        let oldQuotaBytes: Int64?
+        let newQuotaBytes: Int64?
+        let personalCapBytes: Int64?
+        let pool: StoragePoolInfo?
+    }
+
+    private struct StoragePoolEnvelope: Decodable {
+        let success: Bool?
+        let pool: StoragePoolInfo?
+    }
+
+    private struct StoragePoolInviteEnvelope: Decodable {
+        let success: Bool?
+        let invite: StoragePoolInvite?
+    }
+
+    func fetchStoragePool() async throws -> StoragePoolInfo {
+        let url = try makeURL("/api/storage-pool")
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 20
+        applyAuth(to: &request)
+        let (data, response) = try await pooledSession.data(for: request)
+        try validateHTTP(response: response, data: data)
+        let decoded = try JSONDecoder().decode(StoragePoolEnvelope.self, from: data)
+        guard let pool = decoded.pool else {
+            throw APIClientError.invalidResponse
+        }
+        return pool
+    }
+
+    func createStoragePoolInvite(personalCapBytes: Int64?, expiresInHours: Int = 48) async throws -> StoragePoolInvite {
+        let url = try makeURL("/api/storage-pool/invites")
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 20
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        applyAuth(to: &request)
+        var payload: [String: Any] = ["expiresInHours": expiresInHours]
+        if let cap = personalCapBytes, cap > 0 {
+            payload["personalCapBytes"] = cap
+        } else {
+            payload["personalCapBytes"] = NSNull()
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (data, response) = try await pooledSession.data(for: request)
+        try validateHTTP(response: response, data: data)
+        let decoded = try JSONDecoder().decode(StoragePoolInviteEnvelope.self, from: data)
+        guard let invite = decoded.invite else {
+            throw APIClientError.invalidResponse
+        }
+        return invite
+    }
+
+    func joinStoragePool(token: String) async throws -> StoragePoolJoinResult {
+        let url = try makeURL("/api/storage-pool/join")
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 20
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        applyAuth(to: &request)
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["token": token.trimmingCharacters(in: .whitespacesAndNewlines)])
+        let (data, response) = try await pooledSession.data(for: request)
+        try validateHTTP(response: response, data: data)
+        return try JSONDecoder().decode(StoragePoolJoinResult.self, from: data)
+    }
+
+    func updateStoragePoolMemberCap(userId: String, personalCapBytes: Int64?) async throws -> StoragePoolInfo {
+        let encodedId = userId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? userId
+        let url = try makeURL("/api/storage-pool/members/\(encodedId)")
+        var request = URLRequest(url: url)
+        request.httpMethod = "PATCH"
+        request.timeoutInterval = 20
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        applyAuth(to: &request)
+        let payload: [String: Any] = [
+            "personalCapBytes": (personalCapBytes != nil && (personalCapBytes ?? 0) > 0) ? personalCapBytes! : NSNull()
+        ]
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (data, response) = try await pooledSession.data(for: request)
+        try validateHTTP(response: response, data: data)
+        let decoded = try JSONDecoder().decode(StoragePoolEnvelope.self, from: data)
+        guard let pool = decoded.pool else {
+            throw APIClientError.invalidResponse
+        }
+        return pool
+    }
+
+    func removeStoragePoolMember(userId: String) async throws -> StoragePoolInfo {
+        let encodedId = userId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? userId
+        let url = try makeURL("/api/storage-pool/members/\(encodedId)")
+        var request = URLRequest(url: url)
+        request.httpMethod = "DELETE"
+        request.timeoutInterval = 20
+        applyAuth(to: &request)
+        let (data, response) = try await pooledSession.data(for: request)
+        try validateHTTP(response: response, data: data)
+        let decoded = try JSONDecoder().decode(StoragePoolEnvelope.self, from: data)
+        guard let pool = decoded.pool else {
+            throw APIClientError.invalidResponse
+        }
+        return pool
+    }
+
+    func leaveStoragePool() async throws -> StoragePoolInfo {
+        let url = try makeURL("/api/storage-pool/leave")
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 20
+        applyAuth(to: &request)
+        let (data, response) = try await pooledSession.data(for: request)
+        try validateHTTP(response: response, data: data)
+        let decoded = try JSONDecoder().decode(StoragePoolEnvelope.self, from: data)
+        guard let pool = decoded.pool else {
+            throw APIClientError.invalidResponse
+        }
+        return pool
+    }
+
     private struct ServerErrorPayload: Decodable {
         let error: String?
         let message: String?
@@ -4402,8 +4590,8 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         }
         guard (200...299).contains(http.statusCode) else {
             let payload = try? JSONDecoder().decode(ServerErrorPayload.self, from: data)
-            let msg = payload?.error
-                ?? payload?.message
+            let msg = (payload?.message?.isEmpty == false ? payload?.message : nil)
+                ?? (payload?.error?.isEmpty == false ? payload?.error : nil)
                 ?? String(data: data, encoding: .utf8)
                 ?? "Unknown error"
             throw APIClientError.httpError(http.statusCode, msg)

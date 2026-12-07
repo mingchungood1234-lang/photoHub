@@ -10887,3 +10887,107 @@ test('90. Home node canonical path normalization (no double prefix), 404 self-he
   assert.equal(healed.node_path, putPathsSeen[0]);
   assert.equal(JSON.parse(healed.payload).storageBackend, 'home_node');
 });
+
+test('91. GET /api/photo/:hash?download=1 streams home_node original with attachment header and self-heals legacy s3 rows', async (t) => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { resetHomeNodeHealthCache } = require('../src/services/homeNodeService');
+  resetHomeNodeHealthCache();
+
+  const webJs = await fsp.readFile(path.resolve(__dirname, '..', 'src', 'views', 'web', 'app.js'), 'utf8');
+  assert.ok(!webJs.includes('?download=1&proxy=1'), 'Web Download Original must not append proxy=1');
+
+  const NODE_KEY = 'download-fallback-key-91';
+  const nodeCtx = await startTestServer({
+    homeNodeApiKey: NODE_KEY,
+    rateLimitEnabled: false,
+  });
+  const nodeServer = http.createServer(nodeCtx.app);
+  await new Promise((r) => nodeServer.listen(0, '127.0.0.1', r));
+  const liveNodeUrl = `http://127.0.0.1:${nodeServer.address().port}`;
+
+  const gwCtx = await startTestServer({
+    userKeys: 'mc_91:mingchun',
+    storageMode: 'hybrid',
+    homeNodeUrl: liveNodeUrl,
+    homeNodeApiKey: NODE_KEY,
+    homeNodeAllowedUsers: 'mingchun',
+    hybridPrimaryTarget: 'home_node',
+    hybridFallbackToS3: false,
+    rateLimitEnabled: false,
+  });
+
+  t.after(async () => {
+    resetHomeNodeHealthCache();
+    await new Promise((r) => nodeServer.close(r));
+    await gwCtx.cleanup();
+    await nodeCtx.cleanup();
+  });
+
+  const payload = Buffer.from('FULL-ORIGINAL-MEDIA-PAYLOAD-91');
+  const sha = crypto.createHash('sha256').update(payload).digest('hex');
+
+  const upRes = await (await gwCtx.request('/api/upload', {
+    method: 'POST',
+    headers: {
+      'X-API-Key': 'mc_91',
+      'Content-Type': 'image/jpeg',
+      'X-File-Name': 'ORIG_91.JPG',
+      'X-File-Sha256': sha,
+    },
+    body: payload,
+  })).json();
+  assert.equal(upRes.success, true);
+  assert.equal(upRes.storageBackend, 'home_node');
+
+  // 1. Direct GET /api/photo/:hash?download=1 streams full original with Content-Disposition: attachment
+  const dl1 = await gwCtx.request(`/api/photo/${sha}?download=1`, {
+    headers: { 'X-API-Key': 'mc_91' },
+  });
+  assert.equal(dl1.status, 200);
+  assert.ok(String(dl1.headers['content-disposition'] || '').startsWith('attachment;'));
+  assert.deepEqual(dl1.buffer, payload);
+
+  // 2. Simulate legacy SQLite record marked `s3` with `node_path = null` & relativePath without userFolder prefix
+  const dbPath = path.join(gwCtx.dataDir, 'hash-index-mingchun.sqlite');
+  const db = new DatabaseSync(dbPath);
+  const row = db.prepare('SELECT payload FROM hash_records WHERE hash = ?').get(sha);
+  const legacy = JSON.parse(row.payload);
+  legacy.storageType = 's3';
+  legacy.storageBackend = 's3';
+  delete legacy.nodePath;
+  legacy.relativePath = upRes.nodePath.replace(/^mingchun\//, '');
+  db.prepare(`UPDATE hash_records SET storage_backend = 's3', node_path = NULL, payload = ? WHERE hash = ?`).run(
+    JSON.stringify(legacy),
+    sha
+  );
+  db.close();
+
+  // Re-open fresh server pointing at same dataDir so HashIndex loads the legacy 's3' row from SQLite
+  const gwCtx2 = await startTestServer({
+    dataDir: gwCtx.dataDir,
+    storageDir: gwCtx.storageDir,
+    userKeys: 'mc_91:mingchun',
+    storageMode: 'hybrid',
+    homeNodeUrl: liveNodeUrl,
+    homeNodeApiKey: NODE_KEY,
+    homeNodeAllowedUsers: 'mingchun',
+    hybridPrimaryTarget: 'home_node',
+    hybridFallbackToS3: false,
+    rateLimitEnabled: false,
+  });
+  t.after(() => gwCtx2.cleanup());
+
+  const dl2 = await gwCtx2.request(`/api/photo/${sha}?download=1`, {
+    headers: { 'X-API-Key': 'mc_91' },
+  });
+  assert.equal(dl2.status, 200);
+  assert.ok(String(dl2.headers['content-disposition'] || '').startsWith('attachment;'));
+  assert.deepEqual(dl2.buffer, payload);
+
+  // Verify SQLite row was self-healed to storage_backend = 'home_node' and node_path populated
+  const verifyDb = new DatabaseSync(dbPath, { readOnly: true });
+  const healed = verifyDb.prepare('SELECT storage_backend, node_path FROM hash_records WHERE hash = ?').get(sha);
+  verifyDb.close();
+  assert.equal(healed.storage_backend, 'home_node');
+  assert.equal(healed.node_path, upRes.nodePath);
+});

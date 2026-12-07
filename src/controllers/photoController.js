@@ -21,13 +21,16 @@ const { promisify } = require('util');
 const {
   isS3Configured,
   createPresignedUrl,
+  headS3Object,
   deleteS3Object,
   fetchS3ObjectBuffer,
   streamS3ObjectToResponse,
 } = require('../services/s3Service');
 const {
+  isHomeNodeConfigured,
   normalizeHomeNodePath,
   buildHomeNodeCandidatePaths,
+  probeHomeNodeFile,
   streamFromHomeNode,
   fetchBufferFromHomeNode,
   createHomeNodeReadStream,
@@ -1847,9 +1850,14 @@ function createPhotoController({ config }) {
           isAttachment ? 'attachment' : 'inline',
           rawDownloadName
         );
+        const rawProxyQuery = String((req.query && req.query.proxy) || '').trim().toLowerCase();
+        const wantsProxy = rawProxyQuery === '1' || rawProxyQuery === 'true';
+        const userFolder = (req.userContext && req.userContext.folderName) || '';
+
         const effectiveBackend =
           record.storageBackend ||
           (record.storageType === 'home_node' ? 'home_node' : record.storageType === 's3' ? 's3' : 'local');
+
         if (effectiveBackend === 'home_node') {
           const callerUserId =
             (req.userContext && (req.userContext.sub || req.userContext.email || req.userContext.folderName)) || null;
@@ -1859,7 +1867,17 @@ function createPhotoController({ config }) {
               error: 'Forbidden: you do not own this home storage file.',
             });
           }
-          const userFolder = (req.userContext && req.userContext.folderName) || '';
+          // If caller explicitly requested proxy=1 (not attachment download) and a local VPS proxy exists, serve it first
+          if (wantsProxy && !isAttachment && record.proxyRelativePath && record.proxyStorageType !== 's3') {
+            const localProxyPath = resolveInsideStorageDir(storageDir, record.proxyRelativePath);
+            if (localProxyPath && (await fileExistsAsync(localProxyPath))) {
+              return await streamImmutableFileFast(req, res, localProxyPath, {
+                variant: 'proxy',
+                masterHash: lookupResult.masterHash,
+                contentDisposition,
+              });
+            }
+          }
           const primaryNodePath = record.nodePath || record.relativePath;
           const fallbackPaths = buildHomeNodeCandidatePaths(userFolder, record);
           await streamFromHomeNode({
@@ -1883,7 +1901,41 @@ function createPhotoController({ config }) {
           });
           return undefined;
         }
+
         if (effectiveBackend === 's3') {
+          let s3Missing = !isS3Configured(config.s3);
+          if (!s3Missing && isHomeNodeConfigured(config)) {
+            const head = await headS3Object({
+              s3Config: config.s3,
+              objectKey: record.relativePath,
+            }).catch(() => ({ exists: false }));
+            if (!head || !head.exists) {
+              s3Missing = true;
+            }
+          }
+          if (s3Missing && isHomeNodeConfigured(config)) {
+            const candidates = buildHomeNodeCandidatePaths(userFolder, record);
+            for (const candidate of candidates) {
+              const foundOnHome = await probeHomeNodeFile({ config, nodePath: candidate });
+              if (foundOnHome) {
+                record.storageBackend = 'home_node';
+                record.storageType = 'home_node';
+                record.nodePath = candidate;
+                await req.userContext.hashIndex.set(lookupResult.masterHash, record).catch(() => {});
+                await streamFromHomeNode({
+                  config,
+                  nodePath: candidate,
+                  userFolder,
+                  req,
+                  res,
+                  contentType: inferMediaContentType(record.originalName || record.relativePath),
+                  contentDisposition,
+                  masterHash: lookupResult.masterHash,
+                });
+                return undefined;
+              }
+            }
+          }
           if (
             await serveS3Object(req, res, {
               objectKey: record.relativePath,

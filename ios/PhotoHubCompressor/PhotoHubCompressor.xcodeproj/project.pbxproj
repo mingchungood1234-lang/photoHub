@@ -18,6 +18,7 @@
 		AA0001090000000000000001 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0001090000000000000001 /* ContentView.swift */; };
 		AA0001100000000000000001 /* LibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0001100000000000000001 /* LibraryView.swift */; };
 		AA0001110000000000000001 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0001110000000000000001 /* SettingsView.swift */; };
+		AA0001990000000000000001 /* SharedStorageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0001990000000000000001 /* SharedStorageView.swift */; };
 		AA0001140000000000000001 /* OnboardingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0001140000000000000001 /* OnboardingView.swift */; };
 		AA0001150000000000000001 /* LocalDuplicateCleaner.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0001150000000000000001 /* LocalDuplicateCleaner.swift */; };
 		AA0001160000000000000001 /* DuplicateCleanerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0001160000000000000001 /* DuplicateCleanerSheet.swift */; };
@@ -37,6 +38,7 @@
 		BB0001090000000000000001 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		BB0001100000000000000001 /* LibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryView.swift; sourceTree = "<group>"; };
 		BB0001110000000000000001 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		BB0001990000000000000001 /* SharedStorageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedStorageView.swift; sourceTree = "<group>"; };
 		BB0001140000000000000001 /* OnboardingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingView.swift; sourceTree = "<group>"; };
 		BB0001150000000000000001 /* LocalDuplicateCleaner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalDuplicateCleaner.swift; sourceTree = "<group>"; };
 		BB0001160000000000000001 /* DuplicateCleanerSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DuplicateCleanerSheet.swift; sourceTree = "<group>"; };
@@ -120,6 +122,7 @@
 				BB0001090000000000000001 /* ContentView.swift */,
 				BB0001100000000000000001 /* LibraryView.swift */,
 				BB0001110000000000000001 /* SettingsView.swift */,
+				BB0001990000000000000001 /* SharedStorageView.swift */,
 				BB0001140000000000000001 /* OnboardingView.swift */,
 				BB0001160000000000000001 /* DuplicateCleanerSheet.swift */,
 			);
@@ -206,6 +209,7 @@
 				AA0001090000000000000001 /* ContentView.swift in Sources */,
 				AA00011000000000000001 /* LibraryView.swift in Sources */,
 				AA0001110000000000000001 /* SettingsView.swift in Sources */,
+				AA0001990000000000000001 /* SharedStorageView.swift in Sources */,
 				AA0001140000000000000001 /* OnboardingView.swift in Sources */,
 				AA0001150000000000000001 /* LocalDuplicateCleaner.swift in Sources */,
 				AA0001160000000000000001 /* DuplicateCleanerSheet.swift in Sources */,
