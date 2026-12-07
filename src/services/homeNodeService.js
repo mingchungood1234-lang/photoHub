@@ -13,6 +13,7 @@ const http = require('http');
 const https = require('https');
 const crypto = require('crypto');
 const { Transform } = require('stream');
+const { canUseHomeNode } = require('../config/env');
 
 const HEALTH_CACHE_TTL_MS = 15_000;
 const DEFAULT_HEALTH_TIMEOUT_MS = 1_500;
@@ -154,11 +155,18 @@ async function checkHomeNodeHealth(configOrObj, { force = false, timeoutMs = DEF
 }
 
 /**
- * Resolves the active upload backend ('s3' | 'home_node') based on `STORAGE_MODE`,
- * `HYBRID_PRIMARY_TARGET`, `HYBRID_FALLBACK_TO_S3`, and cached Home Node health.
+ * Resolves the active upload backend ('s3' | 'home_node') based on `HOME_NODE_ALLOWED_USERS`,
+ * `STORAGE_MODE`, `HYBRID_PRIMARY_TARGET`, `HYBRID_FALLBACK_TO_S3`, and cached Home Node health.
+ *
+ * Fail-closed: any user not in `HOME_NODE_ALLOWED_USERS` is ALWAYS forced to `'s3'`.
  */
-async function resolveUploadBackend(config, { s3Available = false, forceHealth = false } = {}) {
+async function resolveUploadBackend(config, { user = null, s3Available = false, forceHealth = false } = {}) {
   const mode = String((config && config.storageMode) || 's3').trim().toLowerCase();
+
+  if (!canUseHomeNode(user, config)) {
+    return { backend: 's3', mode, reason: 'user_not_in_home_node_allowlist' };
+  }
+
   const homeConfigured = isHomeNodeConfigured(config);
 
   if (mode === 's3') {
@@ -526,6 +534,7 @@ function verifyGatewayPutToken(token, config) {
 module.exports = {
   HEALTH_CACHE_TTL_MS,
   DEFAULT_HEALTH_TIMEOUT_MS,
+  canUseHomeNode,
   getHomeNodeSettings,
   isHomeNodeConfigured,
   resetHomeNodeHealthCache,

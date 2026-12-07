@@ -107,6 +107,12 @@ class StoragePoolService {
     return invite;
   }
 
+  getInviteByToken(token) {
+    const cleanToken = String(token || '').trim();
+    if (!cleanToken) return null;
+    return this.state.invites[cleanToken] || null;
+  }
+
   async joinByToken({ token, userId, name = '', email = '', folderName = '' }) {
     const cleanToken = String(token || '').trim();
     const cleanUserId = String(userId || '').trim();

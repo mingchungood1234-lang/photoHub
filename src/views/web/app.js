@@ -1886,7 +1886,7 @@
           });
           const data = await res.json().catch(() => ({}));
           if (!res.ok || !data.invite || !data.invite.shareUrl) {
-            throw new Error(data.error || 'Could not create invite link');
+            throw new Error(data.message || data.error || 'Could not create invite link');
           }
           sharedPoolState.lastInviteUrl = data.invite.shareUrl;
           showToast('Invite link created!', 'mint');
@@ -2229,7 +2229,7 @@
             body: JSON.stringify({ token }),
           });
           const data = await res.json().catch(() => ({}));
-          if (!res.ok) throw new Error(data.error || 'Could not join storage pool');
+          if (!res.ok) throw new Error(data.message || data.error || 'Could not join storage pool');
           joinInput.value = '';
           sharedPoolState.inviteOpen = false;
           sharedPoolState.lastInviteUrl = '';

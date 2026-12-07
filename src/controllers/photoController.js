@@ -501,10 +501,15 @@ function createPhotoController({ config }) {
     }
   }
 
-  async function deleteRecordFiles({ storageDir, folderName = null, record }) {
+  async function deleteRecordFiles({ storageDir, folderName = null, callerUserId = null, record }) {
     if (!record) return 0;
 
     if (record.storageBackend === 'home_node' || record.storageType === 'home_node') {
+      if (record.ownerUserId && callerUserId && record.ownerUserId !== callerUserId) {
+        const err = new Error('Forbidden: cannot delete another user\'s home node media.');
+        err.statusCode = 403;
+        throw err;
+      }
       const nodePath = record.nodePath || record.relativePath;
       if (nodePath) {
         await deleteFromHomeNode({ config, nodePath }).catch(() => {});
@@ -591,7 +596,7 @@ function createPhotoController({ config }) {
     );
   }
 
-  async function purgeFoundRecords({ hashIndex, storageDir, folderName = null, foundList }) {
+  async function purgeFoundRecords({ hashIndex, storageDir, folderName = null, callerUserId = null, foundList }) {
     const keysToRemove = new Set();
     const handledCanonical = new Set();
     const deleted = [];
@@ -603,7 +608,7 @@ function createPhotoController({ config }) {
       if (handledCanonical.has(found.canonicalHash)) continue;
       handledCanonical.add(found.canonicalHash);
       try {
-        const bytes = await deleteRecordFiles({ storageDir, folderName, record: found.record });
+        const bytes = await deleteRecordFiles({ storageDir, folderName, callerUserId, record: found.record });
         freedBytes += bytes;
         deleted.push(found.canonicalHash);
         for (const k of found.keys) keysToRemove.add(k);
@@ -619,7 +624,7 @@ function createPhotoController({ config }) {
     return { deleted, failed, freedBytes };
   }
 
-  async function purgeHashes({ hashIndex, storageDir, folderName = null, hashes, requireTrashed = false }) {
+  async function purgeHashes({ hashIndex, storageDir, folderName = null, callerUserId = null, hashes, requireTrashed = false }) {
     const foundList = [];
     const missing = [];
     for (const raw of hashes) {
@@ -633,7 +638,7 @@ function createPhotoController({ config }) {
       if (requireTrashed && !found.record.deletedAt) continue;
       foundList.push(found);
     }
-    const result = await purgeFoundRecords({ hashIndex, storageDir, folderName, foundList });
+    const result = await purgeFoundRecords({ hashIndex, storageDir, folderName, callerUserId, foundList });
     return { ...result, missing };
   }
 
@@ -1547,10 +1552,13 @@ function createPhotoController({ config }) {
           ? req.body.hashes.slice(0, MAX_BATCH_DELETE_COUNT)
           : hashIndex.listTrashed(TRASH_RETENTION_DAYS).map((p) => p.hash);
 
+        const callerUserId =
+          req.userContext.sub || req.userContext.email || req.userContext.folderName || null;
         const { deleted, failed, freedBytes } = await purgeHashes({
           hashIndex,
           storageDir,
           folderName,
+          callerUserId,
           hashes: rawHashes,
           requireTrashed: true,
         });
@@ -1660,10 +1668,13 @@ function createPhotoController({ config }) {
           });
         }
 
+        const callerUserId =
+          req.userContext.sub || req.userContext.email || req.userContext.folderName || null;
         const { deleted, failed, freedBytes } = await purgeFoundRecords({
           hashIndex,
           storageDir,
           folderName,
+          callerUserId,
           foundList: [found],
         });
         if (failed.length > 0) {
@@ -1775,6 +1786,14 @@ function createPhotoController({ config }) {
           record.storageBackend ||
           (record.storageType === 'home_node' ? 'home_node' : record.storageType === 's3' ? 's3' : 'local');
         if (effectiveBackend === 'home_node') {
+          const callerUserId =
+            (req.userContext && (req.userContext.sub || req.userContext.email || req.userContext.folderName)) || null;
+          if (record.ownerUserId && callerUserId && record.ownerUserId !== callerUserId) {
+            return res.status(403).json({
+              success: false,
+              error: 'Forbidden: you do not own this home storage file.',
+            });
+          }
           await streamFromHomeNode({
             config,
             nodePath: record.nodePath || record.relativePath,

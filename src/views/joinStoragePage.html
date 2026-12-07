@@ -168,7 +168,7 @@
             return;
           }
           if (!res.ok || !data.success) {
-            throw new Error(data.error || 'Could not join storage pool.');
+            throw new Error(data.message || data.error || 'Could not join storage pool.');
           }
           const gb = Math.round(((data.newQuotaBytes || 0) / (1024 * 1024 * 1024)) * 10) / 10;
           showStatus(`Joined ${data.ownerName || 'Shared'} Pool! Your storage quota is now ${gb} GB.`, true);

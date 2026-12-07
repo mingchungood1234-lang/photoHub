@@ -279,8 +279,8 @@ class PhotoHubApiClient(
     private fun parseErrorMessage(code: Int, rawBody: String): String {
         return try {
             val obj = JSONObject(rawBody)
-            obj.optString("error").takeIf { it.isNotBlank() }
-                ?: obj.optString("message").takeIf { it.isNotBlank() }
+            obj.optString("message").takeIf { it.isNotBlank() }
+                ?: obj.optString("error").takeIf { it.isNotBlank() }
                 ?: "HTTP $code"
         } catch (_: Exception) {
             rawBody.ifBlank { "HTTP $code" }

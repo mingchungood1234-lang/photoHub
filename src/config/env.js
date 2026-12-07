@@ -73,6 +73,12 @@ function sanitizeUserFolder(rawFolder) {
 }
 
 function parseListCsv(raw) {
+  if (raw instanceof Set) {
+    return new Set([...raw].map((s) => String(s || '').trim().toLowerCase()).filter(Boolean));
+  }
+  if (Array.isArray(raw)) {
+    return new Set(raw.map((s) => String(s || '').trim().toLowerCase()).filter(Boolean));
+  }
   if (!raw || typeof raw !== 'string') return new Set();
   return new Set(
     raw
@@ -80,6 +86,35 @@ function parseListCsv(raw) {
       .map((s) => s.trim().toLowerCase())
       .filter(Boolean)
   );
+}
+
+/**
+ * Strict fail-closed check: returns `true` ONLY when `HOME_NODE_ALLOWED_USERS` is non-empty
+ * AND the caller's lowercased email, user ID (`id`/`sub`), or folder key is in the allowlist.
+ */
+function canUseHomeNode(user, config) {
+  const allowed = config && config.homeNodeAllowedUsers;
+  if (!(allowed instanceof Set) || allowed.size === 0) {
+    return false;
+  }
+  if (!user || typeof user !== 'object') {
+    return false;
+  }
+  const candidates = [
+    user.email,
+    user.userEmail,
+    user.id,
+    user.sub,
+    user.userSub,
+    user.folderName,
+  ];
+  for (const raw of candidates) {
+    const clean = String(raw || '').trim().toLowerCase();
+    if (clean && allowed.has(clean)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -487,6 +522,16 @@ function getConfig(overrides = {}) {
       url: normalizeNodeUrl(overrides.homeNodeUrl ?? process.env.HOME_NODE_URL ?? '', 'http'),
       apiKey: String(overrides.homeNodeApiKey ?? process.env.HOME_NODE_API_KEY ?? '').trim(),
     },
+    // Fail-closed allowlist of emails / user IDs permitted to use the Home Storage Node
+    homeNodeAllowedUsers: parseListCsv(
+      overrides.homeNodeAllowedUsers ?? process.env.HOME_NODE_ALLOWED_USERS ?? ''
+    ),
+    blockHomeNodePoolSharing:
+      String(
+        overrides.blockHomeNodePoolSharing ??
+          process.env.BLOCK_HOME_NODE_POOL_SHARING ??
+          'false'
+      ).toLowerCase() === 'true',
     hybridPrimaryTarget: (() => {
       const raw = String(overrides.hybridPrimaryTarget ?? process.env.HYBRID_PRIMARY_TARGET ?? 'home_node')
         .trim()
@@ -636,4 +681,4 @@ function getConfig(overrides = {}) {
   };
 }
 
-module.exports = { getConfig, resolvePath, parseUserKeys, sanitizeUserFolder, normalizeNodeUrl, gbToBytes };
+module.exports = { getConfig, resolvePath, parseUserKeys, sanitizeUserFolder, normalizeNodeUrl, gbToBytes, canUseHomeNode };

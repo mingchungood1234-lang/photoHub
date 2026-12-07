@@ -5,6 +5,8 @@
  * Only storage capacity is shared; every member's photos remain 100% private.
  */
 
+const { canUseHomeNode } = require('../config/env');
+
 function createStoragePoolController({ config, storagePoolService, contextService, userDirectory }) {
   const maxFriends = Math.max(1, Number(config && config.maxStoragePoolFriends) || 5);
 
@@ -202,6 +204,19 @@ function createStoragePoolController({ config, storagePoolService, contextServic
     async createInvite(req, res) {
       try {
         const caller = resolveCallerIdentity(req);
+        const callerUser = {
+          id: caller.userId,
+          sub: caller.userId,
+          email: caller.email,
+          folderName: caller.folderName,
+        };
+        if (config && config.blockHomeNodePoolSharing && canUseHomeNode(callerUser, config)) {
+          return res.status(403).json({
+            success: false,
+            error: 'ADMIN_ONLY_STORAGE_NODE',
+            message: 'You cannot share an admin-only storage node pool.',
+          });
+        }
         const body = req.body || {};
         const livePool = await buildPoolPayload(caller);
         if (livePool.role === 'owner' && livePool.remainingFriendSlots <= 0) {
@@ -251,6 +266,44 @@ function createStoragePoolController({ config, storagePoolService, contextServic
       try {
         const caller = resolveCallerIdentity(req);
         const token = String((req.body && req.body.token) || '').trim();
+
+        // Guard: non-home-node users cannot join a pool owned by an admin-only Home Storage Node account.
+        // Checked BEFORE joinByToken so the invite token is NOT consumed and the user is NOT added.
+        const invitePreview =
+          typeof storagePoolService.getInviteByToken === 'function'
+            ? storagePoolService.getInviteByToken(token)
+            : null;
+        if (invitePreview) {
+          const ownedPool = storagePoolService.getOwnedPool(invitePreview.ownerId);
+          const ownerRec =
+            (invitePreview.ownerId && userDirectory && userDirectory.getBySub(invitePreview.ownerId)) ||
+            (invitePreview.ownerEmail && userDirectory && userDirectory.getByEmail(invitePreview.ownerEmail)) ||
+            null;
+          const poolOwner = {
+            id: invitePreview.ownerId,
+            sub: invitePreview.ownerId,
+            email:
+              (ownerRec && ownerRec.email) ||
+              (ownedPool && ownedPool.ownerEmail) ||
+              invitePreview.ownerEmail ||
+              '',
+            folderName: (ownedPool && ownedPool.ownerFolder) || '',
+          };
+          const callerUser = {
+            id: caller.userId,
+            sub: caller.userId,
+            email: caller.email,
+            folderName: caller.folderName,
+          };
+          if (canUseHomeNode(poolOwner, config) && !canUseHomeNode(callerUser, config)) {
+            return res.status(403).json({
+              success: false,
+              error: 'ADMIN_ONLY_STORAGE_NODE',
+              message: 'You cannot access admin-only storage node.',
+            });
+          }
+        }
+
         const oldQuotaBytes = resolveEffectiveUserQuota(caller.userId, caller.email, caller.folderName);
 
         const { pool: rawPool, member } = await storagePoolService.joinByToken({

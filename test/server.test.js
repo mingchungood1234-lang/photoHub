@@ -9935,6 +9935,7 @@ test('84. Server-Driven Hybrid Storage: home_node streaming + Range proxy, S3 au
     directNodeMedia: false,
     homeNodeUrl: homeUrl,
     homeNodeApiKey: HOME_SECRET,
+    homeNodeAllowedUsers: 'alice',
     hybridPrimaryTarget: 'home_node',
     hybridFallbackToS3: true,
     s3Endpoint: s3Url,
@@ -10093,4 +10094,251 @@ test('84. Server-Driven Hybrid Storage: home_node streaming + Range proxy, S3 au
   const overview = await (await ctx.request('/api/admin/overview', { headers: adminHeaders })).json();
   assert.equal(overview.runtimeConfig.values.hasHomeNodeApiKey, true);
   assert.ok(!JSON.stringify(overview).includes(HOME_SECRET), 'Raw HOME_NODE_API_KEY must never be returned by GET /api/admin/overview');
+});
+
+test('85. HOME_NODE_ALLOWED_USERS fail-closed allowlist: owner routes to home_node, friend routes to S3, empty list routes all to S3, direct gateway-put returns 403', async (t) => {
+  const { resetHomeNodeHealthCache, createGatewayPutToken } = require('../src/services/homeNodeService');
+  const { canUseHomeNode } = require('../src/config/env');
+  resetHomeNodeHealthCache();
+
+  // Unit check: fail-closed when empty/unset
+  assert.equal(canUseHomeNode({ email: 'owner@example.com', id: 'sub-1' }, { homeNodeAllowedUsers: new Set() }), false);
+  assert.equal(canUseHomeNode({ email: 'OWNER@Example.com' }, { homeNodeAllowedUsers: new Set(['owner@example.com']) }), true);
+  assert.equal(canUseHomeNode({ email: 'friend@example.com' }, { homeNodeAllowedUsers: new Set(['owner@example.com']) }), false);
+
+  const HOME_SECRET = 'allowlist-node-secret-85';
+  const homeServer = http.createServer((req, res) => {
+    if (req.headers['x-node-key'] !== HOME_SECRET) {
+      res.writeHead(401);
+      res.end();
+      return;
+    }
+    if (req.url === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    res.writeHead(200);
+    res.end();
+  });
+  await new Promise((r) => homeServer.listen(0, '127.0.0.1', r));
+  const homeUrl = `http://127.0.0.1:${homeServer.address().port}`;
+
+  const s3Server = http.createServer((req, res) => {
+    res.writeHead(200, { ETag: '"s3-etag"' });
+    res.end();
+  });
+  await new Promise((r) => s3Server.listen(0, '127.0.0.1', r));
+  const s3Url = `http://127.0.0.1:${s3Server.address().port}`;
+
+  let nextOAuthProfile = { sub: 'sub-owner-85', email: 'owner@example.com', name: 'Owner' };
+  const sharedOpts = {
+    googleClientId: 'mock-client-85',
+    googleClientSecret: 'mock-secret-85',
+    authSessionSecret: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+    exchangeGoogleCodeForProfile: async () => nextOAuthProfile,
+    storageBackend: 's3',
+    storageMode: 'hybrid',
+    directNodeMedia: false,
+    homeNodeUrl: homeUrl,
+    homeNodeApiKey: HOME_SECRET,
+    hybridPrimaryTarget: 'home_node',
+    hybridFallbackToS3: true,
+    s3Endpoint: s3Url,
+    s3Region: 'us-east-1',
+    s3Bucket: 'allowlist-bucket',
+    s3AccessKeyId: 'AKIAALLOW85',
+    s3SecretAccessKey: 'SECRETALLOW85',
+    s3ForcePathStyle: true,
+    rateLimitEnabled: false,
+  };
+
+  async function signIn(ctx, profile) {
+    nextOAuthProfile = profile;
+    const verifier = `pkce_allow_${profile.sub}_verifier_at_least_32_characters_long`;
+    const challenge = crypto.createHash('sha256').update(verifier, 'utf8').digest('base64url');
+    const startRes = await ctx.request(
+      `/api/auth/google/start?code_challenge=${encodeURIComponent(challenge)}&redirect_uri=${encodeURIComponent('photohub://auth/callback')}`,
+      { redirect: 'manual' }
+    );
+    const state = new URL(startRes.headers.location).searchParams.get('state');
+    const cbRes = await ctx.request(
+      `/api/auth/google/callback?code=mock_code&state=${encodeURIComponent(state)}`,
+      { redirect: 'manual' }
+    );
+    const appCode = new URL(cbRes.headers.location).searchParams.get('code');
+    const exRes = await ctx.request('/api/auth/exchange', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: appCode, codeVerifier: verifier }),
+    });
+    assert.equal(exRes.status, 200);
+    return (await exRes.json()).token;
+  }
+
+  // Scenario 1: HOME_NODE_ALLOWED_USERS=owner@example.com
+  const ctxAllow = await startTestServer({
+    ...sharedOpts,
+    homeNodeAllowedUsers: '  Owner@Example.com ',
+  });
+  // Scenario 2: HOME_NODE_ALLOWED_USERS empty (fail-closed)
+  const ctxEmpty = await startTestServer({
+    ...sharedOpts,
+    homeNodeAllowedUsers: '',
+  });
+
+  t.after(async () => {
+    resetHomeNodeHealthCache();
+    await ctxAllow.cleanup();
+    await ctxEmpty.cleanup();
+    await new Promise((r) => homeServer.close(r));
+    await new Promise((r) => s3Server.close(r));
+  });
+
+  const ownerToken = await signIn(ctxAllow, { sub: 'sub-owner-85', email: 'owner@example.com', name: 'Owner' });
+  const friendToken = await signIn(ctxAllow, { sub: 'sub-friend-85', email: 'friend@example.com', name: 'Friend' });
+
+  const ownerHash = crypto.createHash('sha256').update('owner-photo-85').digest('hex');
+  const friendHash = crypto.createHash('sha256').update('friend-photo-85').digest('hex');
+
+  // Owner routes to home_node
+  const ownerPresign = await (await ctxAllow.request('/api/upload/presign', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fileName: 'OWNER.JPG', mimeType: 'image/jpeg', expectedHash: ownerHash, fileSize: 1024 }),
+  })).json();
+  assert.equal(ownerPresign.success, true);
+  assert.equal(ownerPresign.strategy, 'gateway_proxy');
+  assert.equal(ownerPresign.storageBackend, 'home_node');
+
+  // Friend routes strictly to Direct S3
+  const friendPresign = await (await ctxAllow.request('/api/upload/presign', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${friendToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fileName: 'FRIEND.JPG', mimeType: 'image/jpeg', expectedHash: friendHash, fileSize: 1024 }),
+  })).json();
+  assert.equal(friendPresign.success, true);
+  assert.equal(friendPresign.strategy, 'direct_s3');
+  assert.equal(friendPresign.storageBackend, 's3');
+
+  // Non-allowed user calling gateway-put directly receives 403 Forbidden
+  const directForbidden = await ctxAllow.request('/api/upload/gateway-put', {
+    method: 'PUT',
+    headers: { Authorization: `Bearer ${friendToken}`, 'Content-Type': 'application/octet-stream' },
+    body: Buffer.from('unauthorized-payload'),
+  });
+  assert.equal(directForbidden.status, 403);
+
+  // Even a signed token belonging to a non-allowed user is rejected with 403 Forbidden
+  const nonAllowedToken = createGatewayPutToken(
+    {
+      objectKey: 'google_friend_85/2026/2026-12-07/test.jpg',
+      folderName: 'google_friend_85',
+      ownerId: 'sub-friend-85',
+      ownerEmail: 'friend@example.com',
+      expectedHash: friendHash,
+      exp: Date.now() + 60_000,
+    },
+    { authSessionSecret: sharedOpts.authSessionSecret }
+  );
+  const tokenForbidden = await ctxAllow.request(`/api/upload/gateway-put?token=${encodeURIComponent(nonAllowedToken)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: Buffer.from('unauthorized-payload'),
+  });
+  assert.equal(tokenForbidden.status, 403);
+
+  // Scenario 2: Empty HOME_NODE_ALLOWED_USERS -> owner also routes strictly to S3 (fail-closed)
+  const ownerEmptyToken = await signIn(ctxEmpty, { sub: 'sub-owner-85', email: 'owner@example.com', name: 'Owner' });
+  const ownerEmptyPresign = await (await ctxEmpty.request('/api/upload/presign', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${ownerEmptyToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fileName: 'OWNER_EMPTY.JPG', mimeType: 'image/jpeg', expectedHash: ownerHash, fileSize: 1024 }),
+  })).json();
+  assert.equal(ownerEmptyPresign.success, true);
+  assert.equal(ownerEmptyPresign.strategy, 'direct_s3');
+  assert.equal(ownerEmptyPresign.storageBackend, 's3');
+});
+
+test('86. Shared Storage Pool blocks non-admin users from joining an admin-only Home Storage Node pool with exact 403 message', async (t) => {
+  let nextProfile = { sub: 'sub-admin-pool-86', email: 'adminnode@example.com', name: 'Admin Node Owner' };
+  const baseOpts = {
+    googleClientId: 'mock-client-86',
+    googleClientSecret: 'mock-secret-86',
+    authSessionSecret: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+    exchangeGoogleCodeForProfile: async () => nextProfile,
+    homeNodeAllowedUsers: 'adminnode@example.com',
+    rateLimitEnabled: false,
+  };
+
+  const ctx = await startTestServer({ ...baseOpts, blockHomeNodePoolSharing: false });
+  const ctxBlocked = await startTestServer({ ...baseOpts, blockHomeNodePoolSharing: true });
+  t.after(async () => {
+    await ctx.cleanup();
+    await ctxBlocked.cleanup();
+  });
+
+  async function signIn(serverCtx, profile) {
+    nextProfile = profile;
+    const verifier = `pkce_guard_${profile.sub}_verifier_at_least_32_characters_long`;
+    const challenge = crypto.createHash('sha256').update(verifier, 'utf8').digest('base64url');
+    const startRes = await serverCtx.request(
+      `/api/auth/google/start?code_challenge=${encodeURIComponent(challenge)}&redirect_uri=${encodeURIComponent('photohub://auth/callback')}`,
+      { redirect: 'manual' }
+    );
+    const state = new URL(startRes.headers.location).searchParams.get('state');
+    const cbRes = await serverCtx.request(
+      `/api/auth/google/callback?code=mock_code&state=${encodeURIComponent(state)}`,
+      { redirect: 'manual' }
+    );
+    const appCode = new URL(cbRes.headers.location).searchParams.get('code');
+    const exRes = await serverCtx.request('/api/auth/exchange', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: appCode, codeVerifier: verifier }),
+    });
+    assert.equal(exRes.status, 200);
+    return (await exRes.json()).token;
+  }
+
+  const adminToken = await signIn(ctx, { sub: 'sub-admin-pool-86', email: 'adminnode@example.com', name: 'Admin Node Owner' });
+  const regularToken = await signIn(ctx, { sub: 'sub-regular-86', email: 'regular@example.com', name: 'Regular User' });
+
+  // 1. Admin creates an invite link
+  const inviteRes = await (await ctx.request('/api/storage-pool/invites', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ personalCapBytes: null }),
+  })).json();
+  assert.equal(inviteRes.success, true);
+  assert.ok(inviteRes.invite && inviteRes.invite.token);
+
+  // 2. Regular user attempts to join -> HTTP 403 with exact error & message, user not added, invite not consumed
+  const joinRes = await ctx.request('/api/storage-pool/join', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${regularToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: inviteRes.invite.token }),
+  });
+  assert.equal(joinRes.status, 403);
+  const joinBody = await joinRes.json();
+  assert.equal(joinBody.error, 'ADMIN_ONLY_STORAGE_NODE');
+  assert.equal(joinBody.message, 'You cannot access admin-only storage node.');
+
+  const ownerPool = await (await ctx.request('/api/storage-pool', {
+    headers: { Authorization: `Bearer ${adminToken}` },
+  })).json();
+  assert.equal(ownerPool.pool.members.length, 0);
+  assert.equal(ownerPool.pool.activeInvites.length, 1);
+
+  // 3. When BLOCK_HOME_NODE_POOL_SHARING=true, admin cannot create pool invites at all -> HTTP 403
+  const blockedAdminToken = await signIn(ctxBlocked, { sub: 'sub-admin-pool-86', email: 'adminnode@example.com', name: 'Admin Node Owner' });
+  const blockedInviteRes = await ctxBlocked.request('/api/storage-pool/invites', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${blockedAdminToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ personalCapBytes: null }),
+  });
+  assert.equal(blockedInviteRes.status, 403);
+  const blockedBody = await blockedInviteRes.json();
+  assert.equal(blockedBody.error, 'ADMIN_ONLY_STORAGE_NODE');
+  assert.equal(blockedBody.message, 'You cannot share an admin-only storage node pool.');
 });

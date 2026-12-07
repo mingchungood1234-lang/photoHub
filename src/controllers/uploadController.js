@@ -33,6 +33,7 @@ const {
   deleteS3Object,
 } = require('../services/s3Service');
 const {
+  canUseHomeNode,
   resolveUploadBackend,
   putStreamToHomeNode,
   deleteFromHomeNode,
@@ -184,7 +185,10 @@ function createUploadController({
           // Server-driven hybrid/home_node routing for raw binary streaming uploads
           const rawMode = String((config && config.storageMode) || 's3').trim().toLowerCase();
           if (rawMode === 'home_node' || rawMode === 'hybrid') {
-            const target = await resolveUploadBackend(config, { s3Available: isS3Configured(config.s3) });
+            const target = await resolveUploadBackend(config, {
+              user: req.userContext,
+              s3Available: isS3Configured(config.s3),
+            });
             if (target.backend === 'home_node') {
               if (target.online === false) {
                 return res.status(503).json({
@@ -252,11 +256,13 @@ function createUploadController({
                 });
               }
               const geo = resolveGeoFields({ exifMeta: null, gpsLat, gpsLng, locationLabel });
+              const callerOwnerId = req.userContext.sub || req.userContext.email || req.userContext.folderName || null;
               const record = await hashIndex.set(putRes.sha256, {
                 hash: putRes.sha256,
                 diskHash: putRes.sha256,
                 storageType: 'home_node',
                 storageBackend: 'home_node',
+                ownerUserId: callerOwnerId,
                 nodePath,
                 relativePath: nodePath,
                 originalName: safeName,
@@ -569,7 +575,10 @@ function createUploadController({
     async presignUpload(req, res) {
       try {
         const s3Available = isS3Configured(config.s3);
-        const routeDecision = await resolveUploadBackend(config, { s3Available });
+        const routeDecision = await resolveUploadBackend(config, {
+          user: req.userContext,
+          s3Available,
+        });
         const useHomeNode = routeDecision.backend === 'home_node';
 
         if (useHomeNode && routeDecision.online === false) {
@@ -716,6 +725,8 @@ function createUploadController({
             {
               objectKey,
               folderName: folderName || '',
+              ownerId: req.userContext.sub || req.userContext.email || folderName || '',
+              ownerEmail: req.userContext.email || '',
               expectedHash: cleanHash,
               expectedSize: effectiveSize,
               fileName: safeName,
@@ -819,9 +830,29 @@ function createUploadController({
         const token = req.query && req.query.token;
         const tokenData = verifyGatewayPutToken(token, config);
         if (!tokenData || !tokenData.objectKey) {
+          const hasAuthCreds = Boolean(req.headers.authorization || req.headers['x-api-key']);
+          if (hasAuthCreds) {
+            return res.status(403).json({
+              success: false,
+              error: 'Forbidden: Home Storage Node upload is restricted to allowlisted accounts.',
+            });
+          }
           return res.status(401).json({
             success: false,
             error: 'Invalid or expired gateway upload token.',
+          });
+        }
+
+        const tokenUser = {
+          id: tokenData.ownerId || '',
+          sub: tokenData.ownerId || '',
+          email: tokenData.ownerEmail || '',
+          folderName: tokenData.folderName || '',
+        };
+        if (!canUseHomeNode(tokenUser, config)) {
+          return res.status(403).json({
+            success: false,
+            error: 'Forbidden: account is not in HOME_NODE_ALLOWED_USERS.',
           });
         }
 
@@ -934,11 +965,13 @@ function createUploadController({
             gpsLng: (req.body && req.body.gpsLng) ?? homeUpload.gpsLng ?? null,
             locationLabel: (req.body && req.body.locationLabel) ?? homeUpload.locationLabel ?? null,
           });
+          const callerOwnerId = req.userContext.sub || req.userContext.email || folderName || null;
           const record = await hashIndex.set(homeUpload.sha256, {
             hash: homeUpload.sha256,
             diskHash: homeUpload.sha256,
             storageType: 'home_node',
             storageBackend: 'home_node',
+            ownerUserId: callerOwnerId,
             nodePath: homeUpload.nodePath,
             relativePath: homeUpload.nodePath,
             originalName: sanitizeFilename(fileName || homeUpload.fileName || path.basename(cleanObjectKey), '', homeUpload.sha256),
@@ -1206,7 +1239,10 @@ function createUploadController({
       let scopeKey = '__ROOT__';
       try {
         const s3Available = isS3Configured(config.s3);
-        const routeDecision = await resolveUploadBackend(config, { s3Available });
+        const routeDecision = await resolveUploadBackend(config, {
+          user: req.userContext,
+          s3Available,
+        });
         const useHomeNode = routeDecision.backend === 'home_node';
 
         if (useHomeNode && routeDecision.online === false) {
@@ -1317,6 +1353,8 @@ function createUploadController({
             {
               objectKey,
               folderName: folderName || '',
+              ownerId: req.userContext.sub || req.userContext.email || folderName || '',
+              ownerEmail: req.userContext.email || '',
               expectedHash: cleanHash,
               expectedSize: parsedSize,
               fileName: safeName,
