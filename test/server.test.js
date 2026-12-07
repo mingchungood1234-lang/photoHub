@@ -10025,6 +10025,8 @@ test('84. Server-Driven Hybrid Storage: home_node streaming + Range proxy, S3 au
   });
   assert.equal(rangeRes.status, 206);
   assert.equal(rangeRes.headers['x-storage-backend'], 'home_node');
+  assert.equal(rangeRes.headers['x-accel-buffering'], 'no');
+  assert.equal(rangeRes.headers['accept-ranges'], 'bytes');
   assert.equal(rangeRes.headers['content-range'], `bytes 0-9/${homePayload.length}`);
   assert.equal(rangeRes.buffer.toString('utf8'), '0123456789');
 
@@ -10068,12 +10070,13 @@ test('84. Server-Driven Hybrid Storage: home_node streaming + Range proxy, S3 au
   })).json();
   assert.equal(confirmS3.success, true);
 
-  // Download S3 file -> 302 redirect (because s3StreamProxy: false)
+  // Download S3 file -> 302 redirect (because s3StreamProxy: false) with Cache-Control: no-store
   const s3DownloadRes = await ctx.request(`/api/photos/${s3Sha}/original`, {
     headers: { 'X-API-Key': 'alice_hybrid' },
     redirect: 'manual',
   });
   assert.equal(s3DownloadRes.status, 302);
+  assert.equal(s3DownloadRes.headers['cache-control'], 'no-store');
   assert.ok(String(s3DownloadRes.headers.location || '').startsWith(s3Url));
 
   // E) Permanent delete dispatches to home_node for home_node file

@@ -462,7 +462,8 @@ function createPhotoController({ config }) {
       objectKey,
       expiresIn: 300,
     });
-    res.redirect(downloadUrl);
+    res.setHeader('Cache-Control', 'no-store');
+    res.redirect(302, downloadUrl);
     return true;
   }
 

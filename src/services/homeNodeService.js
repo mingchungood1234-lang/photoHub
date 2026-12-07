@@ -352,7 +352,7 @@ async function streamFromHomeNode({
   contentType = 'application/octet-stream',
   contentDisposition = null,
   masterHash = null,
-  timeoutMs = 30_000,
+  connectTimeoutMs = 3_000,
 }) {
   const { url, apiKey } = getHomeNodeSettings(config);
   if (!url) {
@@ -378,6 +378,7 @@ async function streamFromHomeNode({
 
   return new Promise((resolve, reject) => {
     let settled = false;
+    let headersReceived = false;
     const finish = (err) => {
       if (settled) return;
       settled = true;
@@ -387,8 +388,11 @@ async function streamFromHomeNode({
 
     const upReq = transport.request(
       parsed,
-      { method, headers, timeout: timeoutMs },
+      { method, headers, timeout: connectTimeoutMs },
       (upRes) => {
+        headersReceived = true;
+        // Disable the short connect timeout once upstream headers arrive so large 4K video streams don't abort mid-stream
+        upReq.setTimeout(0);
         if (upRes.statusCode === 404) {
           upRes.resume();
           if (!res.headersSent) {
@@ -399,7 +403,7 @@ async function streamFromHomeNode({
         if (upRes.statusCode >= 500 || upRes.statusCode === 401 || upRes.statusCode === 403) {
           upRes.resume();
           if (!res.headersSent) {
-            res.status(502).json({
+            res.status(503).json({
               success: false,
               error: `Home storage node returned HTTP ${upRes.statusCode}.`,
             });
@@ -409,8 +413,9 @@ async function streamFromHomeNode({
 
         const forwardHeaders = {
           'Content-Type': upRes.headers['content-type'] || contentType || 'application/octet-stream',
-          'Accept-Ranges': upRes.headers['accept-ranges'] || 'bytes',
+          'Accept-Ranges': 'bytes',
           'Cache-Control': 'private, max-age=31536000, immutable',
+          'X-Accel-Buffering': 'no',
         };
         if (upRes.headers['content-length']) forwardHeaders['Content-Length'] = upRes.headers['content-length'];
         if (upRes.headers['content-range']) forwardHeaders['Content-Range'] = upRes.headers['content-range'];
@@ -445,11 +450,13 @@ async function streamFromHomeNode({
     );
 
     upReq.on('timeout', () => {
-      upReq.destroy(new Error('Home node stream timed out'));
+      if (!headersReceived) {
+        upReq.destroy(new Error(`Home node connect timed out after ${connectTimeoutMs}ms`));
+      }
     });
     upReq.on('error', (err) => {
       if (!res.headersSent) {
-        res.status(502).json({
+        res.status(503).json({
           success: false,
           error: `Home storage node unreachable: ${err.message}`,
         });

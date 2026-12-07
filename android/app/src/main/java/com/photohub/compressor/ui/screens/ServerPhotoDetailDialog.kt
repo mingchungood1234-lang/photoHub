@@ -46,7 +46,13 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.ui.PlayerView
 import com.photohub.compressor.network.PhotoHubApiClient
 import com.photohub.compressor.data.ServerPhoto
@@ -1014,6 +1020,7 @@ private fun LightboxBadgePill(
     }
 }
 
+@androidx.annotation.OptIn(UnstableApi::class)
 @Composable
 private fun VideoProxyPlayerView(videoUri: Uri) {
     val context = LocalContext.current
@@ -1031,7 +1038,29 @@ private fun VideoProxyPlayerView(videoUri: Uri) {
     val player = remember(initialUri.toString()) {
         var retriedWithProxy = initialUri.getQueryParameter("proxy") != null
         val isRemote = initialUri.scheme?.lowercase() in setOf("http", "https")
-        ExoPlayer.Builder(context).build().apply {
+        val httpDataSourceFactory = DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(10_000)
+            .setReadTimeoutMs(30_000)
+        val retryPolicy = object : DefaultLoadErrorHandlingPolicy(2) {
+            override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+                val err = loadErrorInfo.exception
+                if (err is HttpDataSource.InvalidResponseCodeException) {
+                    val code = err.responseCode
+                    if (code in setOf(502, 503, 504)) {
+                        return if (loadErrorInfo.errorCount <= 1) 500L else 1500L
+                    }
+                }
+                return super.getRetryDelayMsFor(loadErrorInfo)
+            }
+        }
+        val mediaSourceFactory = DefaultMediaSourceFactory(context)
+            .setDataSourceFactory(httpDataSourceFactory)
+            .setLoadErrorHandlingPolicy(retryPolicy)
+        ExoPlayer.Builder(context)
+            .setMediaSourceFactory(mediaSourceFactory)
+            .build()
+            .apply {
             addListener(object : Player.Listener {
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     if (playbackState == Player.STATE_READY && isRemote && !retriedWithProxy) {

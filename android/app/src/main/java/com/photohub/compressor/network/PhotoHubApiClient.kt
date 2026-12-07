@@ -116,6 +116,8 @@ private class StreamingFileSliceRequestBody(
  * Process-wide OkHttp connection & HTTP/2 socket pool shared across all PhotoHub API clients,
  * matching iOS URLSession pooling so TLS handshakes and connections stay warm.
  */
+private data class OriginHostTag(val host: String)
+
 private object SharedHttpClientPool {
     private val sharedConnectionPool = ConnectionPool(16, 5, TimeUnit.MINUTES)
     private val sharedDispatcher = Dispatcher().apply {
@@ -128,6 +130,23 @@ private object SharedHttpClientPool {
         .dispatcher(sharedDispatcher)
         .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
         .retryOnConnectionFailure(true)
+        .addNetworkInterceptor { chain ->
+            val req = chain.request()
+            val originHost = req.tag(OriginHostTag::class.java)?.host
+            val targetHost = req.url.host.lowercase()
+            val isS3Presigned = req.url.queryParameter("X-Amz-Signature") != null ||
+                req.url.queryParameter("X-Amz-Algorithm") != null
+            val isCrossOriginRedirect = originHost != null && originHost != targetHost
+            if (isCrossOriginRedirect || isS3Presigned) {
+                val sanitized = req.newBuilder()
+                    .removeHeader("Authorization")
+                    .removeHeader("X-API-Key")
+                    .build()
+                chain.proceed(sanitized)
+            } else {
+                chain.proceed(req)
+            }
+        }
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(600, TimeUnit.SECONDS)
         .writeTimeout(1800, TimeUnit.SECONDS)
@@ -272,6 +291,10 @@ class PhotoHubApiClient(
         val token = settings.current.authToken.trim()
         if (token.isNotEmpty()) {
             header("Authorization", "Bearer $token")
+        }
+        val originHost = settings.current.normalizedBaseUrl?.let { safeHost(it)?.lowercase() }
+        if (!originHost.isNullOrBlank()) {
+            tag(OriginHostTag::class.java, OriginHostTag(originHost))
         }
         return this
     }
@@ -1492,21 +1515,42 @@ class PhotoHubApiClient(
         withMediaProxyFallback { forceProxy ->
             val basePath = if (size == "thumb") "/api/photo/$hash/preview?size=thumb" else "/api/photo/$hash/preview"
             val finalPath = if (forceProxy) appendProxyQuery(basePath) else basePath
-            val builder = Request.Builder()
-                .url(makeUrl(finalPath))
-                .get()
-                .applyAuth()
-            if (size == "thumb") {
-                // Request compact 360px SSD-cached WebP (Android BitmapFactory decodes WebP natively) with JPEG fallback
-                builder.header("Accept", "image/webp,image/jpeg,image/*;q=0.8")
-            }
-            client.newCall(builder.build()).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    val errText = resp.body?.string().orEmpty()
-                    throw ApiHttpException(resp.code, parseErrorMessage(resp.code, errText))
+            var attempt = 0
+            val maxRetries = 2
+            while (true) {
+                try {
+                    val builder = Request.Builder()
+                        .url(makeUrl(finalPath))
+                        .get()
+                        .applyAuth()
+                    if (size == "thumb") {
+                        // Request compact 360px SSD-cached WebP (Android BitmapFactory decodes WebP natively) with JPEG fallback
+                        builder.header("Accept", "image/webp,image/jpeg,image/*;q=0.8")
+                    }
+                    client.newCall(builder.build()).execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            val errText = resp.body?.string().orEmpty()
+                            val ex = ApiHttpException(resp.code, parseErrorMessage(resp.code, errText))
+                            if (resp.code in setOf(502, 503, 504) && attempt < maxRetries) {
+                                attempt += 1
+                                kotlinx.coroutines.delay(if (attempt == 1) 350L else 900L)
+                                continue
+                            }
+                            throw ex
+                        }
+                        return@withMediaProxyFallback resp.body?.bytes() ?: ByteArray(0)
+                    }
+                } catch (io: IOException) {
+                    if (attempt < maxRetries) {
+                        attempt += 1
+                        kotlinx.coroutines.delay(if (attempt == 1) 350L else 900L)
+                        continue
+                    }
+                    throw io
                 }
-                resp.body?.bytes() ?: ByteArray(0)
             }
+            @Suppress("UNREACHABLE_CODE")
+            ByteArray(0)
         }
     }
 

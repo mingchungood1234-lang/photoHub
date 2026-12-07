@@ -826,7 +826,7 @@ private final class SessionTrustDelegate: NSObject, URLSessionDelegate, URLSessi
     }
 
     /// Strip PhotoHub auth headers when following a cross-host 302 redirect (e.g., to a presigned S3 / MEGA S4 GET URL)
-    /// so S3 never sees both SigV4 query parameters and a PhotoHub Bearer/API-Key header.
+    /// or whenever the redirect host differs from `page.mingchun.us.ci`, so S3 never sees a PhotoHub Bearer/API-Key header.
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -836,7 +836,10 @@ private final class SessionTrustDelegate: NSObject, URLSessionDelegate, URLSessi
     ) {
         let origHost = response.url?.host?.lowercased()
         let nextHost = request.url?.host?.lowercased()
-        if origHost != nextHost {
+        let isS3Presigned = (request.url?.query?.contains("X-Amz-Signature") == true) ||
+            (request.url?.query?.contains("X-Amz-Algorithm") == true)
+        let isDifferentHost = (origHost != nextHost) || (nextHost != nil && nextHost != "page.mingchun.us.ci" && origHost == "page.mingchun.us.ci")
+        if isDifferentHost || isS3Presigned {
             var sanitized = request
             sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
             sanitized.setValue(nil, forHTTPHeaderField: "X-API-Key")
@@ -844,6 +847,19 @@ private final class SessionTrustDelegate: NSObject, URLSessionDelegate, URLSessi
             return
         }
         completionHandler(request)
+    }
+}
+
+private final class NoRedirectCaptureDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        // Stop before following 302 so the caller receives the Location URL cleanly without leaking auth headers to S3
+        completionHandler(nil)
     }
 }
 
@@ -997,6 +1013,52 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         var req = URLRequest(url: url)
         applyAuth(to: &req)
         return (url, req.allHTTPHeaderFields ?? [:])
+    }
+
+    /// Resolves a playable `AVPlayer` stream URL without forwarding the PhotoHub Bearer token to S3.
+    /// If the gateway responds with a `302` redirect to a cross-origin S3 presigned URL, returns
+    /// that presigned URL with empty headers so `AVURLAsset` streams directly from S3 cleanly.
+    func resolvePlayableStreamRequest(
+        path: String,
+        forceProxy: Bool = false
+    ) async throws -> (url: URL, headers: [String: String]) {
+        let baseReq = try mediaStreamRequest(path: path, forceProxy: forceProxy)
+        let useProxy = forceProxy || Self.shouldUseProxyFallbackForMedia
+        if useProxy {
+            return baseReq
+        }
+        var probe = URLRequest(url: baseReq.url)
+        probe.httpMethod = "HEAD"
+        probe.cachePolicy = .reloadIgnoringLocalCacheData
+        probe.timeoutInterval = 8
+        for (k, v) in baseReq.headers {
+            probe.setValue(v, forHTTPHeaderField: k)
+        }
+        let noRedirectConfig = URLSessionConfiguration.ephemeral
+        noRedirectConfig.timeoutIntervalForRequest = 8
+        let noRedirectSession = URLSession(
+            configuration: noRedirectConfig,
+            delegate: NoRedirectCaptureDelegate(),
+            delegateQueue: nil
+        )
+        defer { noRedirectSession.invalidateAndCancel() }
+        do {
+            let (_, response) = try await noRedirectSession.data(for: probe)
+            if let http = response as? HTTPURLResponse,
+               (300...399).contains(http.statusCode),
+               let location = http.value(forHTTPHeaderField: "Location"),
+               let resolvedURL = URL(string: location, relativeTo: baseReq.url)?.absoluteURL {
+                let origHost = baseReq.url.host?.lowercased()
+                let nextHost = resolvedURL.host?.lowercased()
+                if origHost != nextHost {
+                    return (resolvedURL, [:])
+                }
+                return (resolvedURL, baseReq.headers)
+            }
+        } catch {
+            // Fall back to the authenticated gateway URL cleanly if probe fails
+        }
+        return baseReq
     }
 
     /// Builds an authenticated `URLRequest` for downloading a full-resolution original (`GET /api/photo/:hash`)
@@ -1519,17 +1581,41 @@ final class PhotoHubAPIClient: @unchecked Sendable {
                 queryItems.append(URLQueryItem(name: "proxy", value: "1"))
             }
             let url = try makeURL("/api/photo/\(hash)/preview", queryItems: queryItems)
-            var request = URLRequest(url: url)
-            request.httpMethod = "GET"
-            if size == "thumb" {
-                // Request compact 360px SSD-cached WebP (iOS 14+ ImageIO/UIImage decodes WebP natively) with JPEG fallback
-                request.setValue("image/webp,image/jpeg,image/*;q=0.8", forHTTPHeaderField: "Accept")
-            }
-            applyAuth(to: &request)
+            var attempt = 0
+            let maxRetries = 2
+            while true {
+                var request = URLRequest(url: url)
+                request.httpMethod = "GET"
+                if size == "thumb" {
+                    // Request compact 360px SSD-cached WebP (iOS 14+ ImageIO/UIImage decodes WebP natively) with JPEG fallback
+                    request.setValue("image/webp,image/jpeg,image/*;q=0.8", forHTTPHeaderField: "Accept")
+                }
+                applyAuth(to: &request)
 
-            let (data, response) = try await pooledSession.data(for: request)
-            try validateHTTP(response: response, data: data)
-            return data
+                do {
+                    let (data, response) = try await pooledSession.data(for: request)
+                    if let http = response as? HTTPURLResponse,
+                       (http.statusCode == 502 || http.statusCode == 503 || http.statusCode == 504),
+                       attempt < maxRetries {
+                        attempt += 1
+                        try await Task.sleep(nanoseconds: attempt == 1 ? 350_000_000 : 900_000_000)
+                        continue
+                    }
+                    try validateHTTP(response: response, data: data)
+                    return data
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    if attempt < maxRetries,
+                       let urlErr = error as? URLError,
+                       urlErr.code != .cancelled {
+                        attempt += 1
+                        try await Task.sleep(nanoseconds: attempt == 1 ? 350_000_000 : 900_000_000)
+                        continue
+                    }
+                    throw error
+                }
+            }
         }
     }
 

@@ -3727,47 +3727,53 @@ private struct ServerPhotoDetailView: View {
 
         let client = PhotoHubAPIClient(settings: settings)
         let effectiveProxy = forceProxy || PhotoHubAPIClient.shouldUseProxyFallbackForMedia
-        guard let streamReq = try? client.mediaStreamRequest(
-            path: "/api/photo/\(hash)/video-proxy",
-            forceProxy: effectiveProxy
-        ) else {
-            videoUnavailableNote = "Could not build video stream URL."
-            return
-        }
+        Task { @MainActor in
+            let streamReq: (url: URL, headers: [String: String])
+            do {
+                streamReq = try await client.resolvePlayableStreamRequest(
+                    path: "/api/photo/\(hash)/video-proxy",
+                    forceProxy: effectiveProxy
+                )
+            } catch {
+                videoUnavailableNote = "Could not build video stream URL."
+                return
+            }
+            guard currentPhoto.hash == hash else { return }
 
-        let options: [String: Any]? = streamReq.headers.isEmpty
-            ? nil
-            : ["AVURLAssetHTTPHeaderFieldsKey": streamReq.headers]
-        let asset = AVURLAsset(url: streamReq.url, options: options)
-        let item = AVPlayerItem(asset: asset)
+            let options: [String: Any]? = streamReq.headers.isEmpty
+                ? nil
+                : ["AVURLAssetHTTPHeaderFieldsKey": streamReq.headers]
+            let asset = AVURLAsset(url: streamReq.url, options: options)
+            let item = AVPlayerItem(asset: asset)
 
-        playerStatusObservation = item.observe(\.status, options: [.new]) { observedItem, _ in
-            let status = observedItem.status
-            Task { @MainActor in
-                guard currentPhoto.hash == hash else { return }
-                switch status {
-                case .readyToPlay:
-                    if !effectiveProxy {
-                        PhotoHubAPIClient.recordDirectS3Success()
+            playerStatusObservation = item.observe(\.status, options: [.new]) { observedItem, _ in
+                let status = observedItem.status
+                Task { @MainActor in
+                    guard currentPhoto.hash == hash else { return }
+                    switch status {
+                    case .readyToPlay:
+                        if !effectiveProxy {
+                            PhotoHubAPIClient.recordDirectS3Success()
+                        }
+                        videoUnavailableNote = nil
+                    case .failed:
+                        if !effectiveProxy && !didRetryVideoWithProxy {
+                            didRetryVideoWithProxy = true
+                            PhotoHubAPIClient.recordDirectS3Failure()
+                            startStreamingVideoProxy(forHash: hash, forceProxy: true)
+                        } else {
+                            videoUnavailableNote = "No compressed video proxy on server yet. Tap Create Video Proxy below, or Share Original."
+                        }
+                    default:
+                        break
                     }
-                    videoUnavailableNote = nil
-                case .failed:
-                    if !effectiveProxy && !didRetryVideoWithProxy {
-                        didRetryVideoWithProxy = true
-                        PhotoHubAPIClient.recordDirectS3Failure()
-                        startStreamingVideoProxy(forHash: hash, forceProxy: true)
-                    } else {
-                        videoUnavailableNote = "No compressed video proxy on server yet. Tap Create Video Proxy below, or Share Original."
-                    }
-                default:
-                    break
                 }
             }
-        }
 
-        let avPlayer = AVPlayer(playerItem: item)
-        player = avPlayer
-        avPlayer.play()
+            let avPlayer = AVPlayer(playerItem: item)
+            player = avPlayer
+            avPlayer.play()
+        }
     }
 
     private func prepareVideoProxyIfNeeded() async {
