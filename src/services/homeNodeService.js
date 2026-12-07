@@ -85,7 +85,7 @@ async function checkHomeNodeHealth(configOrObj, { force = false, timeoutMs = DEF
   }
 
   const startedAt = Date.now();
-  const targetUrl = `${url}/health`;
+  const targetUrl = `${url}/api/health`;
   const headers = {};
   if (apiKey) headers['X-Node-Key'] = apiKey;
 
