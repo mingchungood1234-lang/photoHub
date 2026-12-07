@@ -10607,3 +10607,148 @@ test('88. Bug-hunt regressions: home_node preview/thumb/ZIP/share, multipart hyb
     'Photo index record must be preserved when home_node DELETE fails'
   );
 });
+
+test('89. Chunked uploads (/api/upload/chunked/*) route allowlisted OAuth user to home_node while non-allowlisted user lands in S3', async (t) => {
+  const { resetHomeNodeHealthCache } = require('../src/services/homeNodeService');
+  resetHomeNodeHealthCache();
+
+  const NODE_KEY = 'chunked-hybrid-key-89';
+  const nodeCtx = await startTestServer({
+    homeNodeApiKey: NODE_KEY,
+    rateLimitEnabled: false,
+  });
+  const nodeServer = http.createServer(nodeCtx.app);
+  await new Promise((r) => nodeServer.listen(0, '127.0.0.1', r));
+  const liveNodeUrl = `http://127.0.0.1:${nodeServer.address().port}`;
+
+  const s3Objects = new Map();
+  const s3Server = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    const key = decodeURIComponent(u.pathname.replace(/^\/chunk-bucket\//, ''));
+    if (req.method === 'PUT') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        s3Objects.set(key, Buffer.concat(chunks));
+        res.writeHead(200, { ETag: '"s3-chunk-etag"' });
+        res.end();
+      });
+      return;
+    }
+    if (req.method === 'HEAD') {
+      const b = s3Objects.get(key);
+      if (!b) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Length': String(b.length), ETag: '"s3-chunk-etag"' });
+      res.end();
+      return;
+    }
+    res.writeHead(200);
+    res.end();
+  });
+  await new Promise((r) => s3Server.listen(0, '127.0.0.1', r));
+  const s3Url = `http://127.0.0.1:${s3Server.address().port}`;
+
+  let nextProfile = { sub: 'sub-owner-89', email: 'mingchungood1234@gmail.com', name: 'Owner' };
+  const gwCtx = await startTestServer({
+    googleClientId: 'mock-client-89',
+    googleClientSecret: 'mock-secret-89',
+    authSessionSecret: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+    exchangeGoogleCodeForProfile: async () => nextProfile,
+    storageBackend: 's3',
+    storageMode: 'hybrid',
+    directNodeMedia: false,
+    hybridPrimaryTarget: 'home_node',
+    hybridFallbackToS3: true,
+    homeNodeUrl: liveNodeUrl,
+    homeNodeApiKey: NODE_KEY,
+    homeNodeAllowedUsers: 'mingchungood1234@gmail.com',
+    s3Endpoint: s3Url,
+    s3Region: 'us-east-1',
+    s3Bucket: 'chunk-bucket',
+    s3AccessKeyId: 'AKIACHUNK89',
+    s3SecretAccessKey: 'SECRETCHUNK89',
+    s3ForcePathStyle: true,
+    rateLimitEnabled: false,
+  });
+
+  t.after(async () => {
+    resetHomeNodeHealthCache();
+    await gwCtx.cleanup();
+    await new Promise((r) => nodeServer.close(r));
+    await new Promise((r) => s3Server.close(r));
+    await nodeCtx.cleanup();
+  });
+
+  async function signIn(profile) {
+    nextProfile = profile;
+    const verifier = `pkce_chunk_${profile.sub}_verifier_at_least_32_characters_long`;
+    const challenge = crypto.createHash('sha256').update(verifier, 'utf8').digest('base64url');
+    const startRes = await gwCtx.request(
+      `/api/auth/google/start?code_challenge=${encodeURIComponent(challenge)}&redirect_uri=${encodeURIComponent('photohub://auth/callback')}`,
+      { redirect: 'manual' }
+    );
+    const state = new URL(startRes.headers.location).searchParams.get('state');
+    const cbRes = await gwCtx.request(
+      `/api/auth/google/callback?code=mock_code&state=${encodeURIComponent(state)}`,
+      { redirect: 'manual' }
+    );
+    const appCode = new URL(cbRes.headers.location).searchParams.get('code');
+    const exRes = await gwCtx.request('/api/auth/exchange', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: appCode, codeVerifier: verifier }),
+    });
+    assert.equal(exRes.status, 200);
+    return (await exRes.json()).token;
+  }
+
+  async function runChunkedUpload(token, fileName, payload) {
+    const sha = crypto.createHash('sha256').update(payload).digest('hex');
+    const initRes = await (await gwCtx.request('/api/upload/chunked/init', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fileName,
+        mimeType: 'video/mp4',
+        fileSize: payload.length,
+        expectedHash: sha,
+      }),
+    })).json();
+    assert.equal(initRes.success, true);
+
+    const partRes = await gwCtx.request(`/api/upload/chunked/${encodeURIComponent(initRes.uploadId)}/part/0`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/octet-stream' },
+      body: payload,
+    });
+    assert.equal(partRes.status, 200);
+
+    const completeRes = await (await gwCtx.request(`/api/upload/chunked/${encodeURIComponent(initRes.uploadId)}/complete`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedHash: sha, strictChecksum: true }),
+    })).json();
+    return completeRes;
+  }
+
+  const ownerToken = await signIn({ sub: 'sub-owner-89', email: 'mingchungood1234@gmail.com', name: 'Owner' });
+  const friendToken = await signIn({ sub: 'sub-friend-89', email: 'friend89@example.com', name: 'Friend' });
+
+  // 1. Allowlisted owner chunked upload lands on home_node (and NOT in S3)
+  const ownerBuf = Buffer.from('OWNER-CHUNKED-4K-VIDEO-PAYLOAD-89');
+  const ownerComplete = await runChunkedUpload(ownerToken, 'OWNER_4K.MP4', ownerBuf);
+  assert.equal(ownerComplete.success, true);
+  assert.equal(ownerComplete.storageBackend, 'home_node');
+  assert.equal(s3Objects.size, 0);
+
+  // 2. Non-allowlisted friend chunked upload lands strictly in S3
+  const friendBuf = Buffer.from('FRIEND-CHUNKED-4K-VIDEO-PAYLOAD-89');
+  const friendComplete = await runChunkedUpload(friendToken, 'FRIEND_4K.MP4', friendBuf);
+  assert.equal(friendComplete.success, true);
+  assert.equal(friendComplete.storageType, 's3');
+  assert.equal(s3Objects.size, 1);
+});

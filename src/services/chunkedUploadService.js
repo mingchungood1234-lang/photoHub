@@ -460,6 +460,8 @@ class ChunkedUploadService {
     expectedHash = '',
     strictChecksum = false,
     s3Config = null,
+    homeNodeConfig = null,
+    ownerUserId = null,
   }) {
     const session = await this._getSession(uploadId, storageDir, folderName);
     if (!session) {
@@ -493,9 +495,10 @@ class ChunkedUploadService {
         throw err;
       }
 
-      const stagingBaseDir = useS3
-        ? path.join(os.tmpdir(), 'photohub-s3-staging')
-        : storageDir;
+      const stagingBaseDir =
+        useS3 || Boolean(homeNodeConfig)
+          ? path.join(os.tmpdir(), 'photohub-s3-staging')
+          : storageDir;
       await fsp.mkdir(stagingBaseDir, { recursive: true });
       stagingPath = path.join(
         stagingBaseDir,
@@ -549,6 +552,8 @@ class ChunkedUploadService {
         gpsLng: session.gpsLng,
         locationLabel: session.locationLabel,
         s3Config,
+        homeNodeConfig,
+        ownerUserId,
         folderName,
         quotaReservationService: this.quotaReservationService,
         reservationId: session.uploadId,

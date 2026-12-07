@@ -26,6 +26,7 @@ const {
   uploadFileToS3,
   headS3Object,
 } = require('./s3Service');
+const { putStreamToHomeNode } = require('./homeNodeService');
 const {
   EXIF_SCHEMA_VERSION,
   parseMediaExifFromBuffer,
@@ -793,6 +794,8 @@ async function storeAndVerifyPhoto({
   locationLabel = null,
   isFavorite = false,
   s3Config = null,
+  homeNodeConfig = null,
+  ownerUserId = null,
   folderName = null,
   quotaReservationService = null,
 }) {
@@ -925,6 +928,8 @@ async function finalizeStagedUpload({
   locationLabel = null,
   isFavorite = false,
   s3Config = null,
+  homeNodeConfig = null,
+  ownerUserId = null,
   folderName = null,
   quotaReservationService = null,
   reservationId = null,
@@ -969,6 +974,68 @@ async function finalizeStagedUpload({
     });
     const geo = resolveGeoFields({ exifMeta, gpsLat, gpsLng, locationLabel });
     const safeName = sanitizeFilename(originalName, mimeType, actualHash);
+
+    const useHomeNode = Boolean(homeNodeConfig);
+    if (useHomeNode) {
+      const nodePath = buildS3ObjectKey({
+        folderName,
+        year,
+        dateFolder,
+        hash: actualHash,
+        fileName: safeName,
+        prefix: '',
+      });
+      try {
+        await putStreamToHomeNode({
+          config: homeNodeConfig,
+          nodePath,
+          readableStream: fs.createReadStream(stagingPath),
+          contentLength: totalBytes,
+          contentType: mimeType || 'application/octet-stream',
+          expectedHash: actualHash,
+        });
+      } finally {
+        await fsp.unlink(stagingPath).catch(() => {});
+      }
+      const record = await hashIndex.set(actualHash, {
+        hash: actualHash,
+        diskHash: actualHash,
+        storageType: 'home_node',
+        storageBackend: 'home_node',
+        ownerUserId: ownerUserId || null,
+        nodePath,
+        relativePath: nodePath,
+        originalName: safeName,
+        size: totalBytes,
+        photoDate: dateFolder,
+        takenAt: takenAt || null,
+        cameraModel: (exifMeta && exifMeta.cameraModel) || null,
+        gpsLat: geo.gpsLat,
+        gpsLng: geo.gpsLng,
+        locationLabel: geo.locationLabel,
+        isFavorite: Boolean(isFavorite),
+        favoritedAt: isFavorite ? new Date().toISOString() : null,
+        uploadedAt: new Date().toISOString(),
+      });
+      return {
+        success: true,
+        status: 'stored_verified',
+        deduplicated: false,
+        checksumVerified: true,
+        canDelete: true,
+        canReplaceWithProxy: true,
+        hash: actualHash,
+        serverSha256: actualHash,
+        savedPath: nodePath,
+        nodePath,
+        size: totalBytes,
+        storageType: 'home_node',
+        storageBackend: 'home_node',
+        photoDate: record.photoDate,
+        takenAt: record.takenAt || null,
+        originalName: record.originalName,
+      };
+    }
 
     if (useS3) {
       return storeToS3AndIndex({
@@ -1044,6 +1111,8 @@ async function storeAndVerifyStream({
   locationLabel = null,
   isFavorite = false,
   s3Config = null,
+  homeNodeConfig = null,
+  ownerUserId = null,
   folderName = null,
   quotaReservationService = null,
 }) {

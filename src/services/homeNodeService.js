@@ -161,37 +161,49 @@ async function checkHomeNodeHealth(configOrObj, { force = false, timeoutMs = DEF
  *
  * Fail-closed: any user not in `HOME_NODE_ALLOWED_USERS` is ALWAYS forced to `'s3'`.
  */
-async function resolveUploadBackend(config, { user = null, s3Available = false, forceHealth = false } = {}) {
+async function resolveUploadBackend(config, { user = null, s3Available = false, forceHealth = false, context = 'upload' } = {}) {
   const mode = String((config && config.storageMode) || 's3').trim().toLowerCase();
+  const userId =
+    (user && (user.email || user.userEmail || user.sub || user.id || user.folderName)) || 'anonymous';
+  const emit = (decision) => {
+    const onlinePart =
+      decision.online !== undefined
+        ? ` online=${decision.online}${decision.health && decision.health.latencyMs !== null && decision.health.latencyMs !== undefined ? ` latencyMs=${decision.health.latencyMs}` : ''}${decision.health && decision.health.error ? ` healthError=${JSON.stringify(decision.health.error)}` : ''}`
+        : '';
+    console.log(
+      `[HybridStorage] route=${context} user=${userId} mode=${mode} -> backend=${decision.backend} reason=${decision.reason}${onlinePart}`
+    );
+    return decision;
+  };
 
   if (!canUseHomeNode(user, config)) {
-    return { backend: 's3', mode, reason: 'user_not_in_home_node_allowlist' };
+    return emit({ backend: 's3', mode, reason: 'user_not_in_home_node_allowlist' });
   }
 
   const homeConfigured = isHomeNodeConfigured(config);
 
   if (mode === 's3') {
-    return { backend: 's3', mode, reason: 'storage_mode_s3' };
+    return emit({ backend: 's3', mode, reason: 'storage_mode_s3' });
   }
 
   if (mode === 'home_node') {
     if (!homeConfigured) {
-      return {
+      return emit({
         backend: 'home_node',
         mode,
         online: false,
         reason: 'home_node_unconfigured',
         error: 'HOME_NODE_URL is not configured.',
-      };
+      });
     }
     const health = await checkHomeNodeHealth(config, { force: forceHealth });
-    return {
+    return emit({
       backend: 'home_node',
       mode,
       online: health.online,
       health,
       reason: health.online ? 'storage_mode_home_node' : 'home_node_offline',
-    };
+    });
   }
 
   // Hybrid mode
@@ -205,34 +217,34 @@ async function resolveUploadBackend(config, { user = null, s3Available = false, 
 
   if (primary === 's3') {
     if (s3Available) {
-      return { backend: 's3', mode, reason: 'hybrid_primary_s3' };
+      return emit({ backend: 's3', mode, reason: 'hybrid_primary_s3' });
     }
     if (homeConfigured) {
       const health = await checkHomeNodeHealth(config, { force: forceHealth });
       if (health.online) {
-        return { backend: 'home_node', mode, online: true, health, reason: 'hybrid_fallback_home_node' };
+        return emit({ backend: 'home_node', mode, online: true, health, reason: 'hybrid_fallback_home_node' });
       }
-      return { backend: 's3', mode, online: false, health, reason: 'hybrid_s3_unconfigured_home_offline' };
+      return emit({ backend: 's3', mode, online: false, health, reason: 'hybrid_s3_unconfigured_home_offline' });
     }
-    return { backend: 's3', mode, reason: 'hybrid_primary_s3' };
+    return emit({ backend: 's3', mode, reason: 'hybrid_primary_s3' });
   }
 
   // Hybrid primary = home_node
   if (homeConfigured) {
     const health = await checkHomeNodeHealth(config, { force: forceHealth });
     if (health.online) {
-      return { backend: 'home_node', mode, online: true, health, reason: 'hybrid_primary_home_node' };
+      return emit({ backend: 'home_node', mode, online: true, health, reason: 'hybrid_primary_home_node' });
     }
     if (fallbackToS3 && s3Available) {
-      return { backend: 's3', mode, online: false, health, reason: 'hybrid_fallback_s3' };
+      return emit({ backend: 's3', mode, online: false, health, reason: 'hybrid_fallback_s3' });
     }
-    return { backend: 'home_node', mode, online: false, health, reason: 'home_node_offline_no_fallback' };
+    return emit({ backend: 'home_node', mode, online: false, health, reason: 'home_node_offline_no_fallback' });
   }
 
   if (fallbackToS3 && s3Available) {
-    return { backend: 's3', mode, online: false, reason: 'hybrid_fallback_s3_unconfigured' };
+    return emit({ backend: 's3', mode, online: false, reason: 'hybrid_fallback_s3_unconfigured' });
   }
-  return { backend: 'home_node', mode, online: false, reason: 'home_node_unconfigured' };
+  return emit({ backend: 'home_node', mode, online: false, reason: 'home_node_unconfigured' });
 }
 
 /**
@@ -306,6 +318,7 @@ async function putStreamToHomeNode({
           } else {
             const err = new Error(`Home node PUT failed with HTTP ${upRes.statusCode}: ${rawBody.slice(0, 200)}`);
             err.statusCode = upRes.statusCode === 401 || upRes.statusCode === 403 ? 502 : upRes.statusCode || 502;
+            console.warn(`[HybridStorage] PUT ${nodePath} failed: HTTP ${upRes.statusCode}`);
             fail(err);
           }
         });

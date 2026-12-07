@@ -199,6 +199,7 @@ function createUploadController({
             const target = await resolveUploadBackend(config, {
               user: req.userContext,
               s3Available: isS3Configured(config.s3),
+              context: 'direct_raw',
             });
             if (target.backend === 'home_node') {
               if (target.online === false) {
@@ -470,6 +471,7 @@ function createUploadController({
           const target = await resolveUploadBackend(config, {
             user: req.userContext,
             s3Available: isS3Configured(config.s3),
+            context: 'direct_multipart',
           });
           if (target.backend === 'home_node') {
             if (target.online === false) {
@@ -712,6 +714,7 @@ function createUploadController({
         const routeDecision = await resolveUploadBackend(config, {
           user: req.userContext,
           s3Available,
+          context: 'presign',
         });
         const useHomeNode = routeDecision.backend === 'home_node';
 
@@ -1407,6 +1410,7 @@ function createUploadController({
         const routeDecision = await resolveUploadBackend(config, {
           user: req.userContext,
           s3Available,
+          context: 'multipart_init',
         });
         const useHomeNode = routeDecision.backend === 'home_node';
 
@@ -1980,6 +1984,29 @@ function createUploadController({
         const { storageDir, hashIndex, folderName } = req.userContext;
         const quotaBytes = contextService.getQuotaBytesForContext(req.userContext);
         const body = req.body || {};
+
+        let homeNodeConfig = null;
+        let effectiveS3Config = getPrimaryS3Config();
+        const chunkMode = String((config && config.storageMode) || 's3').trim().toLowerCase();
+        if (chunkMode === 'home_node' || chunkMode === 'hybrid') {
+          const target = await resolveUploadBackend(config, {
+            user: req.userContext,
+            s3Available: isS3Configured(config.s3),
+            context: 'chunked_complete',
+          });
+          if (target.backend === 'home_node') {
+            if (target.online === false) {
+              return res.status(503).json({
+                success: false,
+                error: 'Home storage node is offline and S3 fallback is disabled.',
+              });
+            }
+            homeNodeConfig = config;
+            effectiveS3Config = null;
+          }
+        }
+        const callerOwnerId = req.userContext.sub || req.userContext.email || folderName || null;
+
         const result = await chunkedUploadService.completeSession({
           uploadId: req.params.uploadId,
           storageDir,
@@ -1989,7 +2016,9 @@ function createUploadController({
           minFreeDiskBytes: config.minFreeDiskBytes,
           expectedHash: body.expectedHash || body.sha256 || '',
           strictChecksum: Boolean(body.strictChecksum),
-          s3Config: getPrimaryS3Config(),
+          s3Config: effectiveS3Config,
+          homeNodeConfig,
+          ownerUserId: callerOwnerId,
         });
         result.userFolder = folderName;
         result.proxyQueued = maybeEnqueueAutoProxy({
