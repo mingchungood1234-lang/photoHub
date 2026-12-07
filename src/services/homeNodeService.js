@@ -11,6 +11,7 @@
 
 const http = require('http');
 const https = require('https');
+const fs = require('fs');
 const crypto = require('crypto');
 const { Transform } = require('stream');
 const { canUseHomeNode } = require('../config/env');
@@ -245,6 +246,7 @@ async function putStreamToHomeNode({
   contentLength = null,
   contentType = 'application/octet-stream',
   expectedHash = '',
+  maxBytes = 0,
   timeoutMs = 10 * 60 * 1000,
 }) {
   const { url, apiKey } = getHomeNodeSettings(config);
@@ -321,6 +323,12 @@ async function putStreamToHomeNode({
     const meter = new Transform({
       transform(chunk, _enc, cb) {
         bytesStreamed += chunk.length;
+        if (maxBytes > 0 && bytesStreamed > maxBytes) {
+          const sizeErr = new Error('Uploaded file exceeds maximum upload size.');
+          sizeErr.statusCode = 413;
+          cb(sizeErr);
+          return;
+        }
         hasher.update(chunk);
         cb(null, chunk);
       },
@@ -469,6 +477,153 @@ async function streamFromHomeNode({
 }
 
 /**
+ * Fetches a small object from `${HOME_NODE_URL}/files/${nodePath}` into a Buffer
+ * (bounded by `maxBytes`, used for micro-thumbnail generation and HEIC/DNG conversion).
+ */
+async function fetchBufferFromHomeNode({
+  config,
+  nodePath,
+  maxBytes = 25 * 1024 * 1024,
+  timeoutMs = 15_000,
+}) {
+  const { url, apiKey } = getHomeNodeSettings(config);
+  if (!url || !nodePath) return null;
+  const targetUrl = buildHomeNodeFileUrl(url, nodePath);
+  const parsed = new URL(targetUrl);
+  const transport = parsed.protocol === 'https:' ? https : http;
+  const headers = {};
+  if (apiKey) headers['X-Node-Key'] = apiKey;
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(val);
+    };
+    const req = transport.request(parsed, { method: 'GET', headers, timeout: timeoutMs }, (res) => {
+      if (res.statusCode !== 200) {
+        res.resume();
+        return finish(new Error(`Home node GET returned HTTP ${res.statusCode}`));
+      }
+      const chunks = [];
+      let total = 0;
+      res.on('data', (c) => {
+        total += c.length;
+        if (maxBytes > 0 && total > maxBytes) {
+          req.destroy();
+          res.destroy();
+          finish(new Error('Home node object exceeds maxBytes buffer limit'));
+          return;
+        }
+        chunks.push(c);
+      });
+      res.on('error', (err) => finish(err));
+      res.on('end', () => finish(null, Buffer.concat(chunks)));
+    });
+    req.on('timeout', () => req.destroy(new Error('Home node GET timed out')));
+    req.on('error', (err) => finish(err));
+    req.end();
+  });
+}
+
+/**
+ * Streams a file from `${HOME_NODE_URL}/files/${nodePath}` directly to a local file on disk
+ * (used by server-side proxy generation for `home_node` masters).
+ */
+async function downloadHomeNodeToFile({
+  config,
+  nodePath,
+  destPath,
+  timeoutMs = 120_000,
+}) {
+  const { url, apiKey } = getHomeNodeSettings(config);
+  if (!url || !nodePath) {
+    const err = new Error('HOME_NODE_URL is not configured.');
+    err.statusCode = 503;
+    throw err;
+  }
+  const targetUrl = buildHomeNodeFileUrl(url, nodePath);
+  const parsed = new URL(targetUrl);
+  const transport = parsed.protocol === 'https:' ? https : http;
+  const headers = {};
+  if (apiKey) headers['X-Node-Key'] = apiKey;
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(destPath);
+    };
+    const req = transport.request(parsed, { method: 'GET', headers, timeout: timeoutMs }, (res) => {
+      if (res.statusCode !== 200) {
+        res.resume();
+        return finish(new Error(`Home node GET failed with HTTP ${res.statusCode}`));
+      }
+      const ws = fs.createWriteStream(destPath);
+      ws.on('finish', () => finish(null));
+      ws.on('error', (err) => {
+        res.destroy();
+        finish(err);
+      });
+      res.on('error', (err) => {
+        ws.destroy();
+        finish(err);
+      });
+      res.pipe(ws);
+    });
+    req.on('timeout', () => req.destroy(new Error('Home node download timed out')));
+    req.on('error', (err) => finish(err));
+    req.end();
+  });
+}
+
+/**
+ * Opens a streaming `Readable` from `${HOME_NODE_URL}/files/${nodePath}` (for ZIP exports).
+ */
+async function createHomeNodeReadStream({ config, nodePath, timeoutMs = 30_000 }) {
+  const { url, apiKey } = getHomeNodeSettings(config);
+  if (!url || !nodePath) {
+    throw new Error('HOME_NODE_URL is not configured.');
+  }
+  const targetUrl = buildHomeNodeFileUrl(url, nodePath);
+  const parsed = new URL(targetUrl);
+  const transport = parsed.protocol === 'https:' ? https : http;
+  const headers = {};
+  if (apiKey) headers['X-Node-Key'] = apiKey;
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const req = transport.request(parsed, { method: 'GET', headers, timeout: timeoutMs }, (res) => {
+      if (res.statusCode !== 200) {
+        res.resume();
+        if (!settled) {
+          settled = true;
+          reject(new Error(`Home node stream failed with HTTP ${res.statusCode}`));
+        }
+        return;
+      }
+      req.setTimeout(0);
+      if (!settled) {
+        settled = true;
+        resolve(res);
+      }
+    });
+    req.on('timeout', () => req.destroy(new Error('Home node stream timed out')));
+    req.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+    req.end();
+  });
+}
+
+/**
  * Deletes a file from `${HOME_NODE_URL}/files/${nodePath}` via `DELETE`.
  */
 async function deleteFromHomeNode({ config, nodePath, timeoutMs = 10_000 }) {
@@ -550,6 +705,9 @@ module.exports = {
   resolveUploadBackend,
   putStreamToHomeNode,
   streamFromHomeNode,
+  fetchBufferFromHomeNode,
+  downloadHomeNodeToFile,
+  createHomeNodeReadStream,
   deleteFromHomeNode,
   createGatewayPutToken,
   verifyGatewayPutToken,

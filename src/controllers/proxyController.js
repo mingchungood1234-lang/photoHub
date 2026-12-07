@@ -27,6 +27,10 @@ const {
   uploadFileToS3,
   downloadS3ObjectToFile,
 } = require('../services/s3Service');
+const {
+  isHomeNodeConfigured,
+  downloadHomeNodeToFile,
+} = require('../services/homeNodeService');
 
 const MAX_BASE64_IMAGE_PROXY_BYTES = 10 * 1024 * 1024; // 10 MB
 const MAX_BASE64_VIDEO_PROXY_BYTES = 20 * 1024 * 1024; // 20 MB
@@ -396,7 +400,15 @@ function createProxyController({ config }) {
         }
 
         const record = lookupResult.record;
-        const isMasterS3 = record.storageType === 's3';
+        const isMasterHomeNode = record.storageBackend === 'home_node' || record.storageType === 'home_node';
+        const isMasterS3 = !isMasterHomeNode && record.storageType === 's3';
+        if (isMasterHomeNode && !isHomeNodeConfigured(config)) {
+          return res.status(503).json({
+            success: false,
+            fallbackToClient: true,
+            error: 'Home storage node is not configured to fetch master for proxy generation',
+          });
+        }
         if (isMasterS3 && !isS3Configured(config.s3)) {
           return res.status(501).json({
             success: false,
@@ -409,11 +421,20 @@ function createProxyController({ config }) {
         let sourcePath = null;
         let proxiesDir = path.join(storageDir, '.proxies');
 
-        if (isMasterS3 || storeInS3) {
+        if (isMasterHomeNode || isMasterS3 || storeInS3) {
           tmpWorkDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'photohub-proxy-'));
         }
 
-        if (isMasterS3) {
+        if (isMasterHomeNode) {
+          const safeSrcName = path.basename(record.originalName || record.relativePath || 'source.bin')
+            .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_');
+          sourcePath = path.join(tmpWorkDir, safeSrcName);
+          await downloadHomeNodeToFile({
+            config,
+            nodePath: record.nodePath || record.relativePath,
+            destPath: sourcePath,
+          });
+        } else if (isMasterS3) {
           const safeSrcName = path.basename(record.originalName || record.relativePath || 'source.bin')
             .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_');
           sourcePath = path.join(tmpWorkDir, safeSrcName);

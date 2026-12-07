@@ -119,18 +119,39 @@ function createHomeNodeRoutes({ config = null, getConfig = null, storageDir = nu
       });
 
       await new Promise((resolve, reject) => {
+        let settled = false;
+        const fail = (err) => {
+          if (settled) return;
+          settled = true;
+          writeStream.destroy();
+          reject(err);
+        };
+        const onReqClose = () => {
+          if (!req.complete) {
+            fail(new Error('Upload stream closed before completion'));
+          }
+        };
+        req.on('close', onReqClose);
+        req.on('aborted', () => fail(new Error('Upload stream aborted')));
+        req.on('error', fail);
+        writeStream.on('error', fail);
+        writeStream.on('finish', () => {
+          if (settled) return;
+          settled = true;
+          req.off('close', onReqClose);
+          resolve();
+        });
         req.pipe(writeStream);
-        writeStream.on('finish', resolve);
-        writeStream.on('error', reject);
-        req.on('error', reject);
-        req.on('aborted', () => reject(new Error('Upload stream aborted')));
       });
 
       await fs.promises.rename(tempPath, targetPath);
       return res.status(201).json({ ok: true, bytesWritten });
     } catch (err) {
-      fs.promises.unlink(tempPath).catch(() => {});
-      return res.status(500).json({ ok: false, error: err.message || 'Upload failed' });
+      await fs.promises.unlink(tempPath).catch(() => {});
+      if (!res.headersSent) {
+        return res.status(500).json({ ok: false, error: err.message || 'Upload failed' });
+      }
+      return undefined;
     }
   });
 
@@ -157,6 +178,30 @@ function createHomeNodeRoutes({ config = null, getConfig = null, storageDir = nu
     res.setHeader('Content-Type', contentType);
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('X-Accel-Buffering', 'no');
+
+    const pipeSafely = (readStream) => {
+      const onClose = () => {
+        if (!res.writableEnded) {
+          readStream.destroy();
+        }
+      };
+      res.once('close', onClose);
+      readStream.on('error', (err) => {
+        res.off('close', onClose);
+        if (!res.headersSent) {
+          res.status(err && err.code === 'ENOENT' ? 404 : 500).json({
+            ok: false,
+            error: 'Stream read failed',
+          });
+        } else if (!res.writableEnded) {
+          res.destroy();
+        }
+      });
+      readStream.on('end', () => {
+        res.off('close', onClose);
+      });
+      return readStream.pipe(res);
+    };
 
     if (rangeHeader) {
       const match = /^bytes=(\d*)-(\d*)$/.exec(String(rangeHeader).trim());
@@ -190,13 +235,13 @@ function createHomeNodeRoutes({ config = null, getConfig = null, storageDir = nu
       res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
       res.setHeader('Content-Length', end - start + 1);
       if (req.method === 'HEAD') return res.end();
-      return fs.createReadStream(targetPath, { start, end }).pipe(res);
+      return pipeSafely(fs.createReadStream(targetPath, { start, end }));
     }
 
     res.status(200);
     res.setHeader('Content-Length', fileSize);
     if (req.method === 'HEAD') return res.end();
-    return fs.createReadStream(targetPath).pipe(res);
+    return pipeSafely(fs.createReadStream(targetPath));
   });
 
   // DELETE /files/* — Idempotent file delete (200 OK even if ENOENT)

@@ -10,6 +10,8 @@
  */
 
 const path = require('path');
+const crypto = require('crypto');
+const { Readable } = require('stream');
 const {
   storeAndVerifyPhoto,
   storeAndVerifyStream,
@@ -118,7 +120,16 @@ function createUploadController({
   // Fallback in-memory tracker for S3 multipart uploads if pendingS3UploadStore is not injected
   const fallbackMultipartSessions = new Map();
   const verifiedHomeNodeUploads = new Map();
+  const VERIFIED_HOME_NODE_TTL_MS = 30 * 60 * 1000;
   const S3_MULTIPART_PART_SIZE_BYTES = 16 * 1024 * 1024; // 16 MiB
+
+  function pruneVerifiedHomeNodeUploads(now = Date.now()) {
+    for (const [k, entry] of verifiedHomeNodeUploads.entries()) {
+      if (!entry || now - (entry.verifiedAt || 0) > VERIFIED_HOME_NODE_TTL_MS) {
+        verifiedHomeNodeUploads.delete(k);
+      }
+    }
+  }
 
   function resolveGatewayOrigin(req) {
     const host = req && typeof req.get === 'function' ? req.get('host') : '';
@@ -451,6 +462,129 @@ function createUploadController({
             userFolder: folderName,
             files: results,
           });
+        }
+
+        // Server-driven hybrid/home_node routing for multipart single-file uploads (e.g., Apple Shortcuts / form uploads)
+        const mpMode = String((config && config.storageMode) || 's3').trim().toLowerCase();
+        if (mpMode === 'home_node' || mpMode === 'hybrid') {
+          const target = await resolveUploadBackend(config, {
+            user: req.userContext,
+            s3Available: isS3Configured(config.s3),
+          });
+          if (target.backend === 'home_node') {
+            if (target.online === false) {
+              return res.status(503).json({
+                success: false,
+                canDelete: false,
+                error: 'Home storage node is offline and S3 fallback is disabled.',
+              });
+            }
+            const actualSha = crypto.createHash('sha256').update(buffer).digest('hex');
+            const cleanExp = String(expectedHash || '').trim().toLowerCase();
+            if (strictChecksum && cleanExp && actualSha !== cleanExp) {
+              return res.status(422).json({
+                success: false,
+                canDelete: false,
+                canReplaceWithProxy: false,
+                error: `Checksum mismatch: expected ${cleanExp}, got ${actualSha}`,
+              });
+            }
+            const dup = await hashIndex.lookup(actualSha);
+            if (dup.status !== 'missing' && dup.record) {
+              const existing = dup.record;
+              const isProxy = dup.status === 'proxy';
+              return res.status(200).json({
+                success: true,
+                status: isProxy ? 'existing_proxy' : 'duplicate_verified',
+                deduplicated: true,
+                isProxy,
+                canDelete: !isProxy && !existing.keepOriginalOnDevice,
+                hash: dup.masterHash,
+                serverSha256: existing.diskHash || existing.hash,
+                savedPath: existing.relativePath,
+                size: existing.size || 0,
+                storageType: existing.storageType || 'home_node',
+                storageBackend: existing.storageBackend || 'home_node',
+                userFolder: folderName,
+              });
+            }
+            if (quotaBytes > 0) {
+              assertWithinQuota(hashIndex, quotaBytes, buffer.length);
+            }
+            const { year, dateFolder, takenAt } = resolveCaptureDate({
+              photoDate,
+              originalName: customName,
+              createdAt,
+            });
+            const safeName = sanitizeFilename(customName, mimeType, actualSha);
+            const nodePath = buildS3ObjectKey({
+              folderName,
+              year,
+              dateFolder,
+              hash: actualSha,
+              fileName: safeName,
+              prefix: '',
+            });
+            const putRes = await putStreamToHomeNode({
+              config,
+              nodePath,
+              readableStream: Readable.from([buffer]),
+              contentLength: buffer.length,
+              contentType: mimeType || 'application/octet-stream',
+              expectedHash: actualSha,
+              maxBytes: config.maxFileSizeBytes || 0,
+            });
+            const geo = resolveGeoFields({
+              exifMeta: null,
+              gpsLat: bodyFields.gpsLat !== undefined ? Number(bodyFields.gpsLat) : null,
+              gpsLng: bodyFields.gpsLng !== undefined ? Number(bodyFields.gpsLng) : null,
+              locationLabel: bodyFields.locationLabel || null,
+            });
+            const callerOwnerId = req.userContext.sub || req.userContext.email || folderName || null;
+            const record = await hashIndex.set(putRes.sha256, {
+              hash: putRes.sha256,
+              diskHash: putRes.sha256,
+              storageType: 'home_node',
+              storageBackend: 'home_node',
+              ownerUserId: callerOwnerId,
+              nodePath,
+              relativePath: nodePath,
+              originalName: safeName,
+              size: putRes.size,
+              photoDate: dateFolder,
+              takenAt: takenAt || null,
+              gpsLat: geo.gpsLat,
+              gpsLng: geo.gpsLng,
+              locationLabel: geo.locationLabel,
+              isFavorite,
+              favoritedAt: isFavorite ? new Date().toISOString() : null,
+              uploadedAt: new Date().toISOString(),
+            });
+            const uploadSummary = await attachUploadSummary({
+              req,
+              hashIndex,
+              masterHash: putRes.sha256,
+              fallbackRecord: record,
+              mimeType,
+            });
+            return res.status(200).json({
+              success: true,
+              status: 'stored_verified',
+              checksumVerified: true,
+              canDelete: true,
+              canReplaceWithProxy: true,
+              hash: putRes.sha256,
+              serverSha256: putRes.sha256,
+              savedPath: nodePath,
+              nodePath,
+              size: putRes.size,
+              storageType: 'home_node',
+              storageBackend: 'home_node',
+              userFolder: folderName,
+              ...(uploadSummary.photo ? { photo: uploadSummary.photo } : {}),
+              ...(uploadSummary.storage ? { storage: uploadSummary.storage } : {}),
+            });
+          }
         }
 
         const result = await storeAndVerifyPhoto({
@@ -856,17 +990,47 @@ function createUploadController({
           });
         }
 
+        const scopeKey = tokenData.folderName || '__ROOT__';
         const contentLengthHeader = Number(req.headers['content-length'] || tokenData.expectedSize || 0);
-        const putRes = await putStreamToHomeNode({
-          config,
-          nodePath: tokenData.objectKey,
-          readableStream: req,
-          contentLength: contentLengthHeader > 0 ? contentLengthHeader : null,
-          contentType: req.headers['content-type'] || tokenData.mimeType || 'application/octet-stream',
-          expectedHash: tokenData.expectedHash || '',
-        });
+        const maxAllowedBytes =
+          tokenData.expectedSize > 0 && config.maxFileSizeBytes > 0
+            ? Math.min(tokenData.expectedSize, config.maxFileSizeBytes)
+            : tokenData.expectedSize > 0
+              ? tokenData.expectedSize
+              : config.maxFileSizeBytes || 0;
+        if (maxAllowedBytes > 0 && contentLengthHeader > maxAllowedBytes) {
+          if (quotaReservationService) {
+            quotaReservationService.release(scopeKey, tokenData.objectKey);
+          }
+          return res.status(413).json({
+            success: false,
+            error: 'Uploaded file exceeds maximum allowed size for this token.',
+          });
+        }
+
+        let putRes;
+        try {
+          putRes = await putStreamToHomeNode({
+            config,
+            nodePath: tokenData.objectKey,
+            readableStream: req,
+            contentLength: contentLengthHeader > 0 ? contentLengthHeader : null,
+            contentType: req.headers['content-type'] || tokenData.mimeType || 'application/octet-stream',
+            expectedHash: tokenData.expectedHash || '',
+            maxBytes: maxAllowedBytes,
+          });
+        } catch (putErr) {
+          if (quotaReservationService) {
+            quotaReservationService.release(scopeKey, tokenData.objectKey);
+          }
+          await deleteFromHomeNode({ config, nodePath: tokenData.objectKey }).catch(() => {});
+          throw putErr;
+        }
 
         if (tokenData.expectedHash && putRes.sha256 !== String(tokenData.expectedHash).toLowerCase()) {
+          if (quotaReservationService) {
+            quotaReservationService.release(scopeKey, tokenData.objectKey);
+          }
           await deleteFromHomeNode({ config, nodePath: tokenData.objectKey }).catch(() => {});
           return res.status(422).json({
             success: false,
@@ -874,6 +1038,7 @@ function createUploadController({
           });
         }
 
+        pruneVerifiedHomeNodeUploads();
         verifiedHomeNodeUploads.set(tokenData.objectKey, {
           objectKey: tokenData.objectKey,
           nodePath: tokenData.objectKey,

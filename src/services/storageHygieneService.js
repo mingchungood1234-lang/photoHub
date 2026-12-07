@@ -21,7 +21,7 @@ const {
 
 const DEFAULT_MIN_TEMP_AGE_MS = 30 * 60 * 1000; // 30 minutes
 const DEFAULT_CHUNK_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
-const TEMP_FILE_RE = /\.(?:tmp|tmp\.jpg|tmp\.mp4|ff\.jpg)$/i;
+const TEMP_FILE_RE = /\.(?:tmp(?:-\d+-[a-f0-9]+)?|tmp\.jpg|tmp\.mp4|ff\.jpg)$/i;
 const THUMB_HASH_RE = /^([a-f0-9]{64})(?:_\d+|_preview)?\.(?:webp|jpg)$/i;
 
 async function cleanStaleTempFilesInDir(dirPath, cutoffMs) {

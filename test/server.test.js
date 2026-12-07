@@ -10467,3 +10467,143 @@ test('87. Home Storage Node /files/* routes (PUT/GET/Range/DELETE), X-Node-Key a
   });
   assert.equal(del2.status, 200);
 });
+
+test('88. Bug-hunt regressions: home_node preview/thumb/ZIP/share, multipart hybrid routing, gateway-put 413/quota release, and offline delete safety', async (t) => {
+  const sharp = require('sharp');
+  const { resetHomeNodeHealthCache } = require('../src/services/homeNodeService');
+  resetHomeNodeHealthCache();
+
+  const NODE_KEY = 'bug-hunt-node-key-88';
+  const nodeCtx = await startTestServer({
+    homeNodeApiKey: NODE_KEY,
+    rateLimitEnabled: false,
+  });
+  const nodeServer = http.createServer(nodeCtx.app);
+  await new Promise((r) => nodeServer.listen(0, '127.0.0.1', r));
+  const liveNodeUrl = `http://127.0.0.1:${nodeServer.address().port}`;
+  let nodeClosed = false;
+
+  const gatewayCtx = await startTestServer({
+    userKeys: 'alice_88:alice',
+    storageMode: 'hybrid',
+    homeNodeUrl: liveNodeUrl,
+    homeNodeApiKey: NODE_KEY,
+    homeNodeAllowedUsers: 'alice',
+    hybridPrimaryTarget: 'home_node',
+    hybridFallbackToS3: false,
+    rateLimitEnabled: false,
+  });
+
+  t.after(async () => {
+    resetHomeNodeHealthCache();
+    if (!nodeClosed) {
+      await new Promise((r) => nodeServer.close(r));
+    }
+    await gatewayCtx.cleanup();
+    await nodeCtx.cleanup();
+  });
+
+  const jpgBuf = await sharp({
+    create: { width: 120, height: 90, channels: 3, background: { r: 217, g: 107, b: 39 } },
+  })
+    .jpeg({ quality: 82 })
+    .toBuffer();
+
+  // 1. Bug #5: Multipart POST /api/upload routes allowlisted user to home_node
+  const boundary = '----PhotoHubBugHunt88';
+  const mpBody = Buffer.concat([
+    Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="photo"; filename="SUNSET_88.JPG"\r\nContent-Type: image/jpeg\r\n\r\n`),
+    jpgBuf,
+    Buffer.from(`\r\n--${boundary}--\r\n`),
+  ]);
+  const mpRes = await gatewayCtx.request('/api/upload', {
+    method: 'POST',
+    headers: {
+      'X-API-Key': 'alice_88',
+      'Content-Type': `multipart/form-data; boundary=${boundary}`,
+    },
+    body: mpBody,
+  });
+  assert.equal(mpRes.status, 200);
+  const mpJson = await mpRes.json();
+  assert.equal(mpJson.success, true);
+  assert.equal(mpJson.storageBackend, 'home_node');
+  const photoHash = mpJson.hash;
+
+  // 2. Bug #2: Preview, micro-thumb (?size=thumb), ZIP download, and public share all work for home_node files
+  const previewRes = await gatewayCtx.request(`/api/photo/${photoHash}/preview`, {
+    headers: { 'X-API-Key': 'alice_88' },
+  });
+  assert.equal(previewRes.status, 200);
+  assert.ok(previewRes.buffer.length > 0);
+
+  const thumbRes = await gatewayCtx.request(`/api/photo/${photoHash}/preview?size=thumb`, {
+    headers: { 'X-API-Key': 'alice_88' },
+  });
+  assert.equal(thumbRes.status, 200);
+  assert.ok(thumbRes.buffer.length > 0);
+
+  const zipRes = await gatewayCtx.request('/api/photos/download-zip', {
+    method: 'POST',
+    headers: { 'X-API-Key': 'alice_88', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ hashes: [photoHash] }),
+  });
+  assert.equal(zipRes.status, 200);
+  assert.equal(zipRes.headers['content-type'], 'application/zip');
+  assert.equal(zipRes.buffer[0], 0x50); // 'P'
+  assert.equal(zipRes.buffer[1], 0x4b); // 'K'
+
+  const shareCreate = await (await gatewayCtx.request('/api/shares', {
+    method: 'POST',
+    headers: { 'X-API-Key': 'alice_88', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ hashes: [photoHash], title: 'Home Node Share', allowDownload: true }),
+  })).json();
+  assert.equal(shareCreate.success, true);
+  const shareToken = shareCreate.share.token;
+
+  const sharePreview = await gatewayCtx.request(`/api/public/share/${shareToken}/preview/${photoHash}`);
+  assert.equal(sharePreview.status, 200);
+  const shareDownload = await gatewayCtx.request(`/api/public/share/${shareToken}/download/${photoHash}`);
+  assert.equal(shareDownload.status, 200);
+  assert.deepEqual(shareDownload.buffer, jpgBuf);
+
+  // 3. Bug #3: Oversized gateway-put returns 413 and releases quota reservation cleanly
+  const smallPayload = Buffer.from('0123456789abcdef');
+  const smallSha = crypto.createHash('sha256').update(smallPayload).digest('hex');
+  const presignSmall = await (await gatewayCtx.request('/api/upload/presign', {
+    method: 'POST',
+    headers: { 'X-API-Key': 'alice_88', 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      fileName: 'SMALL_88.BIN',
+      mimeType: 'application/octet-stream',
+      expectedHash: smallSha,
+      fileSize: smallPayload.length,
+    }),
+  })).json();
+  assert.equal(presignSmall.strategy, 'gateway_proxy');
+  const putPath = new URL(presignSmall.uploadUrl).pathname + new URL(presignSmall.uploadUrl).search;
+  const oversizedRes = await gatewayCtx.request(putPath, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: Buffer.concat([smallPayload, smallPayload]), // 32 bytes > 16 expectedSize
+  });
+  assert.equal(oversizedRes.status, 413);
+
+  // 4. Bug #7: Offline node1 delete propagates failure and preserves SQLite index record (no silent orphan)
+  nodeClosed = true;
+  await new Promise((r) => nodeServer.close(r));
+
+  const delOfflineRes = await gatewayCtx.request(`/api/photo/${photoHash}`, {
+    method: 'DELETE',
+    headers: { 'X-API-Key': 'alice_88' },
+  });
+  assert.notEqual(delOfflineRes.status, 200);
+
+  const listAfterOfflineDel = await (await gatewayCtx.request('/api/photos', {
+    headers: { 'X-API-Key': 'alice_88' },
+  })).json();
+  assert.ok(
+    (listAfterOfflineDel.photos || []).some((p) => p.hash === photoHash),
+    'Photo index record must be preserved when home_node DELETE fails'
+  );
+});

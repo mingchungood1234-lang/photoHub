@@ -27,6 +27,8 @@ const {
 } = require('../services/s3Service');
 const {
   streamFromHomeNode,
+  fetchBufferFromHomeNode,
+  createHomeNodeReadStream,
   deleteFromHomeNode,
 } = require('../services/homeNodeService');
 const {
@@ -513,7 +515,7 @@ function createPhotoController({ config }) {
       }
       const nodePath = record.nodePath || record.relativePath;
       if (nodePath) {
-        await deleteFromHomeNode({ config, nodePath }).catch(() => {});
+        await deleteFromHomeNode({ config, nodePath });
       }
     } else if (record.storageType === 's3') {
       if (record.relativePath && isS3Configured(config.s3)) {
@@ -969,13 +971,22 @@ function createPhotoController({ config }) {
               usedProxy = true;
             }
           }
-          if (!sourcePath && record.storageType !== 's3' && record.relativePath) {
+          const isMasterHomeNode =
+            record.storageBackend === 'home_node' || record.storageType === 'home_node';
+          if (!sourcePath && !isMasterHomeNode && record.storageType !== 's3' && record.relativePath) {
             const candidateMaster = path.join(storageDir, record.relativePath);
             if (await fileExistsAsync(candidateMaster)) {
               sourcePath = candidateMaster;
             }
           }
-          if (!sourcePath && isS3Configured(config.s3)) {
+          if (!sourcePath && !sourceBuffer && isMasterHomeNode && !isVideo && (record.nodePath || record.relativePath)) {
+            sourceBuffer = await fetchBufferFromHomeNode({
+              config,
+              nodePath: record.nodePath || record.relativePath,
+              maxBytes: 25 * 1024 * 1024,
+            }).catch(() => null);
+          }
+          if (!sourcePath && !sourceBuffer && isS3Configured(config.s3)) {
             const proxyInS3 = Boolean(record.proxyRelativePath && record.proxyStorageType === 's3');
             const s3Key = proxyInS3
               ? record.proxyRelativePath
@@ -1132,6 +1143,37 @@ function createPhotoController({ config }) {
 
         const masterIsNonBrowser = isNonBrowserImageFilename(record.originalName || record.relativePath);
         const masterIsDng = isDngFilename(record.originalName || record.relativePath);
+        const isMasterHomeNodeFull =
+          record.storageBackend === 'home_node' || record.storageType === 'home_node';
+        if (isMasterHomeNodeFull) {
+          const nodePath = record.nodePath || record.relativePath;
+          if (masterIsNonBrowser) {
+            const servedConverted = await tryServeBrowserSafePreview({
+              loadSourceBuffer: () =>
+                fetchBufferFromHomeNode({
+                  config,
+                  nodePath,
+                  maxBytes: 25 * 1024 * 1024,
+                }).catch(() => null),
+            });
+            if (servedConverted) return undefined;
+            if (masterIsDng) {
+              return res.status(422).json({
+                success: false,
+                error: 'DNG preview unavailable (no embedded JPEG preview found)',
+              });
+            }
+          }
+          await streamFromHomeNode({
+            config,
+            nodePath,
+            req,
+            res,
+            contentType: inferMediaContentType(record.originalName || record.relativePath),
+            masterHash,
+          });
+          return undefined;
+        }
         if (record.storageType === 's3') {
           if (masterIsNonBrowser && isS3Configured(config.s3)) {
             const servedConverted = await tryServeBrowserSafePreview({
@@ -1611,7 +1653,16 @@ function createPhotoController({ config }) {
               : new Date();
           const name = record.originalName || path.basename(record.relativePath || `${found.masterHash.slice(0, 12)}.bin`);
 
-          if (record.storageType === 's3' && isS3Configured(config.s3)) {
+          if (record.storageBackend === 'home_node' || record.storageType === 'home_node') {
+            const nodePath = record.nodePath || record.relativePath;
+            if (nodePath) {
+              entries.push({
+                name,
+                date: entryDate,
+                openStream: () => createHomeNodeReadStream({ config, nodePath }),
+              });
+            }
+          } else if (record.storageType === 's3' && isS3Configured(config.s3)) {
             entries.push({
               name,
               date: entryDate,

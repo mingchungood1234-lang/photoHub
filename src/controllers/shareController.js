@@ -22,6 +22,7 @@ const {
   createPresignedUrl,
   streamS3ObjectToResponse,
 } = require('../services/s3Service');
+const { streamFromHomeNode } = require('../services/homeNodeService');
 const { isVideoFilename } = require('../services/proxyService');
 const {
   streamZipToResponse,
@@ -77,7 +78,8 @@ function createShareController({ config, shareStore, contextService, albumStore 
       objectKey,
       expiresIn: 300,
     });
-    res.redirect(url);
+    res.setHeader('Cache-Control', 'no-store');
+    res.redirect(302, url);
     return true;
   }
 
@@ -446,6 +448,16 @@ function createShareController({ config, shareStore, contextService, albumStore 
         if (isVideoFilename(record.originalName || record.relativePath || '')) {
           return res.status(404).json({ success: false, error: 'Video preview unavailable.' });
         }
+        if (record.storageBackend === 'home_node' || record.storageType === 'home_node') {
+          await streamFromHomeNode({
+            config,
+            nodePath: record.nodePath || record.relativePath,
+            req,
+            res,
+            masterHash: normHash,
+          });
+          return undefined;
+        }
         if (record.storageType === 's3') {
           if (
             await serveShareS3(req, res, {
@@ -506,6 +518,17 @@ function createShareController({ config, shareStore, contextService, albumStore 
           .replace(/[\r\n"\\]/g, '_')
           .slice(0, 180);
         const safeName = encodeURIComponent(rawDispName);
+        if (record.storageBackend === 'home_node' || record.storageType === 'home_node') {
+          await streamFromHomeNode({
+            config,
+            nodePath: record.nodePath || record.relativePath,
+            req,
+            res,
+            contentDisposition: `attachment; filename="${safeName}"`,
+            masterHash: normHash,
+          });
+          return undefined;
+        }
         if (record.storageType === 's3') {
           if (
             await serveShareS3(req, res, {
@@ -576,6 +599,16 @@ function createShareController({ config, shareStore, contextService, albumStore 
               return res.sendFile(vpPath, { dotfiles: 'allow', acceptRanges: true });
             }
           }
+        }
+        if (record.storageBackend === 'home_node' || record.storageType === 'home_node') {
+          await streamFromHomeNode({
+            config,
+            nodePath: record.nodePath || record.relativePath,
+            req,
+            res,
+            masterHash: normHash,
+          });
+          return undefined;
         }
         if (record.storageType === 's3') {
           if (
