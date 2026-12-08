@@ -4535,9 +4535,12 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         request.timeoutInterval = 20
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         applyAuth(to: &request)
-        let payload: [String: Any] = [
-            "personalCapBytes": (personalCapBytes != nil && (personalCapBytes ?? 0) > 0) ? personalCapBytes! : NSNull()
-        ]
+        var payload: [String: Any] = [:]
+        if let cap = personalCapBytes, cap > 0 {
+            payload["personalCapBytes"] = cap
+        } else {
+            payload["personalCapBytes"] = NSNull()
+        }
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
         let (data, response) = try await pooledSession.data(for: request)
         try validateHTTP(response: response, data: data)

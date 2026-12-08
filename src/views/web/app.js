@@ -542,26 +542,76 @@
     return h;
   }
 
+  const TRANSIENT_RETRY_STATUSES = new Set([502, 503, 504]);
+  const DEFAULT_READ_RETRY_DELAYS_MS = [300, 800, 1500];
+
+  function isIdempotentReadMethod(method) {
+    const m = String(method || 'GET').toUpperCase();
+    return m === 'GET' || m === 'HEAD';
+  }
+
+  function sleepMs(ms, signal) {
+    return new Promise((resolve, reject) => {
+      if (signal && signal.aborted) {
+        reject(signal.reason || new DOMException('Aborted', 'AbortError'));
+        return;
+      }
+      const timer = setTimeout(() => {
+        if (signal) signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      function onAbort() {
+        clearTimeout(timer);
+        reject(signal.reason || new DOMException('Aborted', 'AbortError'));
+      }
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  async function fetchWithRetry(url, options = {}, { delays = DEFAULT_READ_RETRY_DELAYS_MS } = {}) {
+    const canRetry = isIdempotentReadMethod(options && options.method);
+    const maxAttempts = canRetry ? delays.length + 1 : 1;
+    let lastError = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        const res = await fetch(url, options);
+        if (canRetry && TRANSIENT_RETRY_STATUSES.has(res.status) && attempt < delays.length) {
+          await sleepMs(delays[attempt], options && options.signal);
+          continue;
+        }
+        return res;
+      } catch (err) {
+        if (err && err.name === 'AbortError') throw err;
+        if (options && options.signal && options.signal.aborted) throw err;
+        lastError = err;
+        const isNetworkError = err instanceof TypeError || /failed to fetch|networkerror|load failed/i.test(String(err && err.message));
+        if (!canRetry || !isNetworkError || attempt >= delays.length) {
+          throw err;
+        }
+        await sleepMs(delays[attempt], options && options.signal);
+      }
+    }
+    throw lastError || new TypeError('Failed to fetch');
+  }
+
   async function apiFetch(path, options = {}) {
     const usedDirect = Boolean(
       state.directNodeActive && state.directNodeUrl && isRemoteAssignedSession(state.session) && path.startsWith('/api/')
     );
     const url = apiUrlFor(path);
+    const fetchOpts = {
+      ...options,
+      headers: authHeaders(options.headers || {}),
+    };
     let res;
     try {
-      res = await fetch(url, {
-        ...options,
-        headers: authHeaders(options.headers || {}),
-      });
+      res = await fetchWithRetry(url, fetchOpts);
     } catch (err) {
       // Live runtime failover: if direct storage-node connection drops or hits CORS, fall back to VPS Gateway seamlessly
       if (usedDirect && (!err || err.name !== 'AbortError')) {
         state.directNodeActive = false;
         state.directNodeUrl = null;
-        res = await fetch(apiUrlFor(path, { forceGateway: true }), {
-          ...options,
-          headers: authHeaders(options.headers || {}),
-        });
+        res = await fetchWithRetry(apiUrlFor(path, { forceGateway: true }), fetchOpts);
       } else {
         throw err;
       }
@@ -852,7 +902,7 @@
 
   async function loadBillingPlans() {
     try {
-      const res = await fetch('/api/billing/plans', { headers: { Accept: 'application/json' } });
+      const res = await fetchWithRetry('/api/billing/plans', { headers: { Accept: 'application/json' } });
       if (!res.ok) return;
       const data = await res.json().catch(() => null);
       if (!data || !data.success || !Array.isArray(data.plans)) return;
@@ -2377,7 +2427,7 @@
     if (!state.session || !state.session.token) return { ok: false, unauthorized: false };
     try {
       // Always ask the Gateway for the user's CURRENT allocated storage node (honors updated USER_NODE_MAP / STORAGE_NODES)
-      const res = await fetch(`${window.location.origin}/api/auth/resolve`, {
+      const res = await fetchWithRetry(`${window.location.origin}/api/auth/resolve`, {
         method: 'GET',
         headers: authHeaders(),
       });
@@ -9727,7 +9777,7 @@
 
     // 1. Fetch public server capabilities (/api/auth/config)
     try {
-      const cfgRes = await fetch('/api/auth/config');
+      const cfgRes = await fetchWithRetry('/api/auth/config');
       if (cfgRes.ok) {
         const cfg = await cfgRes.json();
         state.serverConfig = {

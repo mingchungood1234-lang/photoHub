@@ -14,6 +14,8 @@ const { selectNodeForUser } = require('../models/userModel');
 const { buildClearSessionCookieHeaders, isHttpsRequest } = require('../services/sessionStoreService');
 const { logger } = require('../services/loggerService');
 
+const STORAGE_SUMMARY_TIMEOUT_MS = 2500;
+
 function createAccountController({
   config,
   contextService,
@@ -22,10 +24,68 @@ function createAccountController({
   shareStore = null,
   sessionStore = null,
 }) {
+  function buildFastSqliteFallbackStorage(userCtx) {
+    const usage =
+      userCtx && userCtx.hashIndex && typeof userCtx.hashIndex.getStorageUsage === 'function'
+        ? userCtx.hashIndex.getStorageUsage()
+        : { usedBytes: 0, mastersBytes: 0, proxiesBytes: 0, itemCount: 0 };
+    const quotaBytes =
+      typeof contextService.getQuotaBytesForContext === 'function'
+        ? contextService.getQuotaBytesForContext(userCtx)
+        : 0;
+    const remainingBytes = quotaBytes > 0 ? Math.max(0, quotaBytes - usage.usedBytes) : null;
+    return {
+      plan: 'free',
+      subscriptionStatus: 'none',
+      isOverQuota: quotaBytes > 0 && usage.usedBytes >= quotaBytes,
+      usedBytes: usage.usedBytes || 0,
+      reservedBytes: 0,
+      mastersBytes: usage.mastersBytes || 0,
+      proxiesBytes: usage.proxiesBytes || 0,
+      itemCount: usage.itemCount || 0,
+      proxiedItemCount: usage.proxiedItemCount || 0,
+      proxiedOriginalsBytes: usage.proxiedOriginalsBytes || 0,
+      proxiedBytes: usage.proxiedBytes || 0,
+      spaceSavedBytes: usage.spaceSavedBytes || usage.estimatedSpaceSavedBytes || 0,
+      estimatedSpaceSavedBytes: usage.estimatedSpaceSavedBytes || 0,
+      quotaBytes: quotaBytes > 0 ? quotaBytes : null,
+      remainingBytes,
+      diskTotalBytes: null,
+      diskFreeBytes: null,
+      degraded: true,
+    };
+  }
+
+  async function getBoundedStorageSummary(userCtx) {
+    const folderKey = (userCtx && userCtx.folderName) || '__ROOT__';
+    let timer = null;
+    try {
+      return await Promise.race([
+        contextService.buildStorageSummary(userCtx),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            const timeoutErr = new Error('Storage summary probe timed out');
+            timeoutErr.code = 'STORAGE_PROBE_TIMEOUT';
+            reject(timeoutErr);
+          }, STORAGE_SUMMARY_TIMEOUT_MS);
+          if (typeof timer.unref === 'function') timer.unref();
+        }),
+      ]);
+    } catch (err) {
+      if (err && err.code === 'STORAGE_PROBE_TIMEOUT') {
+        logger.warn({ folder: folderKey, timeoutMs: STORAGE_SUMMARY_TIMEOUT_MS }, 'storage_summary_timeout_fallback');
+        return buildFastSqliteFallbackStorage(userCtx);
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   return {
     async getStorage(req, res) {
       try {
-        const storage = await contextService.buildStorageSummary(req.userContext);
+        const storage = await getBoundedStorageSummary(req.userContext);
         return res.json({
           success: true,
           userFolder: req.userContext.folderName || null,
@@ -40,7 +100,7 @@ function createAccountController({
     async getWhoAmI(req, res) {
       try {
         const { folderName, hashIndex, email, name, nodeId, sub } = req.userContext;
-        const storage = await contextService.buildStorageSummary(req.userContext);
+        const storage = await getBoundedStorageSummary(req.userContext);
         const cleanEmail = String(email || '').trim().toLowerCase();
         const userRec =
           userDirectory &&

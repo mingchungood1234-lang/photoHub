@@ -384,21 +384,50 @@ function createContextService(
     return getDirectQuotaBytesForContext(userCtx);
   }
 
+  const DISK_SPACE_CACHE_TTL_MS = 10000;
+  const DISK_SPACE_PROBE_TIMEOUT_MS = 2500;
+  const diskSpaceCache = new Map();
+
   async function getDiskSpaceInfo(targetDir = config.storageDir) {
+    const cacheKey = String(targetDir || config.storageDir || '');
+    const now = Date.now();
+    const cached = diskSpaceCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return cached.value;
+    }
     let diskTotalBytes = null;
     let diskFreeBytes = null;
+    let timer = null;
     try {
       if (typeof fsp.statfs === 'function') {
-        await fsp.mkdir(targetDir, { recursive: true });
-        const fsStats = await fsp.statfs(targetDir);
+        const fsStats = await Promise.race([
+          (async () => {
+            await fsp.mkdir(targetDir, { recursive: true });
+            return fsp.statfs(targetDir);
+          })(),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => {
+              const timeoutErr = new Error('statfs timed out');
+              timeoutErr.code = 'STATFS_TIMEOUT';
+              reject(timeoutErr);
+            }, DISK_SPACE_PROBE_TIMEOUT_MS);
+            if (typeof timer.unref === 'function') timer.unref();
+          }),
+        ]);
         const blockSize = Number(fsStats.bsize) || 4096;
         diskTotalBytes = (Number(fsStats.blocks) || 0) * blockSize;
         diskFreeBytes = (Number(fsStats.bavail) || 0) * blockSize;
       }
     } catch {
-      // Ignore statfs errors on unsupported filesystems/mounts
+      // Ignore statfs errors or timeouts on slow/unsupported filesystems/mounts
+      if (cached) return cached.value;
+    } finally {
+      if (timer) clearTimeout(timer);
     }
-    return { diskTotalBytes, diskFreeBytes };
+    const result = { diskTotalBytes, diskFreeBytes };
+    if (diskSpaceCache.size > 200) diskSpaceCache.clear();
+    diskSpaceCache.set(cacheKey, { value: result, expiresAt: Date.now() + DISK_SPACE_CACHE_TTL_MS });
+    return result;
   }
 
   async function assertDiskFreeForUpload(incomingBytes = 0) {

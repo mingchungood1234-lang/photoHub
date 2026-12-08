@@ -420,7 +420,7 @@ struct SharedStorageView: View {
 
             TextField("Paste invite link or token…", text: $joinLinkInput)
                 .textInputAutocapitalization(.never)
-                .autocorrectionDisabled(true)
+                .compatibleAutocorrectionDisabled()
                 .textFieldStyle(.roundedBorder)
 
             Button {
@@ -603,7 +603,7 @@ struct SharedStorageView: View {
                 await loadPool()
             }
             toastMessage = "Joined \(res.ownerName ?? "shared") storage pool!"
-            if let who = try? await PhotoHubAPIClient(settings: settings).fetchWhoAmI(), let s = who.storage {
+            if let who = try? await PhotoHubAPIClient(settings: settings).whoami(), let s = who.storage {
                 settings.serverStorage = s
             }
         } catch {
@@ -653,7 +653,7 @@ struct SharedStorageView: View {
         do {
             pool = try await PhotoHubAPIClient(settings: settings).leaveStoragePool()
             toastMessage = "Left the shared storage pool."
-            if let who = try? await PhotoHubAPIClient(settings: settings).fetchWhoAmI(), let s = who.storage {
+            if let who = try? await PhotoHubAPIClient(settings: settings).whoami(), let s = who.storage {
                 settings.serverStorage = s
             }
         } catch {

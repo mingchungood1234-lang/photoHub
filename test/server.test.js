@@ -10806,8 +10806,18 @@ test('90. Home node canonical path normalization (no double prefix), 404 self-he
     rateLimitEnabled: false,
   });
 
+  let gwApp2 = null;
+  let gwServer2 = null;
   t.after(async () => {
     resetHomeNodeHealthCache();
+    if (gwApp2 && typeof gwApp2.locals.flushAllIndexes === 'function') {
+      await gwApp2.locals.flushAllIndexes({ close: true });
+    }
+    if (gwServer2) {
+      if (typeof gwServer2.closeAllConnections === 'function') gwServer2.closeAllConnections();
+      await new Promise((r) => gwServer2.close(r));
+    }
+    if (typeof nodeServer.closeAllConnections === 'function') nodeServer.closeAllConnections();
     await new Promise((r) => nodeServer.close(r));
     await gwCtx.cleanup();
     await nodeCtx.cleanup();
@@ -10916,8 +10926,18 @@ test('91. GET /api/photo/:hash?download=1 streams home_node original with attach
     rateLimitEnabled: false,
   });
 
+  let gwApp2 = null;
+  let gwServer2 = null;
   t.after(async () => {
     resetHomeNodeHealthCache();
+    if (gwApp2 && typeof gwApp2.locals.flushAllIndexes === 'function') {
+      await gwApp2.locals.flushAllIndexes({ close: true });
+    }
+    if (gwServer2) {
+      if (typeof gwServer2.closeAllConnections === 'function') gwServer2.closeAllConnections();
+      await new Promise((r) => gwServer2.close(r));
+    }
+    if (typeof nodeServer.closeAllConnections === 'function') nodeServer.closeAllConnections();
     await new Promise((r) => nodeServer.close(r));
     await gwCtx.cleanup();
     await nodeCtx.cleanup();
@@ -10950,20 +10970,22 @@ test('91. GET /api/photo/:hash?download=1 streams home_node original with attach
   // 2. Simulate legacy SQLite record marked `s3` with `node_path = null` & relativePath without userFolder prefix
   const dbPath = path.join(gwCtx.dataDir, 'hash-index-mingchun.sqlite');
   const db = new DatabaseSync(dbPath);
-  const row = db.prepare('SELECT payload FROM hash_records WHERE hash = ?').get(sha);
+  const row = db.prepare('SELECT node_path, payload FROM hash_records WHERE hash = ?').get(sha);
+  const expectedNodePath = row.node_path || upRes.nodePath || upRes.relativePath;
+  assert.ok(expectedNodePath, 'Uploaded home_node record must have a node_path');
   const legacy = JSON.parse(row.payload);
   legacy.storageType = 's3';
   legacy.storageBackend = 's3';
   delete legacy.nodePath;
-  legacy.relativePath = upRes.nodePath.replace(/^mingchun\//, '');
+  legacy.relativePath = String(expectedNodePath).replace(/^mingchun\//, '');
   db.prepare(`UPDATE hash_records SET storage_backend = 's3', node_path = NULL, payload = ? WHERE hash = ?`).run(
     JSON.stringify(legacy),
     sha
   );
   db.close();
 
-  // Re-open fresh server pointing at same dataDir so HashIndex loads the legacy 's3' row from SQLite
-  const gwCtx2 = await startTestServer({
+  // Re-open fresh app instance pointing at same dataDir so HashIndex loads the legacy 's3' row from SQLite
+  gwApp2 = await createApp({
     dataDir: gwCtx.dataDir,
     storageDir: gwCtx.storageDir,
     userKeys: 'mc_91:mingchun',
@@ -10975,19 +10997,78 @@ test('91. GET /api/photo/:hash?download=1 streams home_node original with attach
     hybridFallbackToS3: false,
     rateLimitEnabled: false,
   });
-  t.after(() => gwCtx2.cleanup());
+  gwServer2 = http.createServer(gwApp2);
+  await new Promise((r) => gwServer2.listen(0, '127.0.0.1', r));
+  const gwUrl2 = `http://127.0.0.1:${gwServer2.address().port}`;
 
-  const dl2 = await gwCtx2.request(`/api/photo/${sha}?download=1`, {
+  const dl2Resp = await fetch(`${gwUrl2}/api/photo/${sha}?download=1`, {
     headers: { 'X-API-Key': 'mc_91' },
   });
-  assert.equal(dl2.status, 200);
-  assert.ok(String(dl2.headers['content-disposition'] || '').startsWith('attachment;'));
-  assert.deepEqual(dl2.buffer, payload);
+  assert.equal(dl2Resp.status, 200);
+  assert.ok(String(dl2Resp.headers.get('content-disposition') || '').startsWith('attachment;'));
+  const dl2Buf = Buffer.from(await dl2Resp.arrayBuffer());
+  assert.deepEqual(dl2Buf, payload);
 
   // Verify SQLite row was self-healed to storage_backend = 'home_node' and node_path populated
   const verifyDb = new DatabaseSync(dbPath, { readOnly: true });
   const healed = verifyDb.prepare('SELECT storage_backend, node_path FROM hash_records WHERE hash = ?').get(sha);
   verifyDb.close();
   assert.equal(healed.storage_backend, 'home_node');
-  assert.equal(healed.node_path, upRes.nodePath);
+  assert.equal(healed.node_path, expectedNodePath);
+});
+
+test('92. Web gallery boot resilience: fetchWithRetry, SW /api bypass & safe offline fallback, and CORS on API errors', async (t) => {
+  const webJs = await fsp.readFile(path.resolve(__dirname, '..', 'src', 'views', 'web', 'app.js'), 'utf8');
+  assert.ok(webJs.includes('async function fetchWithRetry('), 'app.js must define fetchWithRetry');
+  assert.ok(webJs.includes('[300, 800, 1500]'), 'fetchWithRetry must use 300/800/1500ms retry backoff');
+  assert.ok(webJs.includes('new Set([502, 503, 504])'), 'fetchWithRetry must retry transient 502/503/504 responses');
+  assert.ok(webJs.includes("fetchWithRetry('/api/auth/config')"), 'boot must use fetchWithRetry for /api/auth/config');
+
+  const swJs = await fsp.readFile(path.resolve(__dirname, '..', 'src', 'views', 'web', 'sw.js'), 'utf8');
+  assert.ok(swJs.includes("url.pathname.startsWith('/api/')"), 'sw.js must bypass /api/* requests');
+  assert.ok(
+    !swJs.includes("caches.match('/') || caches.match('/gallery')"),
+    'sw.js must not short-circuit Promises with || on navigation fallback'
+  );
+  assert.ok(swJs.includes('new Response('), 'sw.js navigation offline fallback must return a valid Response');
+
+  const ctx = await startTestServer({
+    publicUrl: 'https://api.example.com',
+    publicWebUrl: 'https://page.example.com',
+    userKeys: 'cors_key_92:alice',
+    requireAuth: true,
+    rateLimitEnabled: false,
+  });
+  t.after(() => ctx.cleanup());
+
+  // 401 API error response must still carry CORS headers for allowed web origin
+  const unauthErr = await ctx.request('/api/photos', {
+    headers: { Origin: 'https://page.example.com' },
+  });
+  assert.equal(unauthErr.status, 401);
+  assert.equal(unauthErr.headers['access-control-allow-origin'], 'https://page.example.com');
+  assert.equal(unauthErr.headers['vary'], 'Origin');
+
+  // 404 API error response must still carry CORS headers
+  const notFoundErr = await ctx.request('/api/photo/deadbeef00000000000000000000000000000000000000000000000000000000', {
+    headers: {
+      Origin: 'https://page.example.com',
+      'X-API-Key': 'cors_key_92',
+    },
+  });
+  assert.equal(notFoundErr.status, 404);
+  assert.equal(notFoundErr.headers['access-control-allow-origin'], 'https://page.example.com');
+
+  // GET /api/storage succeeds rapidly with expected fields
+  const storageRes = await ctx.request('/api/storage', {
+    headers: {
+      Origin: 'https://page.example.com',
+      'X-API-Key': 'cors_key_92',
+    },
+  });
+  assert.equal(storageRes.status, 200);
+  assert.equal(storageRes.headers['access-control-allow-origin'], 'https://page.example.com');
+  const storageBody = await storageRes.json();
+  assert.equal(storageBody.success, true);
+  assert.equal(typeof storageBody.usedBytes, 'number');
 });

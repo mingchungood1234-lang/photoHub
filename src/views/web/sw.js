@@ -1,10 +1,10 @@
-const CACHE_NAME = 'photohub-shell-v30';
+const CACHE_NAME = 'photohub-shell-v36';
 const SHELL_ASSETS = [
   '/',
   '/gallery',
   '/web/icon.png',
-  '/web/styles.css?v=32',
-  '/web/app.js?v=33',
+  '/web/styles.css?v=33',
+  '/web/app.js?v=36',
   '/manifest.webmanifest',
 ];
 
@@ -45,7 +45,19 @@ self.addEventListener('fetch', (event) => {
           }
           return res;
         })
-        .catch(() => caches.match('/') || caches.match('/gallery'))
+        .catch(() =>
+          caches
+            .match('/')
+            .then((cached) => cached || caches.match('/gallery'))
+            .then(
+              (cached) =>
+                cached ||
+                new Response('Offline — please reconnect and refresh.', {
+                  status: 503,
+                  headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+                })
+            )
+        )
     );
     return;
   }

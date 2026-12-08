@@ -476,6 +476,7 @@ async function createApp(configOverrides = {}) {
   tryAddOrigin(config.publicUrl);
   tryAddOrigin(config.publicWebUrl);
   tryAddOrigin(config.gatewayUrl);
+  tryAddOrigin(config.clientGatewayUrl);
   for (const rawOrigin of config.corsAllowedOrigins || []) {
     tryAddOrigin(rawOrigin);
   }
