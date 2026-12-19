@@ -121,6 +121,9 @@ struct ServerGalleryView: View {
     @State private var reconcileTask: Task<Void, Never>?
     @State private var timelineBuildTask: Task<Void, Never>?
     @State private var localStoreDebounceTask: Task<Void, Never>?
+    @State private var uploadRefreshDebounceTask: Task<Void, Never>?
+    @State private var lastHandledUploadVersion: Int = 0
+    @State private var pendingSilentReloadAfterLoad: Bool = false
     @State private var lastServerSyncDate: Date = .distantPast
     @State private var filterMode: ServerGalleryFilter = .all
     @State private var mediaTypeFilter: ServerMediaTypeFilter = .all
@@ -675,12 +678,21 @@ struct ServerGalleryView: View {
             }
             .onAppear {
                 loadFromLocalStore()
-                if syncManager.needsCloudRefresh {
+                let hasPendingUpload = syncManager.needsCloudRefresh || syncManager.uploadRefreshVersion != lastHandledUploadVersion
+                if hasPendingUpload {
+                    lastHandledUploadVersion = syncManager.uploadRefreshVersion
                     syncManager.clearNeedsCloudRefresh()
-                    Task { await loadPhotos(silent: true) }
+                    Task { await loadPhotos(silent: true, bypassETag: true) }
                 } else {
                     Task { await loadPhotos() }
                 }
+            }
+            .onChange(of: syncManager.uploadRefreshVersion) { newVersion in
+                guard newVersion != lastHandledUploadVersion else { return }
+                scheduleSilentUploadRefresh(targetVersion: newVersion)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .photoHubUploadDidComplete)) { _ in
+                scheduleSilentUploadRefresh(targetVersion: syncManager.uploadRefreshVersion)
             }
             .onChange(of: scenePhase) { newPhase in
                 if newPhase == .active {
@@ -714,6 +726,7 @@ struct ServerGalleryView: View {
                 reconcileTask?.cancel()
                 timelineBuildTask?.cancel()
                 localStoreDebounceTask?.cancel()
+                uploadRefreshDebounceTask?.cancel()
                 PhotoLibraryService.stopPreheatingNativeGalleryThumbnails()
             }
             .onReceive(NotificationCenter.default.publisher(for: .localProxyStoreDidChange)) { _ in
@@ -2361,16 +2374,39 @@ struct ServerGalleryView: View {
         await loadPhotos()
     }
 
-    private func loadPhotos(silent: Bool = false) async {
-        guard !isLoading else { return }
+    private func scheduleSilentUploadRefresh(targetVersion: Int) {
+        uploadRefreshDebounceTask?.cancel()
+        uploadRefreshDebounceTask = Task {
+            // Debounce rapid batch upload completions (700ms) so Cloud refreshes once smoothly without spamming `/api/photos`
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            guard !Task.isCancelled else { return }
+            lastHandledUploadVersion = max(lastHandledUploadVersion, targetVersion)
+            syncManager.clearNeedsCloudRefresh()
+            await loadPhotos(silent: true, bypassETag: true)
+        }
+    }
+
+    private func loadPhotos(silent: Bool = false, bypassETag: Bool = false) async {
+        guard !isLoading else {
+            if bypassETag {
+                pendingSilentReloadAfterLoad = true
+            }
+            return
+        }
         if !silent { isLoading = true }
-        defer { if !silent { isLoading = false } }
+        defer {
+            if !silent { isLoading = false }
+            if pendingSilentReloadAfterLoad {
+                pendingSilentReloadAfterLoad = false
+                Task { await loadPhotos(silent: true, bypassETag: true) }
+            }
+        }
         let client = PhotoHubAPIClient(settings: settings)
         async let whoamiTask: WhoAmIResponse? = try? await client.whoami()
         do {
             // 1. Push any offline restore protections up to the server first
             await client.flushPendingProtectionUploads()
-            let fetched = try await client.fetchAllServerPhotos(sync: true) { partial, tc in
+            let fetched = try await client.fetchAllServerPhotos(sync: true, bypassETag: bypassETag) { partial, tc in
                 Task { @MainActor in
                     trashCount = tc
                     if photos.isEmpty && !partial.isEmpty {

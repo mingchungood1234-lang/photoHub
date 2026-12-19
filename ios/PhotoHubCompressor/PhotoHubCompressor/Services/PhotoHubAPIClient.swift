@@ -1239,6 +1239,8 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         let url = try makeURL("/api/whoami")
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         applyAuth(to: &request)
 
         let (data, response) = try await pooledSession.data(for: request)
@@ -1307,6 +1309,12 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         }
     }
 
+    static func invalidatePhotosETagCache() {
+        photosETagLock.lock()
+        photosETagByScope.removeAll()
+        photosETagLock.unlock()
+    }
+
     func fetchServerPhotos(limit: Int = 500, offset: Int = 0, sync: Bool = false) async throws -> [ServerPhoto] {
         let (page, _) = try await fetchServerPhotosPage(limit: limit, offset: offset, sync: sync)
         return page?.photos ?? []
@@ -1314,6 +1322,7 @@ final class PhotoHubAPIClient: @unchecked Sendable {
 
     func fetchAllServerPhotos(
         sync: Bool = true,
+        bypassETag: Bool = false,
         onPageLoaded: (@Sendable ([ServerPhoto], Int) -> Void)? = nil
     ) async throws -> [ServerPhoto] {
         let scopeKey = photosCacheScopeKey()
@@ -1325,7 +1334,7 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         let savedEntry = Self.photosETagByScope[scopeKey]
         Self.photosETagLock.unlock()
 
-        let conditionalETag: String? = (savedEntry != nil && !cachedLocal.isEmpty && savedEntry?.count == cachedLocal.count)
+        let conditionalETag: String? = (!bypassETag && savedEntry != nil && !cachedLocal.isEmpty && savedEntry?.count == cachedLocal.count)
             ? savedEntry?.etag
             : nil
 
@@ -1423,6 +1432,8 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         applyAuth(to: &request)
         if let ifNoneMatch, !ifNoneMatch.isEmpty {
             request.setValue(ifNoneMatch, forHTTPHeaderField: "If-None-Match")
@@ -2728,6 +2739,8 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         let url = try makeURL("/api/check/\(sha256)")
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         applyAuth(to: &request)
 
         let (data, response) = try await pooledSession.data(for: request)
@@ -3072,6 +3085,8 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         applyAuth(to: &request)
 
         let (data, response) = try await pooledSession.data(for: request)
@@ -3327,6 +3342,8 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         let url = try makeURL("/api/albums")
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         applyAuth(to: &request)
         let (data, response) = try await pooledSession.data(for: request)
         try validateHTTP(response: response, data: data)
@@ -3346,6 +3363,8 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         let url = try makeURL("/api/albums/\(encodedId)")
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         applyAuth(to: &request)
         let (data, response) = try await pooledSession.data(for: request)
         try validateHTTP(response: response, data: data)
@@ -3396,6 +3415,8 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         )
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         applyAuth(to: &request)
         let (data, response) = try await pooledSession.data(for: request)
         try validateHTTP(response: response, data: data)
@@ -3636,6 +3657,7 @@ final class PhotoHubAPIClient: @unchecked Sendable {
 
         let decoded = try JSONDecoder().decode(UploadConfirmResponse.self, from: data)
         try ensureChecksumConfirmed(decoded, expectedSha256: expectedSha256)
+        LocalProxySyncManager.shared.notifyUploadCompleted()
         return decoded
     }
 
@@ -3832,6 +3854,7 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         let decoded = try JSONDecoder().decode(UploadConfirmResponse.self, from: compData)
         try ensureChecksumConfirmed(decoded, expectedSha256: expectedSha256)
         saveChunkedResumeId(nil, forKey: resumeKey)
+        LocalProxySyncManager.shared.notifyUploadCompleted()
         onProgress(1.0)
         return decoded
     }
@@ -4071,6 +4094,7 @@ final class PhotoHubAPIClient: @unchecked Sendable {
             try validateHTTP(response: compResp, data: compData)
             let confirmed = try JSONDecoder().decode(UploadConfirmResponse.self, from: compData)
             try ensureChecksumConfirmed(confirmed, expectedSha256: expectedSha256)
+            LocalProxySyncManager.shared.notifyUploadCompleted()
             onProgress(1.0)
             return confirmed
         } catch {
@@ -4236,6 +4260,7 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         try validateHTTP(response: confirmResp, data: confirmData)
         let confirmed = try JSONDecoder().decode(UploadConfirmResponse.self, from: confirmData)
         try ensureChecksumConfirmed(confirmed, expectedSha256: expectedSha256)
+        LocalProxySyncManager.shared.notifyUploadCompleted()
         return confirmed
     }
 

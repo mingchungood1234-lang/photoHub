@@ -11072,3 +11072,56 @@ test('92. Web gallery boot resilience: fetchWithRetry, SW /api bypass & safe off
   assert.equal(storageBody.success, true);
   assert.equal(typeof storageBody.usedBytes, 'number');
 });
+
+test('93. Newly uploaded photo immediately appears in GET /api/photos with Cache-Control: no-store and fresh ETag (no restart)', async (t) => {
+  const ctx = await startTestServer({
+    userKeys: 'ios_user_93:iosuser',
+    requireAuth: true,
+    rateLimitEnabled: false,
+  });
+  t.after(() => ctx.cleanup());
+
+  const headers = { 'X-API-Key': 'ios_user_93' };
+
+  // 1. Initial GET /api/photos returns empty list with Cache-Control: no-store and an ETag
+  const listBefore = await ctx.request('/api/photos', { headers });
+  assert.equal(listBefore.status, 200);
+  assert.equal(listBefore.headers['cache-control'], 'no-store');
+  const etagBefore = listBefore.headers['etag'];
+  assert.ok(etagBefore, 'GET /api/photos must emit an ETag');
+  const bodyBefore = await listBefore.json();
+  assert.equal(bodyBefore.photos.length, 0);
+
+  // 2. Upload a new photo via raw binary upload (iOS direct path)
+  const payload = Buffer.from('IOS-NEW-PHOTO-93-BYTES');
+  const sha = crypto.createHash('sha256').update(payload).digest('hex');
+  const upRes = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: {
+      ...headers,
+      'Content-Type': 'image/jpeg',
+      'X-File-Name': 'IMG_9301.JPG',
+      'X-File-Sha256': sha,
+      'X-Photo-Date': '2026-12-19',
+    },
+    body: payload,
+  });
+  assert.equal(upRes.status, 200);
+  const upJson = await upRes.json();
+  assert.equal(upJson.success, true);
+
+  // 3. Immediately query GET /api/photos (even passing the stale pre-upload ETag) WITHOUT ?sync=1 or restart
+  const listAfter = await ctx.request('/api/photos', {
+    headers: {
+      ...headers,
+      'If-None-Match': etagBefore,
+    },
+  });
+  assert.equal(listAfter.status, 200, 'Stale ETag must NOT return 304 after upload');
+  assert.equal(listAfter.headers['cache-control'], 'no-store');
+  assert.notEqual(listAfter.headers['etag'], etagBefore);
+  const bodyAfter = await listAfter.json();
+  assert.equal(bodyAfter.photos.length, 1);
+  assert.equal(bodyAfter.photos[0].hash, sha);
+  assert.equal(bodyAfter.photos[0].originalName, 'IMG_9301.JPG');
+});

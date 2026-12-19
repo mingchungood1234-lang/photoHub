@@ -686,7 +686,7 @@ function createPhotoController({ config }) {
 
         const etag = `W/"v${hashIndex.version || 1}-${hashIndex.instanceNonce || '1'}-${hashIndex.size()}-${offset}-${limit}-${yearParam}-${mediaTypeParam}-${prefixParam}-${favoriteParam}-${protectedParam}-${encodeURIComponent(searchParam)}-${orderParam}"`;
         res.setHeader('ETag', etag);
-        res.setHeader('Cache-Control', 'private, no-cache');
+        res.setHeader('Cache-Control', 'no-store');
         const ifNoneMatch = String(req.headers['if-none-match'] || '').trim();
         if (ifNoneMatch && (ifNoneMatch === etag || ifNoneMatch.split(',').map((s) => s.trim()).includes(etag))) {
           return res.status(304).end();

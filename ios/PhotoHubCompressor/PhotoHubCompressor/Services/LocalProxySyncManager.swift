@@ -10,6 +10,10 @@ private struct LocalPrefetchWorkItem: Sendable {
     let saveToPhotosApp: Bool
 }
 
+extension Notification.Name {
+    static let photoHubUploadDidComplete = Notification.Name("photoHub.uploadDidComplete")
+}
+
 /// Automatically downloads already-proxied server previews and compressed MP4 video proxies
 /// into persistent `LocalProxyStore` app storage AND saves them to the iPhone Photos app.
 final class LocalProxySyncManager: ObservableObject {
@@ -21,6 +25,7 @@ final class LocalProxySyncManager: ObservableObject {
     @Published private(set) var savedToPhotosCount: Int = 0
     @Published private(set) var statusText: String = ""
     @Published var needsCloudRefresh: Bool = false
+    @Published private(set) var uploadRefreshVersion: Int = 0
 
     private let lock = NSLock()
     private var activeTask: Task<Void, Never>?
@@ -29,9 +34,21 @@ final class LocalProxySyncManager: ObservableObject {
 
     private init() {}
 
+    /// Signals that at least one upload (direct, chunked, presigned, or multipart) succeeded on the server.
+    /// Invalidates cached gallery ETags and notifies `ServerGalleryView` on `MainActor` to silently refresh.
+    func notifyUploadCompleted() {
+        PhotoHubAPIClient.invalidatePhotosETagCache()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.needsCloudRefresh = true
+            self.uploadRefreshVersion &+= 1
+            NotificationCenter.default.post(name: .photoHubUploadDidComplete, object: nil)
+        }
+    }
+
     /// Optimistically inserts/updates a confirmed uploaded photo in the local Cloud cache
     /// without firing a per-file `GET /api/photos` request, and marks `needsCloudRefresh = true`
-    /// so opening the Cloud tab reconciles once silently.
+    /// so opening or viewing the Cloud tab reconciles silently.
     func ingestConfirmedUpload(
         photo: ServerPhoto,
         storage: ServerStorageInfo? = nil,
@@ -39,14 +56,18 @@ final class LocalProxySyncManager: ObservableObject {
         baseURL: URL? = nil,
         apiKey: String? = nil
     ) {
+        PhotoHubAPIClient.invalidatePhotosETagCache()
         let resolvedURL = baseURL ?? settings?.normalizedBaseURL
         let resolvedKey = apiKey ?? settings?.apiKey ?? ""
         LocalProxyStore.shared.upsertPhoto(photo, baseURL: resolvedURL, apiKey: resolvedKey)
         Task { @MainActor [weak self] in
+            guard let self else { return }
             if let storage, let settings {
                 settings.applyServerStorage(storage)
             }
-            self?.needsCloudRefresh = true
+            self.needsCloudRefresh = true
+            self.uploadRefreshVersion &+= 1
+            NotificationCenter.default.post(name: .photoHubUploadDidComplete, object: nil)
         }
     }
 
