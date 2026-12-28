@@ -386,4 +386,164 @@ class WipeRecoveryTest {
         )
         assertTrue(registry.shouldSkipUploadOrAutoCompress("content://media/external/images/media/8888", skipBackedUpOriginals = true))
     }
+
+    @Test
+    fun restoreMediaItemDefaultsToRawOriginalForMotionPhotoAndTagsRestoredOriginalBeforeIsPendingZero() = runBlocking {
+        val motionPhoto = samplePhoto(
+            hash = "motion_001",
+            name = "PXL_20261205_123456.MP.jpg",
+            size = 4_800_000L,
+            deviceProxySize = 220_000L
+        ).copy(
+            originalFilename = "PXL_20261205_123456.MP.jpg",
+            isMotionPhoto = true,
+            motionPhotoFormat = "motion_photo_xmp",
+            hasDeviceProxy = true
+        )
+        val registry = RestoreSuppressionRegistry()
+        var downloadedOriginalCount = 0
+        var downloadedProxyCount = 0
+        var originAtIsPendingZero: TrackedAssetOrigin? = null
+        val markedOriginals = mutableListOf<RestoredOriginalRecord>()
+        val markedProxies = mutableListOf<RestoredProxyRecord>()
+
+        assertEquals(
+            WipeRecoveryPlanner.RestoreRouteDecision.FULL_ORIGINAL_MOTION,
+            WipeRecoveryPlanner.decideRestoreRoute(motionPhoto, WipeRecoveryPlanner.RestoreMediaMode.BULK_PROXY, restoreMotionWithMotion = true)
+        )
+        assertEquals(
+            4_800_000L,
+            WipeRecoveryPlanner.estimateDownloadBytes(listOf(motionPhoto), restoreMotionWithMotion = true)
+        )
+
+        val outcome = WipeRecoveryRunner.restoreMediaItem(
+            item = motionPhoto,
+            mode = WipeRecoveryPlanner.RestoreMediaMode.BULK_PROXY,
+            restoreMotionWithMotion = true,
+            downloadOriginal = {
+                downloadedOriginalCount += 1
+                File.createTempFile("motion-orig-", ".jpg").apply {
+                    writeBytes(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte(), 0x00, 0x00, 0x00, 0x08, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte()))
+                }
+            },
+            downloadDeviceProxy = {
+                downloadedProxyCount += 1
+                throw AssertionError("Motion Photo must NOT download static device proxy when restoreMotionWithMotion is default ON")
+            },
+            validateFile = { _, _ -> true },
+            computeSha256 = { "unused" },
+            saveOriginalToMediaStore = { item, _ ->
+                registry.executeMediaStoreRestore(
+                    serverHash = item.hash,
+                    origin = TrackedAssetOrigin.RESTORED_ORIGINAL,
+                    insertPending = { "content://media/external/images/media/5001" },
+                    writeBytes = {},
+                    publishPending = { uri -> originAtIsPendingZero = registry.originOf(uri) }
+                )
+            },
+            saveProxyToMediaStore = { _, _, _ -> throw AssertionError("Must not use proxy MediaStore path for Motion Photo") },
+            markRestoredAsOriginal = { markedOriginals.add(it) },
+            markRestoredAsGeneratedProxy = { markedProxies.add(it) }
+        )
+
+        assertEquals(1, downloadedOriginalCount)
+        assertEquals(0, downloadedProxyCount)
+        assertEquals(TrackedAssetOrigin.RESTORED_ORIGINAL, outcome.origin)
+        assertEquals(TrackedAssetOrigin.RESTORED_ORIGINAL, originAtIsPendingZero)
+        assertEquals(1, markedOriginals.size)
+        assertTrue(markedProxies.isEmpty())
+        // Skipped by BOTH auto-backup and auto-proxy scanners
+        assertTrue(registry.shouldSkipUploadOrAutoCompress("content://media/external/images/media/5001", skipBackedUpOriginals = false))
+        assertTrue(registry.shouldSkipUploadOrAutoCompress("content://media/external/images/media/5001", skipBackedUpOriginals = true))
+    }
+
+    @Test
+    fun restoreMediaItemDefaultsToStaticProxyForNonMotionPhotoAndTagsGeneratedProxy() = runBlocking {
+        val staticPhoto = samplePhoto(
+            hash = "static_001",
+            name = "IMG_STATIC_001.jpg",
+            size = 3_200_000L,
+            deviceProxySize = 180_000L
+        ).copy(
+            isMotionPhoto = false,
+            hasDeviceProxy = true
+        )
+        var downloadedOriginalCount = 0
+        var downloadedProxyCount = 0
+        val markedProxies = mutableListOf<RestoredProxyRecord>()
+        val markedOriginals = mutableListOf<RestoredOriginalRecord>()
+
+        assertEquals(
+            WipeRecoveryPlanner.RestoreRouteDecision.DEVICE_PROXY_MEDIA,
+            WipeRecoveryPlanner.decideRestoreRoute(staticPhoto, WipeRecoveryPlanner.RestoreMediaMode.BULK_PROXY, restoreMotionWithMotion = true)
+        )
+        assertEquals(
+            180_000L,
+            WipeRecoveryPlanner.estimateDownloadBytes(listOf(staticPhoto), restoreMotionWithMotion = true)
+        )
+
+        val outcome = WipeRecoveryRunner.restoreMediaItem(
+            item = staticPhoto,
+            mode = WipeRecoveryPlanner.RestoreMediaMode.BULK_PROXY,
+            restoreMotionWithMotion = true,
+            downloadOriginal = {
+                downloadedOriginalCount += 1
+                throw AssertionError("Static photo in bulk proxy mode should use device proxy")
+            },
+            downloadDeviceProxy = {
+                downloadedProxyCount += 1
+                val tmp = File.createTempFile("static-proxy-", ".jpg").apply {
+                    writeBytes(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0xFF.toByte(), 0xD9.toByte()))
+                }
+                DeviceProxyDownloadResult.Downloaded(tmp, "image/jpeg")
+            },
+            validateFile = { _, _ -> true },
+            computeSha256 = { "proxy_sha_static_001" },
+            saveOriginalToMediaStore = { _, _ -> throw AssertionError("Must not call original save for static proxy") },
+            saveProxyToMediaStore = { _, _, _ -> "content://media/external/images/media/6001" },
+            markRestoredAsOriginal = { markedOriginals.add(it) },
+            markRestoredAsGeneratedProxy = { markedProxies.add(it) }
+        )
+
+        assertEquals(0, downloadedOriginalCount)
+        assertEquals(1, downloadedProxyCount)
+        assertEquals(TrackedAssetOrigin.GENERATED_PROXY, outcome.origin)
+        assertEquals(1, markedProxies.size)
+        assertTrue(markedProxies.first().isGeneratedProxy)
+        assertTrue(markedOriginals.isEmpty())
+    }
+
+    @Test
+    fun bulkRestorePausesCleanlyOn503HomeNodeOfflineForMotionOriginalWithoutCorruptingPendingRows() = runBlocking {
+        val motion = samplePhoto("motion_offline_1", "PXL_OFFLINE.MP.jpg", size = 5_000_000L).copy(isMotionPhoto = true)
+        val staticItem = samplePhoto("static_offline_2", "IMG_OFFLINE.jpg", size = 2_000_000L, deviceProxySize = 150_000L).copy(isMotionPhoto = false)
+        var mediaStoreInsertCount = 0
+
+        val summary = WipeRecoveryRunner.run(
+            items = listOf(motion, staticItem),
+            alreadyOnPhoneCount = 0,
+            restoreMotionWithMotion = true,
+            downloadOriginal = {
+                throw ApiHttpException(503, "Home storage node is offline.", "HOME_NODE_OFFLINE")
+            },
+            downloadDeviceProxy = { throw AssertionError("Should pause before reaching second item") },
+            validateFile = { _, _ -> true },
+            computeSha256 = { "unused" },
+            saveOriginalToMediaStore = { _, _ ->
+                mediaStoreInsertCount += 1
+                "content://media/external/images/media/9999"
+            },
+            saveToMediaStore = { _, _, _ ->
+                mediaStoreInsertCount += 1
+                "content://media/external/images/media/9998"
+            },
+            markRestoredAsOriginal = { throw AssertionError("Must not mark restored on 503") },
+            markRestoredAsGeneratedProxy = { throw AssertionError("Must not mark proxy on 503") }
+        )
+
+        assertTrue(summary.pausedOffline)
+        assertEquals(0, summary.restoredCount)
+        assertEquals(0, mediaStoreInsertCount)
+        assertTrue(summary.completedHashes.isEmpty())
+    }
 }

@@ -562,7 +562,7 @@ fun ServerGalleryScreen(
 
                                     HorizontalDivider()
                                     DropdownMenuItem(
-                                        text = { Text("Restore Missing as Proxies") },
+                                        text = { Text("Restore Missing") },
                                         leadingIcon = { Icon(Icons.Rounded.CloudDownload, null) },
                                         onClick = {
                                             showMenu = false
@@ -2766,6 +2766,7 @@ private fun RestoreMissingProxiesDialog(
     var allMissingItems by remember { mutableStateOf<List<ServerPhoto>>(emptyList()) }
     var alreadyOnPhoneCount by remember { mutableStateOf(0) }
     var includeVideos by remember { mutableStateOf(true) }
+    var restoreMotionWithMotion by remember { mutableStateOf(true) }
 
     var isRestoring by remember { mutableStateOf(false) }
     var isPausedOffline by remember { mutableStateOf(false) }
@@ -2798,8 +2799,17 @@ private fun RestoreMissingProxiesDialog(
     val totalPlanned = remember(allMissingItems, includeVideos) {
         allMissingItems.count { includeVideos || !it.isVideo }
     }
-    val estimatedBytes = remember(targetItems) {
-        WipeRecoveryPlanner.estimateDownloadBytes(targetItems)
+    val estimatedBytes = remember(targetItems, restoreMotionWithMotion) {
+        WipeRecoveryPlanner.estimateDownloadBytes(targetItems, restoreMotionWithMotion)
+    }
+    val motionMissingCount = remember(targetItems) {
+        targetItems.count { !it.isVideo && it.isMotionPhotoAsset }
+    }
+    val staticPhotoMissingCount = remember(targetItems) {
+        targetItems.count { !it.isVideo && !it.isMotionPhotoAsset }
+    }
+    val videoMissingCount = remember(targetItems) {
+        targetItems.count { it.isVideo }
     }
 
     fun runScan() {
@@ -2856,10 +2866,32 @@ private fun RestoreMissingProxiesDialog(
                     items = queue,
                     alreadyOnPhoneCount = alreadyOnPhoneCount,
                     initialCompletedHashes = completedHashes,
+                    restoreMotionWithMotion = restoreMotionWithMotion,
                     isCancelled = { cancelRequested },
+                    downloadOriginal = { item ->
+                        api.downloadMasterToTempFile(
+                            hash = item.hash,
+                            preferredFilename = item.originalFilename ?: item.originalName,
+                            expectedSizeBytes = item.size.takeIf { it > 0L },
+                            isVideo = item.isVideo
+                        )
+                    },
                     downloadDeviceProxy = { item -> api.downloadDeviceProxy(item.hash, generate = true) },
                     validateFile = { file, isVideo -> mediaService.isValidMediaFileHeader(file, isVideo) },
                     computeSha256 = { file -> file.inputStream().use { ProxyGenerator.computeStreamSha256(it) } },
+                    saveOriginalToMediaStore = { item, file ->
+                        val effectiveName = item.originalFilename ?: item.originalName
+                        mediaService.saveRestoredOriginalToGallery(
+                            file = file,
+                            isVideo = item.isVideo,
+                            originalFilename = effectiveName,
+                            creationDateMs = item.parsedCreationDateMs,
+                            expectedSizeBytes = item.size.takeIf { it > 0L },
+                            beforePublishPending = { pendingUri ->
+                                tracker.markRestoredOriginal(pendingUri, item.hash)
+                            }
+                        )
+                    },
                     saveToMediaStore = { item, file, mime ->
                         val prefix = ProxyGenerator.proxyPrefixTag(item.hash)
                         val baseName = item.originalName.substringBeforeLast('.', item.originalName).ifBlank { "MEDIA" }
@@ -2884,6 +2916,9 @@ private fun RestoreMissingProxiesDialog(
                                 )
                             }
                         )
+                    },
+                    markRestoredAsOriginal = { rec ->
+                        tracker.markRestoredOriginal(rec.mediaStoreUri, rec.serverHash)
                     },
                     markRestoredAsGeneratedProxy = { rec ->
                         val target = queue.firstOrNull { it.hash.equals(rec.serverHash, ignoreCase = true) }
@@ -2936,7 +2971,7 @@ private fun RestoreMissingProxiesDialog(
                 text = when {
                     isPausedOffline -> "Paused — Storage Offline"
                     isDone -> "Restore Complete"
-                    else -> "Restore Missing as Proxies"
+                    else -> "Restore Missing"
                 },
                 fontWeight = FontWeight.Bold
             )
@@ -2988,11 +3023,32 @@ private fun RestoreMissingProxiesDialog(
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Bold
                             )
+                            val motionLabel = if (restoreMotionWithMotion) {
+                                "$motionMissingCount Motion Photo(s) (full motion)"
+                            } else {
+                                "$motionMissingCount Motion Photo(s) (static proxy)"
+                            }
+                            Text(
+                                "$motionLabel, $staticPhotoMissingCount static photo(s) (proxy), $videoMissingCount video(s)",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
                             Text(
                                 "Estimated download: ~${Formatter.formatFileSize(context, estimatedBytes)}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("Restore Motion Photos with motion", style = MaterialTheme.typography.bodyMedium)
+                                Switch(
+                                    checked = restoreMotionWithMotion,
+                                    onCheckedChange = { restoreMotionWithMotion = it }
+                                )
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -3004,12 +3060,11 @@ private fun RestoreMissingProxiesDialog(
                                     onCheckedChange = { includeVideos = it }
                                 )
                             }
-                            val motionOrLiveCount = targetItems.count { it.isMotionPhotoAsset || it.isLivePhotoAsset }
                             Text(
-                                text = if (motionOrLiveCount > 0) {
-                                    "$motionOrLiveCount Live/Motion Photo(s) will restore as static proxies to save space. Full motion originals remain safe on your Home Server."
+                                text = if (restoreMotionWithMotion) {
+                                    "Motion Photos restore with full original motion by default; static photos restore as lightweight proxies. Restored items preserve dates & orientation and won't be re-uploaded."
                                 } else {
-                                    "Restored proxies preserve capture dates & orientation and are tagged so photoHub never re-uploads them. Live/Motion Photos restore as static proxies while full originals remain safe on your Home Server."
+                                    "Motion Photos will restore as static proxies to save space. Full motion originals remain safe on your Home Server."
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant

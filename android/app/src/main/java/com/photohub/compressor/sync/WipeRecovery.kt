@@ -415,15 +415,59 @@ object WipeRecoveryPlanner {
         !completedHashes.contains(item.hash.trim().lowercase(Locale.US))
     }
 
-    fun estimateDownloadBytes(items: List<ServerPhoto>): Long {
+    enum class RestoreMediaMode {
+        ORIGINAL,
+        BULK_PROXY
+    }
+
+    enum class RestoreRouteDecision {
+        FULL_ORIGINAL_MOTION,
+        FULL_ORIGINAL_MEDIA,
+        DEVICE_PROXY_MEDIA
+    }
+
+    /**
+     * Unified Android Restore Decision Matrix:
+     * - Motion Photo (`isMotionPhoto == true`) -> restores raw unmodified original bytes by default
+     *   (both in `ORIGINAL` and `BULK_PROXY` when `restoreMotionWithMotion == true`) -> `RESTORED_ORIGINAL`.
+     * - Non-Motion static photo (including iOS Live Photos viewed on Android) & standalone videos ->
+     *   restores static/video device proxy in `BULK_PROXY` (`GENERATED_PROXY`), or full original in
+     *   `ORIGINAL` (`RESTORED_ORIGINAL`).
+     */
+    fun decideRestoreRoute(
+        photo: ServerPhoto,
+        mode: RestoreMediaMode,
+        restoreMotionWithMotion: Boolean = true
+    ): RestoreRouteDecision {
+        if (!photo.isVideo && photo.isMotionPhotoAsset) {
+            if (mode == RestoreMediaMode.ORIGINAL || restoreMotionWithMotion) {
+                return RestoreRouteDecision.FULL_ORIGINAL_MOTION
+            }
+            return RestoreRouteDecision.DEVICE_PROXY_MEDIA
+        }
+        return when (mode) {
+            RestoreMediaMode.ORIGINAL -> RestoreRouteDecision.FULL_ORIGINAL_MEDIA
+            RestoreMediaMode.BULK_PROXY -> RestoreRouteDecision.DEVICE_PROXY_MEDIA
+        }
+    }
+
+    fun estimateDownloadBytes(
+        items: List<ServerPhoto>,
+        restoreMotionWithMotion: Boolean = true
+    ): Long {
         var total = 0L
         for (item in items) {
-            val est = when {
-                (item.deviceProxySize ?: 0L) > 0L -> item.deviceProxySize!!
-                item.isVideo && (item.videoProxySize ?: 0L) > 0L -> item.videoProxySize!!
-                (item.proxySize ?: 0L) > 0L -> item.proxySize!!
-                item.isVideo -> 8_000_000L
-                else -> 350_000L
+            val route = decideRestoreRoute(item, RestoreMediaMode.BULK_PROXY, restoreMotionWithMotion)
+            val est = if (route == RestoreRouteDecision.FULL_ORIGINAL_MOTION) {
+                if (item.size > 0L) item.size else 4_000_000L
+            } else {
+                when {
+                    (item.deviceProxySize ?: 0L) > 0L -> item.deviceProxySize!!
+                    item.isVideo && (item.videoProxySize ?: 0L) > 0L -> item.videoProxySize!!
+                    (item.proxySize ?: 0L) > 0L -> item.proxySize!!
+                    item.isVideo -> 8_000_000L
+                    else -> 350_000L
+                }
             }
             total += est
         }
@@ -431,21 +475,158 @@ object WipeRecoveryPlanner {
     }
 }
 
+data class RestoreMediaItemOutcome(
+    val mediaStoreUri: String,
+    val savedBytes: Long,
+    val origin: TrackedAssetOrigin,
+    val skippedPendingProxy: Boolean = false
+)
+
 object WipeRecoveryRunner {
 
-    suspend fun run(
-        items: List<ServerPhoto>,
-        alreadyOnPhoneCount: Int,
-        initialCompletedHashes: Set<String> = emptySet(),
+    /**
+     * Unified single-item restore helper implementing the Android Restore Decision Matrix.
+     * Cleans up temporary files in `finally` and propagates `503 HOME_NODE_OFFLINE` (`ApiHttpException`)
+     * so callers pause cleanly without touching MediaStore.
+     */
+    suspend fun restoreMediaItem(
+        item: ServerPhoto,
+        mode: WipeRecoveryPlanner.RestoreMediaMode,
+        restoreMotionWithMotion: Boolean = true,
         maxGeneratingPolls: Int = 6,
         pollDelayMs: (attempt: Int, retryAfterSec: Int) -> Long = { attempt, retrySec ->
             (retrySec + attempt).coerceIn(1, 10) * 1000L
         },
         isCancelled: () -> Boolean = { false },
+        downloadOriginal: (suspend (ServerPhoto) -> File)? = null,
         downloadDeviceProxy: suspend (ServerPhoto) -> DeviceProxyDownloadResult,
         validateFile: (File, Boolean) -> Boolean,
         computeSha256: (File) -> String,
+        saveOriginalToMediaStore: (suspend (ServerPhoto, File) -> String)? = null,
+        saveProxyToMediaStore: suspend (ServerPhoto, File, String) -> String,
+        markRestoredAsOriginal: ((RestoredOriginalRecord) -> Unit)? = null,
+        markRestoredAsGeneratedProxy: (RestoredProxyRecord) -> Unit,
+        onStatus: (String) -> Unit = {}
+    ): RestoreMediaItemOutcome {
+        val route = WipeRecoveryPlanner.decideRestoreRoute(item, mode, restoreMotionWithMotion)
+        val useOriginalPath = (route == WipeRecoveryPlanner.RestoreRouteDecision.FULL_ORIGINAL_MOTION ||
+            route == WipeRecoveryPlanner.RestoreRouteDecision.FULL_ORIGINAL_MEDIA) &&
+            downloadOriginal != null &&
+            saveOriginalToMediaStore != null
+
+        var tempFile: File? = null
+        try {
+            if (useOriginalPath) {
+                val label = if (route == WipeRecoveryPlanner.RestoreRouteDecision.FULL_ORIGINAL_MOTION) {
+                    "Downloading Motion Photo: ${item.originalFilename ?: item.originalName}"
+                } else {
+                    "Downloading original: ${item.originalFilename ?: item.originalName}"
+                }
+                onStatus(label)
+                val origFile = downloadOriginal!!.invoke(item)
+                tempFile = origFile
+                if (isCancelled()) {
+                    return RestoreMediaItemOutcome("", 0L, TrackedAssetOrigin.RESTORED_ORIGINAL)
+                }
+                if (!origFile.exists() || origFile.length() <= 0L) {
+                    throw java.io.IOException("Downloaded original file was empty.")
+                }
+                onStatus("Saving to Gallery: ${item.originalFilename ?: item.originalName}")
+                val savedUri = saveOriginalToMediaStore!!.invoke(item, origFile)
+                if (savedUri.isNotBlank()) {
+                    markRestoredAsOriginal?.invoke(
+                        RestoredOriginalRecord(
+                            serverHash = item.hash,
+                            mediaStoreUri = savedUri,
+                            alreadyBackedUp = true,
+                            isGeneratedProxy = false
+                        )
+                    )
+                }
+                return RestoreMediaItemOutcome(
+                    mediaStoreUri = savedUri,
+                    savedBytes = origFile.length(),
+                    origin = TrackedAssetOrigin.RESTORED_ORIGINAL,
+                    skippedPendingProxy = false
+                )
+            }
+
+            onStatus("Downloading proxy: ${item.originalName}")
+            var downloadedFile: File? = null
+            var downloadedMime = if (item.isVideo) "video/mp4" else "image/jpeg"
+
+            for (attempt in 0 until maxGeneratingPolls) {
+                if (isCancelled()) break
+                when (val res = downloadDeviceProxy(item)) {
+                    is DeviceProxyDownloadResult.Downloaded -> {
+                        downloadedFile = res.file
+                        downloadedMime = res.mimeType
+                    }
+                    is DeviceProxyDownloadResult.Generating -> {
+                        onStatus("Generating proxy for ${item.originalName} (${attempt + 1}/$maxGeneratingPolls)…")
+                        val waitMs = pollDelayMs(attempt, res.retryAfterSeconds)
+                        if (waitMs > 0L) delay(waitMs)
+                    }
+                }
+                if (downloadedFile != null) break
+            }
+
+            if (isCancelled()) {
+                return RestoreMediaItemOutcome("", 0L, TrackedAssetOrigin.GENERATED_PROXY)
+            }
+            val proxyFile = downloadedFile ?: return RestoreMediaItemOutcome(
+                mediaStoreUri = "",
+                savedBytes = 0L,
+                origin = TrackedAssetOrigin.GENERATED_PROXY,
+                skippedPendingProxy = true
+            )
+            tempFile = proxyFile
+
+            if (!validateFile(proxyFile, item.isVideo)) {
+                throw java.io.IOException("Downloaded proxy file header was invalid.")
+            }
+
+            val proxySha = runCatching { computeSha256(proxyFile) }.getOrDefault("")
+            onStatus("Saving to Gallery: ${item.originalName}")
+            val savedUri = saveProxyToMediaStore(item, proxyFile, downloadedMime)
+            if (savedUri.isNotBlank()) {
+                markRestoredAsGeneratedProxy(
+                    RestoredProxyRecord(
+                        serverHash = item.hash,
+                        mediaStoreUri = savedUri,
+                        proxySha256 = proxySha,
+                        isGeneratedProxy = true
+                    )
+                )
+            }
+            return RestoreMediaItemOutcome(
+                mediaStoreUri = savedUri,
+                savedBytes = proxyFile.length(),
+                origin = TrackedAssetOrigin.GENERATED_PROXY,
+                skippedPendingProxy = false
+            )
+        } finally {
+            tempFile?.delete()
+        }
+    }
+
+    suspend fun run(
+        items: List<ServerPhoto>,
+        alreadyOnPhoneCount: Int,
+        initialCompletedHashes: Set<String> = emptySet(),
+        restoreMotionWithMotion: Boolean = true,
+        maxGeneratingPolls: Int = 6,
+        pollDelayMs: (attempt: Int, retryAfterSec: Int) -> Long = { attempt, retrySec ->
+            (retrySec + attempt).coerceIn(1, 10) * 1000L
+        },
+        isCancelled: () -> Boolean = { false },
+        downloadOriginal: (suspend (ServerPhoto) -> File)? = null,
+        downloadDeviceProxy: suspend (ServerPhoto) -> DeviceProxyDownloadResult,
+        validateFile: (File, Boolean) -> Boolean,
+        computeSha256: (File) -> String,
+        saveOriginalToMediaStore: (suspend (ServerPhoto, File) -> String)? = null,
         saveToMediaStore: suspend (ServerPhoto, File, String) -> String,
+        markRestoredAsOriginal: ((RestoredOriginalRecord) -> Unit)? = null,
         markRestoredAsGeneratedProxy: (RestoredProxyRecord) -> Unit,
         onProgress: (WipeRecoveryProgress) -> Unit = {}
     ): WipeRecoverySummary {
@@ -461,85 +642,42 @@ object WipeRecoveryRunner {
             val normHash = item.hash.trim().lowercase(Locale.US)
             if (completed.contains(normHash)) continue
 
-            onProgress(
-                WipeRecoveryProgress(
-                    processed = processed,
-                    total = total,
-                    phase = "Downloading proxy: ${item.originalName}",
-                    restoredCount = restored,
-                    skippedPendingCount = skippedPending,
-                    failedCount = failed
-                )
-            )
-
-            var tempFile: File? = null
             try {
-                var downloadedFile: File? = null
-                var downloadedMime = if (item.isVideo) "video/mp4" else "image/jpeg"
-
-                for (attempt in 0 until maxGeneratingPolls) {
-                    if (isCancelled()) break
-                    when (val res = downloadDeviceProxy(item)) {
-                        is DeviceProxyDownloadResult.Downloaded -> {
-                            downloadedFile = res.file
-                            downloadedMime = res.mimeType
-                        }
-                        is DeviceProxyDownloadResult.Generating -> {
-                            onProgress(
-                                WipeRecoveryProgress(
-                                    processed = processed,
-                                    total = total,
-                                    phase = "Generating proxy for ${item.originalName} (${attempt + 1}/$maxGeneratingPolls)…",
-                                    restoredCount = restored,
-                                    skippedPendingCount = skippedPending,
-                                    failedCount = failed
-                                )
+                val outcome = restoreMediaItem(
+                    item = item,
+                    mode = WipeRecoveryPlanner.RestoreMediaMode.BULK_PROXY,
+                    restoreMotionWithMotion = restoreMotionWithMotion,
+                    maxGeneratingPolls = maxGeneratingPolls,
+                    pollDelayMs = pollDelayMs,
+                    isCancelled = isCancelled,
+                    downloadOriginal = downloadOriginal,
+                    downloadDeviceProxy = downloadDeviceProxy,
+                    validateFile = validateFile,
+                    computeSha256 = computeSha256,
+                    saveOriginalToMediaStore = saveOriginalToMediaStore,
+                    saveProxyToMediaStore = saveToMediaStore,
+                    markRestoredAsOriginal = markRestoredAsOriginal,
+                    markRestoredAsGeneratedProxy = markRestoredAsGeneratedProxy,
+                    onStatus = { phase ->
+                        onProgress(
+                            WipeRecoveryProgress(
+                                processed = processed,
+                                total = total,
+                                phase = phase,
+                                restoredCount = restored,
+                                skippedPendingCount = skippedPending,
+                                failedCount = failed
                             )
-                            val waitMs = pollDelayMs(attempt, res.retryAfterSeconds)
-                            if (waitMs > 0L) delay(waitMs)
-                        }
+                        )
                     }
-                    if (downloadedFile != null) break
-                }
-
+                )
                 if (isCancelled()) break
 
-                if (downloadedFile == null) {
+                if (outcome.skippedPendingProxy) {
                     skippedPending += 1
                     processed += 1
                     completed.add(normHash)
                     continue
-                }
-                tempFile = downloadedFile
-
-                if (!validateFile(downloadedFile, item.isVideo)) {
-                    failed += 1
-                    processed += 1
-                    continue
-                }
-
-                val proxySha = runCatching { computeSha256(downloadedFile) }.getOrDefault("")
-                onProgress(
-                    WipeRecoveryProgress(
-                        processed = processed,
-                        total = total,
-                        phase = "Saving to Gallery: ${item.originalName}",
-                        restoredCount = restored,
-                        skippedPendingCount = skippedPending,
-                        failedCount = failed
-                    )
-                )
-
-                val savedUri = saveToMediaStore(item, downloadedFile, downloadedMime)
-                if (savedUri.isNotBlank()) {
-                    markRestoredAsGeneratedProxy(
-                        RestoredProxyRecord(
-                            serverHash = item.hash,
-                            mediaStoreUri = savedUri,
-                            proxySha256 = proxySha,
-                            isGeneratedProxy = true
-                        )
-                    )
                 }
 
                 restored += 1
@@ -564,8 +702,6 @@ object WipeRecoveryRunner {
             } catch (_: Exception) {
                 failed += 1
                 processed += 1
-            } finally {
-                tempFile?.delete()
             }
         }
 
@@ -573,7 +709,7 @@ object WipeRecoveryRunner {
             WipeRecoveryProgress(
                 processed = processed,
                 total = total,
-                phase = "Finished restoring missing proxies.",
+                phase = "Finished restoring missing items.",
                 restoredCount = restored,
                 skippedPendingCount = skippedPending,
                 failedCount = failed

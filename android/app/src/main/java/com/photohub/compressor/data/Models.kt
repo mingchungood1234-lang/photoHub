@@ -227,8 +227,11 @@ data class ServerPhoto(
     val hasDeviceProxy: Boolean? = null,
     val deviceProxySize: Long? = null,
     val deviceProxyMime: String? = null,
+    val mediaType: String? = null,
+    val originalFilename: String? = null,
     val isLivePhoto: Boolean? = null,
     val pairedVideoHash: String? = null,
+    val pairedVideoSize: Long? = null,
     val isMotionPhoto: Boolean? = null,
     val motionPhotoFormat: String? = null
 ) {
@@ -289,8 +292,11 @@ data class ServerPhoto(
         if (hasDeviceProxy != null) put("hasDeviceProxy", hasDeviceProxy)
         if (deviceProxySize != null) put("deviceProxySize", deviceProxySize)
         if (deviceProxyMime != null) put("deviceProxyMime", deviceProxyMime)
+        if (mediaType != null) put("mediaType", mediaType)
+        if (originalFilename != null) put("originalFilename", originalFilename)
         if (isLivePhoto != null) put("isLivePhoto", isLivePhoto)
         if (pairedVideoHash != null) put("pairedVideoHash", pairedVideoHash)
+        if (pairedVideoSize != null) put("pairedVideoSize", pairedVideoSize)
         if (isMotionPhoto != null) put("isMotionPhoto", isMotionPhoto)
         if (motionPhotoFormat != null) put("motionPhotoFormat", motionPhotoFormat)
     }
@@ -324,8 +330,11 @@ data class ServerPhoto(
             hasDeviceProxy = if (obj.has("hasDeviceProxy") && !obj.isNull("hasDeviceProxy")) obj.optBoolean("hasDeviceProxy") else null,
             deviceProxySize = if (obj.has("deviceProxySize") && !obj.isNull("deviceProxySize")) obj.optLong("deviceProxySize") else null,
             deviceProxyMime = obj.optString("deviceProxyMime", "").takeIf { it.isNotBlank() && !obj.isNull("deviceProxyMime") },
+            mediaType = obj.optString("mediaType", "").takeIf { it.isNotBlank() && !obj.isNull("mediaType") },
+            originalFilename = obj.optString("originalFilename", "").takeIf { it.isNotBlank() && !obj.isNull("originalFilename") },
             isLivePhoto = if (obj.has("isLivePhoto") && !obj.isNull("isLivePhoto")) obj.optBoolean("isLivePhoto") else null,
             pairedVideoHash = obj.optString("pairedVideoHash", "").takeIf { it.isNotBlank() && !obj.isNull("pairedVideoHash") },
+            pairedVideoSize = if (obj.has("pairedVideoSize") && !obj.isNull("pairedVideoSize")) obj.optLong("pairedVideoSize") else null,
             isMotionPhoto = if (obj.has("isMotionPhoto") && !obj.isNull("isMotionPhoto")) obj.optBoolean("isMotionPhoto") else null,
             motionPhotoFormat = obj.optString("motionPhotoFormat", "").takeIf { it.isNotBlank() && !obj.isNull("motionPhotoFormat") }
         )

@@ -10,6 +10,7 @@ enum PhotoLibraryError: LocalizedError {
     case permissionDenied
     case noOriginalResourceFound
     case proxyReplacementFailed(String)
+    case livePhotoPairedVideoMissing(String)
 
     var errorDescription: String? {
         switch self {
@@ -19,8 +20,24 @@ enum PhotoLibraryError: LocalizedError {
             return "Could not locate original photo resource."
         case .proxyReplacementFailed(let msg):
             return msg
+        case .livePhotoPairedVideoMissing(let msg):
+            return msg
         }
     }
+}
+
+enum RestoreMediaMode: Sendable {
+    case original
+    case bulkProxy(restoreLiveAsLive: Bool = true)
+}
+
+struct RestoreMediaOutcome: Sendable {
+    let localIdentifier: String
+    let savedBytes: Int64
+    let restoredAsLivePhoto: Bool
+    let restoredAsProxy: Bool
+    let updatedPhoto: ServerPhoto?
+    let skippedPendingProxy: Bool
 }
 
 struct ExportedMaster {
@@ -1798,6 +1815,230 @@ final class PhotoLibraryService {
     /// Downloads the master original for `photo`, saves it into Apple Photos (optionally throttled
     /// via `photoWriteSemaphore` or ordered chronologically via `commitGate` for batch jobs),
     /// marks it restored locally, and protects it on the server.
+    /// Unified default restore entry point implementing the iOS Restore Decision Matrix:
+    /// - Standalone video -> restores video file (proxy in `.bulkProxy`, original in `.original`)
+    /// - Live Photo (`isLivePhoto && pairedVideoHash != nil`) -> restores full native Live Photo by default
+    ///   (both in `.original` and `.bulkProxy(restoreLiveAsLive: true)`), tagging `.restoredOriginal`
+    ///   and refusing to silently downgrade on transient errors or `503 HOME_NODE_OFFLINE`.
+    ///   If the server confirms the paired `.mov` is permanently missing (`404`), throws
+    ///   `PhotoLibraryError.livePhotoPairedVideoMissing` so callers can offer an explicit "Save Still Only".
+    /// - Static / non-Live photo (including Android Motion Photos viewed on iOS) -> restores static proxy
+    ///   in `.bulkProxy` (`origin: .generatedProxy`) or full original still in `.original` (`origin: .restoredOriginal`).
+    static func restoreMediaItem(
+        photo: ServerPhoto,
+        client: PhotoHubAPIClient,
+        mode: RestoreMediaMode = .original,
+        forceStillOnly: Bool = false,
+        skipServerProtect: Bool = false,
+        onStatus: (@Sendable (String) -> Void)? = nil,
+        onProgress: (@Sendable (Int64, Int64?) -> Void)? = nil
+    ) async throws -> RestoreMediaOutcome {
+        let shouldRestoreLive: Bool = {
+            guard !forceStillOnly, !photo.isVideo, photo.isLivePhotoAsset else { return false }
+            switch mode {
+            case .original:
+                return true
+            case .bulkProxy(let restoreLiveAsLive):
+                return restoreLiveAsLive
+            }
+        }()
+
+        // 1. Live Photo default restore path (still + paired .mov combined via PHAssetCreationRequest)
+        if shouldRestoreLive, let pairedVideoHash = photo.pairedVideoHash, !pairedVideoHash.isEmpty {
+            let effectiveName = photo.originalFilename ?? photo.originalName
+            var photoURL: URL?
+            var videoURL: URL?
+            defer {
+                if let p = photoURL { cleanupTempShareURL(p) }
+                if let v = videoURL { cleanupTempShareURL(v) }
+            }
+
+            onStatus?("Downloading Live Photo still: \(effectiveName)")
+            let downloadedPhoto = try await client.downloadMasterToTempFile(
+                hash: photo.hash,
+                preferredFilename: effectiveName,
+                expectedSizeBytes: photo.size > 0 ? photo.size : nil,
+                isVideo: false,
+                onProgress: onProgress
+            )
+            photoURL = downloadedPhoto
+
+            onStatus?("Downloading Live Photo motion clip: \(effectiveName)")
+            let baseName = (effectiveName as NSString).deletingPathExtension
+            let videoName = "\(baseName.isEmpty ? "LIVE" : baseName).MOV"
+            let downloadedVideo: URL
+            do {
+                downloadedVideo = try await client.downloadMasterToTempFile(
+                    hash: pairedVideoHash,
+                    preferredFilename: videoName,
+                    expectedSizeBytes: photo.pairedVideoSize,
+                    isVideo: true
+                )
+            } catch let apiErr as APIClientError {
+                if case .httpError(404, _) = apiErr {
+                    throw PhotoLibraryError.livePhotoPairedVideoMissing(
+                        "The paired Live Photo motion video (.MOV) was not found on the server (404)."
+                    )
+                }
+                throw apiErr
+            }
+            videoURL = downloadedVideo
+
+            onStatus?("Saving Live Photo to Apple Photos: \(effectiveName)")
+            await MainActor.run { BackgroundBackupManager.shared.beginRestorePause() }
+            let createdId: String
+            do {
+                createdId = try await saveRestoredLivePhotoToPhotosAsync(
+                    photoURL: downloadedPhoto,
+                    photoFilename: effectiveName,
+                    pairedVideoURL: downloadedVideo,
+                    videoFilename: videoName,
+                    creationDate: photo.parsedCreationDate,
+                    gpsLat: photo.gpsLat,
+                    gpsLng: photo.gpsLng,
+                    masterHash: photo.hash,
+                    pairedVideoHash: pairedVideoHash
+                )
+                await MainActor.run { BackgroundBackupManager.shared.endRestorePause() }
+            } catch {
+                await MainActor.run { BackgroundBackupManager.shared.endRestorePause() }
+                throw error
+            }
+
+            if !createdId.isEmpty {
+                LocalProxyTracker.shared.markRestoredOriginal(
+                    assetId: createdId,
+                    masterHash: photo.hash,
+                    pairedVideoHash: pairedVideoHash
+                )
+            }
+            let updated: ServerPhoto?
+            if skipServerProtect {
+                updated = nil
+            } else {
+                updated = try? await client.setOriginalProtected(masterHash: photo.hash, protected: true)
+                if updated == nil {
+                    LocalProxyTracker.shared.markPendingProtectionSync(masterHashes: [photo.hash])
+                }
+            }
+            let stillBytes = Int64((try? FileManager.default.attributesOfItem(atPath: downloadedPhoto.path)[.size] as? NSNumber)?.int64Value ?? 0)
+            let movBytes = Int64((try? FileManager.default.attributesOfItem(atPath: downloadedVideo.path)[.size] as? NSNumber)?.int64Value ?? 0)
+            return RestoreMediaOutcome(
+                localIdentifier: createdId,
+                savedBytes: max(0, stillBytes + movBytes),
+                restoredAsLivePhoto: true,
+                restoredAsProxy: false,
+                updatedPhoto: updated,
+                skippedPendingProxy: false
+            )
+        }
+
+        // 2. Bulk proxy restore path for static photos & standalone videos (when mode == .bulkProxy)
+        if case .bulkProxy = mode {
+            let effectiveName = photo.originalFilename ?? photo.originalName
+            onStatus?("Downloading proxy: \(effectiveName)")
+            var tempFileURL: URL?
+            defer {
+                if let tmp = tempFileURL {
+                    try? FileManager.default.removeItem(at: tmp)
+                }
+            }
+
+            var downloadedURL: URL?
+            for attempt in 0..<6 {
+                if Task.isCancelled { throw CancellationError() }
+                let result = try await client.downloadDeviceProxy(hash: photo.hash, generate: true)
+                switch result {
+                case .downloaded(let fileURL, _):
+                    downloadedURL = fileURL
+                case .generating(let retrySec):
+                    onStatus?("Generating server proxy for \(effectiveName) (retry \(attempt + 1)/6)…")
+                    let backoffNs = UInt64(max(1, min(10, retrySec + attempt))) * 1_000_000_000
+                    try? await Task.sleep(nanoseconds: backoffNs)
+                }
+                if downloadedURL != nil { break }
+            }
+
+            guard let fileURL = downloadedURL else {
+                return RestoreMediaOutcome(
+                    localIdentifier: "",
+                    savedBytes: 0,
+                    restoredAsLivePhoto: false,
+                    restoredAsProxy: false,
+                    updatedPhoto: nil,
+                    skippedPendingProxy: true
+                )
+            }
+            tempFileURL = fileURL
+
+            let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
+            let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+            guard fileSize > 0, isValidMediaFileHeader(url: fileURL, isVideo: photo.isVideo) else {
+                throw PhotoLibraryError.proxyReplacementFailed("Downloaded proxy file was empty or invalid.")
+            }
+
+            let proxySha = (try? ProxyGenerator.computeFileSHA256(url: fileURL)) ?? ""
+            onStatus?("Saving to Apple Photos: \(effectiveName)")
+
+            let prefixTag = ProxyGenerator.proxyPrefixTag(forMasterHash: photo.hash)
+            let baseName = (effectiveName as NSString).deletingPathExtension
+            let safeBase = baseName.isEmpty ? "MEDIA" : baseName
+            let ext = fileURL.pathExtension.isEmpty ? (photo.isVideo ? "mp4" : "jpg") : fileURL.pathExtension
+            let proxyFilename = prefixTag.isEmpty
+                ? "\(safeBase).\(ext)"
+                : "\(ProxyGenerator.proxyFilenamePrefix)\(prefixTag)_\(safeBase).\(ext)"
+
+            let newAssetId = try await saveRestoredDeviceProxyToPhotosAsync(
+                isVideo: photo.isVideo,
+                originalFilename: proxyFilename,
+                creationDate: photo.parsedCreationDate,
+                gpsLat: photo.gpsLat,
+                gpsLng: photo.gpsLng,
+                fileURL: fileURL,
+                masterHash: photo.hash,
+                proxySha256: proxySha,
+                masterSizeBytes: photo.size,
+                localProxySizeBytes: fileSize,
+                originalNameForTracker: effectiveName
+            )
+            if !newAssetId.isEmpty {
+                LocalProxyTracker.shared.markAsProxy(
+                    assetId: newAssetId,
+                    proxySha256: proxySha,
+                    masterHash: photo.hash,
+                    originalName: effectiveName,
+                    masterSizeBytes: photo.size,
+                    localProxySizeBytes: fileSize
+                )
+            }
+            return RestoreMediaOutcome(
+                localIdentifier: newAssetId,
+                savedBytes: fileSize,
+                restoredAsLivePhoto: false,
+                restoredAsProxy: true,
+                updatedPhoto: nil,
+                skippedPendingProxy: false
+            )
+        }
+
+        // 3. Original restore path for static photos, standalone videos, or explicit still-only fallback
+        let (updated, savedBytes) = try await restoreMasterToPhotos(
+            photo: photo,
+            client: client,
+            skipServerProtect: skipServerProtect,
+            allowLivePhotoRestore: false,
+            onProgress: onProgress
+        )
+        return RestoreMediaOutcome(
+            localIdentifier: LocalProxyTracker.shared.allTrackedLocalAssetIdsByMaster()[photo.hash.lowercased()]?.last ?? "",
+            savedBytes: savedBytes,
+            restoredAsLivePhoto: false,
+            restoredAsProxy: false,
+            updatedPhoto: updated,
+            skippedPendingProxy: false
+        )
+    }
+
     static func restoreMasterToPhotos(
         photo: ServerPhoto,
         client: PhotoHubAPIClient,
@@ -1806,8 +2047,23 @@ final class PhotoLibraryService {
         commitIndex: Int? = nil,
         precomputedOriginalMap: [String: String]? = nil,
         skipServerProtect: Bool = false,
+        allowLivePhotoRestore: Bool = true,
         onProgress: (@Sendable (Int64, Int64?) -> Void)? = nil
     ) async throws -> (updatedPhoto: ServerPhoto?, savedBytes: Int64) {
+        if allowLivePhotoRestore && !photo.isVideo && photo.isLivePhotoAsset {
+            let outcome = try await restoreMediaItem(
+                photo: photo,
+                client: client,
+                mode: .original,
+                forceStillOnly: false,
+                skipServerProtect: skipServerProtect,
+                onProgress: onProgress
+            )
+            if let commitGate, let commitIndex {
+                await commitGate.completeTurn(commitIndex)
+            }
+            return (outcome.updatedPhoto, outcome.savedBytes)
+        }
         func releaseCommitTurnIfNeeded() async {
             if let commitGate, let commitIndex {
                 await commitGate.completeTurn(commitIndex)

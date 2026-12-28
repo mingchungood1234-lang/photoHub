@@ -11889,8 +11889,13 @@ test('97. End-to-end Live Photo pairing/healing, strict Motion Photo verificatio
   assert.equal(listBody.photos.length, 3);
   const revItem = listBody.photos.find((p) => p.hash === revStillSha);
   const mpItem = listBody.photos.find((p) => p.hash === mpSha);
+  assert.equal(revItem.mediaType, 'photo');
   assert.equal(revItem.isLivePhoto, true);
   assert.equal(revItem.pairedVideoHash, revMovSha);
+  assert.equal(revItem.pairedVideoSize, revMovBytes.length);
+  assert.equal(revItem.hasDeviceProxy, false);
+  assert.equal(revItem.deviceProxySize, null);
+  assert.equal(mpItem.mediaType, 'photo');
   assert.equal(mpItem.isMotionPhoto, true);
   assert.equal(mpItem.motionPhotoFormat, 'samsung_sef');
   assert.equal(mpItem.originalFilename, 'PXL_20261205_123456.MP.jpg');

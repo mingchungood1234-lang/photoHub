@@ -114,18 +114,21 @@ struct ServerPhoto: Codable, Identifiable, Hashable, Sendable {
     var hasDeviceProxy: Bool? = nil
     var deviceProxySize: Int64? = nil
     var deviceProxyMime: String? = nil
+    var mediaType: String? = nil
+    var originalFilename: String? = nil
     var isLivePhoto: Bool? = nil
     var pairedVideoHash: String? = nil
+    var pairedVideoSize: Int64? = nil
     var isMotionPhoto: Bool? = nil
     var motionPhotoFormat: String? = nil
 
     private enum CodingKeys: String, CodingKey {
-        case hash, originalName, size, photoDate, takenAt, uploadedAt, savedPath
+        case hash, originalName, originalFilename, mediaType, size, photoDate, takenAt, uploadedAt, savedPath
         case hasProxy, hasPreview, proxyHash, proxySize, hasVideoProxy, videoProxySize
         case keepOriginalOnDevice, isFavorite, deletedAt, daysRemaining
         case cameraModel, gpsLat, gpsLng, locationLabel, albumIds
         case hasOriginal, isProxiedOnDevice, createdAt
-        case hasDeviceProxy, deviceProxySize, deviceProxyMime, isLivePhoto, pairedVideoHash
+        case hasDeviceProxy, deviceProxySize, deviceProxyMime, isLivePhoto, pairedVideoHash, pairedVideoSize
         case isMotionPhoto, motionPhotoFormat
     }
 
@@ -158,8 +161,11 @@ struct ServerPhoto: Codable, Identifiable, Hashable, Sendable {
         hasDeviceProxy: Bool? = nil,
         deviceProxySize: Int64? = nil,
         deviceProxyMime: String? = nil,
+        mediaType: String? = nil,
+        originalFilename: String? = nil,
         isLivePhoto: Bool? = nil,
         pairedVideoHash: String? = nil,
+        pairedVideoSize: Int64? = nil,
         isMotionPhoto: Bool? = nil,
         motionPhotoFormat: String? = nil
     ) {
@@ -191,8 +197,11 @@ struct ServerPhoto: Codable, Identifiable, Hashable, Sendable {
         self.hasDeviceProxy = hasDeviceProxy
         self.deviceProxySize = deviceProxySize
         self.deviceProxyMime = deviceProxyMime
+        self.mediaType = mediaType
+        self.originalFilename = originalFilename
         self.isLivePhoto = isLivePhoto
         self.pairedVideoHash = pairedVideoHash
+        self.pairedVideoSize = pairedVideoSize
         self.isMotionPhoto = isMotionPhoto
         self.motionPhotoFormat = motionPhotoFormat
     }
@@ -239,8 +248,11 @@ struct ServerPhoto: Codable, Identifiable, Hashable, Sendable {
         self.hasDeviceProxy = try? c.decodeIfPresent(Bool.self, forKey: .hasDeviceProxy)
         self.deviceProxySize = try? c.decodeIfPresent(Int64.self, forKey: .deviceProxySize)
         self.deviceProxyMime = try? c.decodeIfPresent(String.self, forKey: .deviceProxyMime)
+        self.mediaType = try? c.decodeIfPresent(String.self, forKey: .mediaType)
+        self.originalFilename = try? c.decodeIfPresent(String.self, forKey: .originalFilename)
         self.isLivePhoto = try? c.decodeIfPresent(Bool.self, forKey: .isLivePhoto)
         self.pairedVideoHash = try? c.decodeIfPresent(String.self, forKey: .pairedVideoHash)
+        self.pairedVideoSize = try? c.decodeIfPresent(Int64.self, forKey: .pairedVideoSize)
         self.isMotionPhoto = try? c.decodeIfPresent(Bool.self, forKey: .isMotionPhoto)
         self.motionPhotoFormat = try? c.decodeIfPresent(String.self, forKey: .motionPhotoFormat)
     }
@@ -2307,7 +2319,7 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         allowParallelRanges: Bool = true,
         onProgress: (@Sendable (Int64, Int64?) -> Void)? = nil
     ) async throws -> URL {
-        let path = "/api/photo/\(hash)"
+        let path = "/api/photo/\(hash)?download=1"
         let inferredFallback = isVideo
             ? "video_\(String(hash.prefix(8))).mp4"
             : "photo_\(String(hash.prefix(8))).jpg"

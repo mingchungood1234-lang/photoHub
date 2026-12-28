@@ -665,31 +665,7 @@ fun ServerPhotoDetailDialog(
                                     }
                                 }
 
-                                if (photo.isMotionPhotoAsset) {
-                                    Surface(
-                                        onClick = onRestoreOriginal,
-                                        enabled = !detail.isBusy,
-                                        shape = CircleShape,
-                                        color = PhotoHubOrange.copy(alpha = 0.16f),
-                                        border = BorderStroke(1.dp, PhotoHubOrange.copy(alpha = 0.45f)),
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(vertical = 10.dp),
-                                            horizontalArrangement = Arrangement.Center,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Icon(Icons.Rounded.MotionPhotosOn, null, tint = PhotoHubOrange, modifier = Modifier.size(17.dp))
-                                            Spacer(modifier = Modifier.width(6.dp))
-                                            Text(
-                                                "Restore Full Motion Original",
-                                                style = MaterialTheme.typography.labelLarge,
-                                                fontWeight = FontWeight.Bold,
-                                                color = PhotoHubOrange
-                                            )
-                                        }
-                                    }
-                                } else if (photo.isLivePhotoAsset) {
+                                if (photo.isLivePhotoAsset) {
                                     var savingClip by remember(photo.hash) { mutableStateOf(false) }
                                     var clipMessage by remember(photo.hash) { mutableStateOf<String?>(null) }
                                     val clipScope = rememberCoroutineScope()
@@ -865,27 +841,33 @@ fun ServerPhotoDetailDialog(
                                         onClick = onRestoreOriginal,
                                         enabled = !detail.isBusy,
                                         shape = CircleShape,
-                                        color = Color.White.copy(alpha = if (!detail.isBusy) 0.10f else 0.05f),
-                                        border = BorderStroke(1.dp, LightboxBorder),
+                                        color = if (photo.isMotionPhotoAsset) PhotoHubOrange.copy(alpha = if (!detail.isBusy) 0.16f else 0.08f) else Color.White.copy(alpha = if (!detail.isBusy) 0.10f else 0.05f),
+                                        border = BorderStroke(1.dp, if (photo.isMotionPhotoAsset) PhotoHubOrange.copy(alpha = 0.45f) else LightboxBorder),
                                         modifier = Modifier.weight(1f)
                                     ) {
                                         Row(
-                                            modifier = Modifier.padding(vertical = 10.dp),
+                                            modifier = Modifier.padding(vertical = 10.dp, horizontal = 6.dp),
                                             horizontalArrangement = Arrangement.Center,
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             Icon(
-                                                Icons.Rounded.ArrowCircleDown,
+                                                if (photo.isMotionPhotoAsset) Icons.Rounded.MotionPhotosOn else Icons.Rounded.ArrowCircleDown,
                                                 null,
-                                                tint = LightboxInk.copy(alpha = if (!detail.isBusy) 1f else 0.45f),
+                                                tint = (if (photo.isMotionPhotoAsset) PhotoHubOrange else LightboxInk).copy(alpha = if (!detail.isBusy) 1f else 0.45f),
                                                 modifier = Modifier.size(16.dp)
                                             )
                                             Spacer(modifier = Modifier.width(5.dp))
                                             Text(
-                                                "Restore",
+                                                when {
+                                                    photo.isMotionPhotoAsset -> "Restore Motion Photo"
+                                                    photo.isVideo -> "Restore Video"
+                                                    else -> "Restore Photo"
+                                                },
                                                 style = MaterialTheme.typography.labelMedium,
                                                 fontWeight = FontWeight.Bold,
-                                                color = LightboxInk.copy(alpha = if (!detail.isBusy) 1f else 0.45f)
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                color = (if (photo.isMotionPhotoAsset) PhotoHubOrange else LightboxInk).copy(alpha = if (!detail.isBusy) 1f else 0.45f)
                                             )
                                         }
                                     }

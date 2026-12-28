@@ -663,7 +663,7 @@ struct ServerGalleryView: View {
                             Button {
                                 showRestoreMissingProxiesSheet = true
                             } label: {
-                                Label("Restore Missing as Proxies", systemImage: "icloud.and.arrow.down")
+                                Label("Restore Missing", systemImage: "icloud.and.arrow.down")
                             }
                             .disabled(isBatchRestoring || isBatchProxying || isBatchDeleting)
 
@@ -820,7 +820,7 @@ struct ServerGalleryView: View {
                     settings: settings,
                     onFinished: { restoredCount in
                         if restoredCount > 0 {
-                            deleteBannerMessage = "Restored \(restoredCount) missing item(s) as lightweight proxies."
+                            deleteBannerMessage = "Restored \(restoredCount) missing item(s) to Apple Photos."
                             nativeAssetGeneration &+= 1
                         }
                     }
@@ -3085,6 +3085,8 @@ private struct ServerPhotoDetailView: View {
     @State private var saveMessage: String?
     @State private var shareSheetItem: ShareSheetItem?
     @State private var showDeleteConfirm: Bool = false
+    @State private var showLivePairedMissingAlert: Bool = false
+    @State private var livePairedMissingMessage: String = ""
     @State private var prefetchTask: Task<Void, Never>? = nil
 
     private var currentPhoto: ServerPhoto {
@@ -3487,24 +3489,7 @@ private struct ServerPhotoDetailView: View {
                                     .background(PhotoHubPalette.mint.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 }
 
-                                if currentPhoto.isLivePhotoAsset {
-                                    Button {
-                                        Task { await restoreFullLivePhotoToPhotos() }
-                                    } label: {
-                                        HStack(spacing: 6) {
-                                            Image(systemName: "livephoto")
-                                            Text("Restore Full Live Original")
-                                        }
-                                        .font(.caption.weight(.bold))
-                                        .foregroundColor(PhotoHubPalette.orange)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 10)
-                                        .background(PhotoHubPalette.orange.opacity(0.14), in: Capsule())
-                                        .overlay(Capsule().stroke(PhotoHubPalette.orange.opacity(0.38), lineWidth: 1))
-                                    }
-                                    .buttonStyle(.plain)
-                                    .disabled(isBusy)
-                                } else if currentPhoto.isMotionPhotoAsset {
+                                if currentPhoto.isMotionPhotoAsset {
                                     HStack(spacing: 6) {
                                         Image(systemName: "info.circle")
                                             .font(.caption)
@@ -3598,19 +3583,33 @@ private struct ServerPhotoDetailView: View {
                                     .disabled(isBusy)
 
                                     Button {
-                                        Task { await restoreFullMasterToPhotos() }
+                                        Task { await restoreCurrentMediaItem(forceStillOnly: false) }
                                     } label: {
                                         HStack(spacing: 4) {
-                                            Image(systemName: "arrow.down.circle")
+                                            Image(systemName: currentPhoto.isLivePhotoAsset ? "livephoto" : "arrow.down.circle")
                                                 .font(.caption.weight(.bold))
-                                            Text("Restore")
-                                                .font(.caption.weight(.bold))
+                                            Text(
+                                                currentPhoto.isLivePhotoAsset
+                                                    ? "Restore Live Photo"
+                                                    : (currentPhoto.isVideo ? "Restore Video" : "Restore Photo")
+                                            )
+                                            .font(.caption.weight(.bold))
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.8)
                                         }
-                                        .foregroundColor(lightboxInk)
+                                        .foregroundColor(currentPhoto.isLivePhotoAsset ? PhotoHubPalette.orange : lightboxInk)
                                         .frame(maxWidth: .infinity)
                                         .padding(.vertical, 10)
-                                        .background(Color.white.opacity(0.10), in: Capsule())
-                                        .overlay(Capsule().stroke(lightboxBorder, lineWidth: 1))
+                                        .background(
+                                            currentPhoto.isLivePhotoAsset ? PhotoHubPalette.orange.opacity(0.16) : Color.white.opacity(0.10),
+                                            in: Capsule()
+                                        )
+                                        .overlay(
+                                            Capsule().stroke(
+                                                currentPhoto.isLivePhotoAsset ? PhotoHubPalette.orange.opacity(0.45) : lightboxBorder,
+                                                lineWidth: 1
+                                            )
+                                        )
                                     }
                                     .buttonStyle(.plain)
                                     .opacity(isBusy ? 0.45 : 1.0)
@@ -3673,6 +3672,18 @@ private struct ServerPhotoDetailView: View {
                 scheduleTempShareCleanup(item.fileURLs)
                 shareSheetItem = nil
             }
+        }
+        .alert("Live Photo Clip Missing", isPresented: $showLivePairedMissingAlert) {
+            Button("Save Still Only") {
+                Task { await restoreCurrentMediaItem(forceStillOnly: true) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(
+                livePairedMissingMessage.isEmpty
+                    ? "The paired .MOV video was not found on the server (404). Save the still photo only?"
+                    : "\(livePairedMissingMessage)\n\nWould you like to save the still photo only?"
+            )
         }
         .sheet(isPresented: $showInfoSheet) {
             PhotoInfoDetailSheet(
@@ -4064,13 +4075,11 @@ private struct ServerPhotoDetailView: View {
         }
     }
 
-    private func restoreFullLivePhotoToPhotos() async {
-        guard let pairedVideoHash = currentPhoto.pairedVideoHash, !pairedVideoHash.isEmpty else {
-            await restoreFullMasterToPhotos()
-            return
-        }
+    private func restoreCurrentMediaItem(forceStillOnly: Bool = false) async {
         isBusy = true
-        busyLabel = "Downloading full Live Photo still..."
+        busyLabel = (currentPhoto.isLivePhotoAsset && !forceStillOnly)
+            ? "Restoring Live Photo..."
+            : "Downloading full-resolution original..."
         saveMessage = nil
         defer {
             isBusy = false
@@ -4079,127 +4088,20 @@ private struct ServerPhotoDetailView: View {
 
         let authorized = await PhotoLibraryService.requestWriteAuthorizationAsync()
         guard authorized else {
-            saveMessage = "Photos permission is required to restore Live Photos."
-            return
-        }
-
-        var photoURL: URL?
-        var videoURL: URL?
-        defer {
-            if let p = photoURL { cleanupTempShareURL(p) }
-            if let v = videoURL { cleanupTempShareURL(v) }
-        }
-
-        do {
-            let client = PhotoHubAPIClient(settings: settings)
-            let downloadedPhoto = try await client.downloadMasterToTempFile(
-                hash: currentPhoto.hash,
-                preferredFilename: currentPhoto.originalName,
-                expectedSizeBytes: currentPhoto.size,
-                isVideo: false
-            )
-            photoURL = downloadedPhoto
-
-            busyLabel = "Downloading Live Photo motion clip..."
-            let baseName = (currentPhoto.originalName as NSString).deletingPathExtension
-            let videoName = "\(baseName.isEmpty ? "LIVE" : baseName).MOV"
-            let downloadedVideo = try await client.downloadMasterToTempFile(
-                hash: pairedVideoHash,
-                preferredFilename: videoName,
-                expectedSizeBytes: nil,
-                isVideo: true
-            )
-            videoURL = downloadedVideo
-
-            busyLabel = "Saving Live Photo to Apple Photos..."
-            await MainActor.run { BackgroundBackupManager.shared.beginRestorePause() }
-            let newId: String
-            do {
-                newId = try await PhotoLibraryService.saveRestoredLivePhotoToPhotosAsync(
-                    photoURL: downloadedPhoto,
-                    photoFilename: currentPhoto.originalName,
-                    pairedVideoURL: downloadedVideo,
-                    videoFilename: videoName,
-                    creationDate: currentPhoto.parsedCreationDate,
-                    gpsLat: currentPhoto.gpsLat,
-                    gpsLng: currentPhoto.gpsLng,
-                    masterHash: currentPhoto.hash,
-                    pairedVideoHash: pairedVideoHash
-                )
-                await MainActor.run { BackgroundBackupManager.shared.endRestorePause() }
-            } catch {
-                await MainActor.run { BackgroundBackupManager.shared.endRestorePause() }
-                throw error
-            }
-            if !newId.isEmpty {
-                LocalProxyTracker.shared.markRestoredOriginal(
-                    assetId: newId,
-                    masterHash: currentPhoto.hash,
-                    pairedVideoHash: pairedVideoHash
-                )
-            }
-            _ = try? await client.setOriginalProtected(masterHash: currentPhoto.hash, protected: true)
-            let updated = ServerPhoto(
-                hash: currentPhoto.hash,
-                originalName: currentPhoto.originalName,
-                size: currentPhoto.size,
-                photoDate: currentPhoto.photoDate,
-                takenAt: currentPhoto.takenAt,
-                uploadedAt: currentPhoto.uploadedAt,
-                savedPath: currentPhoto.savedPath,
-                hasProxy: currentPhoto.hasProxy,
-                hasPreview: currentPhoto.hasPreview,
-                proxyHash: currentPhoto.proxyHash,
-                proxySize: currentPhoto.proxySize,
-                hasVideoProxy: currentPhoto.hasVideoProxy,
-                videoProxySize: currentPhoto.videoProxySize,
-                keepOriginalOnDevice: true,
-                isFavorite: currentPhoto.isFavorite,
-                deletedAt: currentPhoto.deletedAt,
-                daysRemaining: currentPhoto.daysRemaining,
-                cameraModel: currentPhoto.cameraModel,
-                gpsLat: currentPhoto.gpsLat,
-                gpsLng: currentPhoto.gpsLng,
-                locationLabel: currentPhoto.locationLabel,
-                albumIds: currentPhoto.albumIds,
-                hasOriginal: currentPhoto.hasOriginal,
-                isProxiedOnDevice: false,
-                createdAt: currentPhoto.createdAt,
-                hasDeviceProxy: currentPhoto.hasDeviceProxy,
-                deviceProxySize: currentPhoto.deviceProxySize,
-                deviceProxyMime: currentPhoto.deviceProxyMime,
-                isLivePhoto: currentPhoto.isLivePhoto,
-                pairedVideoHash: currentPhoto.pairedVideoHash,
-                isMotionPhoto: currentPhoto.isMotionPhoto,
-                motionPhotoFormat: currentPhoto.motionPhotoFormat
-            )
-            replaceCurrentPhoto(updated)
-            saveMessage = "Restored full Live Photo to Apple Photos."
-        } catch {
-            saveMessage = "Live Photo restore failed: \(error.localizedDescription)"
-        }
-    }
-
-    private func restoreFullMasterToPhotos() async {
-        isBusy = true
-        busyLabel = "Downloading full-resolution original..."
-        saveMessage = nil
-        defer {
-            isBusy = false
-            busyLabel = ""
-        }
-
-        let authorized = await PhotoLibraryService.requestWriteAuthorizationAsync()
-        guard authorized else {
-            saveMessage = "Photos permission is required to save originals."
+            saveMessage = "Photos permission is required to save media."
             return
         }
 
         do {
             let client = PhotoHubAPIClient(settings: settings)
-            let (updated, fileSize) = try await PhotoLibraryService.restoreMasterToPhotos(
+            let outcome = try await PhotoLibraryService.restoreMediaItem(
                 photo: currentPhoto,
                 client: client,
+                mode: .original,
+                forceStillOnly: forceStillOnly,
+                onStatus: { label in
+                    Task { @MainActor in busyLabel = label }
+                },
                 onProgress: { downloaded, total in
                     let downStr = ByteCountFormatter.string(fromByteCount: max(0, downloaded), countStyle: .file)
                     let label: String
@@ -4214,12 +4116,21 @@ private struct ServerPhotoDetailView: View {
                     }
                 }
             )
-            if let updated {
+            if let updated = outcome.updatedPhoto {
                 replaceCurrentPhoto(updated)
             }
-
-            let sizeStr = ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file)
-            saveMessage = "Restored original (\(sizeStr)) to Photos & protected it from re-proxying."
+            let sizeStr = ByteCountFormatter.string(fromByteCount: outcome.savedBytes, countStyle: .file)
+            if outcome.restoredAsLivePhoto {
+                saveMessage = "Restored full Live Photo (\(sizeStr)) to Apple Photos."
+            } else if forceStillOnly {
+                saveMessage = "Saved still photo only (\(sizeStr)) to Apple Photos."
+            } else {
+                saveMessage = "Restored original (\(sizeStr)) to Photos & protected it from re-proxying."
+            }
+        } catch PhotoLibraryError.livePhotoPairedVideoMissing(let msg) {
+            livePairedMissingMessage = msg
+            showLivePairedMissingAlert = true
+            saveMessage = "Live Photo motion clip missing on server (404)."
         } catch {
             saveMessage = "Restore failed: \(error.localizedDescription)"
         }
@@ -4806,7 +4717,7 @@ private struct SmartCleanupSheetView: View {
     }
 }
 
-// MARK: - Wipe Recovery ("Restore Missing as Proxies")
+// MARK: - Wipe Recovery ("Restore Missing")
 
 private struct RestoreMissingProxiesSheetView: View {
     @ObservedObject var settings: AppSettings
@@ -4819,6 +4730,7 @@ private struct RestoreMissingProxiesSheetView: View {
     @State private var allMissingItems: [ServerPhoto] = []
     @State private var alreadyOnPhoneCount: Int = 0
     @State private var includeVideos: Bool = true
+    @State private var restoreLiveAsLive: Bool = true
 
     @State private var isRestoring: Bool = false
     @State private var isPausedOffline: Bool = false
@@ -4842,17 +4754,30 @@ private struct RestoreMissingProxiesSheetView: View {
         allMissingItems.filter { includeVideos || !$0.isVideo }.count
     }
 
+    private var liveMissingCount: Int {
+        targetItems.filter { !$0.isVideo && $0.isLivePhotoAsset }.count
+    }
+
+    private var staticPhotoMissingCount: Int {
+        targetItems.filter { !$0.isVideo && !$0.isLivePhotoAsset }.count
+    }
+
+    private var videoMissingCount: Int {
+        targetItems.filter { $0.isVideo }.count
+    }
+
     private var estimatedDownloadBytes: Int64 {
         targetItems.reduce(Int64(0)) { acc, item in
+            if !item.isVideo && item.isLivePhotoAsset && restoreLiveAsLive {
+                let stillEst = item.size > 0 ? item.size : 2_500_000
+                let movEst = (item.pairedVideoSize ?? 0) > 0 ? (item.pairedVideoSize ?? 0) : 3_000_000
+                return acc + stillEst + movEst
+            }
             if let dps = item.deviceProxySize, dps > 0 { return acc + dps }
             if item.isVideo, let vps = item.videoProxySize, vps > 0 { return acc + vps }
             if let ps = item.proxySize, ps > 0 { return acc + ps }
             return acc + (item.isVideo ? 8_000_000 : 350_000)
         }
-    }
-
-    private var liveOrMotionMissingCount: Int {
-        targetItems.filter { $0.isLivePhotoAsset || $0.isMotionPhotoAsset }.count
     }
 
     var body: some View {
@@ -4896,7 +4821,7 @@ private struct RestoreMissingProxiesSheetView: View {
                     .padding(16)
                 }
             }
-            .navigationTitle("Restore Missing as Proxies")
+            .navigationTitle("Restore Missing")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -4937,6 +4862,11 @@ private struct RestoreMissingProxiesSheetView: View {
 
             if !targetItems.isEmpty {
                 let estStr = ByteCountFormatter.string(fromByteCount: estimatedDownloadBytes, countStyle: .file)
+                let liveLabel = restoreLiveAsLive ? "\(liveMissingCount) Live Photo(s) (full Live)" : "\(liveMissingCount) Live Photo(s) (static proxy)"
+                Text("\(liveLabel), \(staticPhotoMissingCount) static photo(s) (proxy), \(videoMissingCount) video(s)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(PhotoHubPalette.ink)
+
                 HStack {
                     Text("Estimated download")
                         .font(.subheadline)
@@ -4947,6 +4877,10 @@ private struct RestoreMissingProxiesSheetView: View {
                         .foregroundColor(PhotoHubPalette.ink)
                 }
 
+                Toggle("Restore Live Photos as Live", isOn: $restoreLiveAsLive)
+                    .tint(PhotoHubPalette.orange)
+                    .font(.subheadline.weight(.semibold))
+
                 Toggle("Include Videos", isOn: $includeVideos)
                     .tint(PhotoHubPalette.orange)
                     .font(.subheadline.weight(.semibold))
@@ -4956,9 +4890,9 @@ private struct RestoreMissingProxiesSheetView: View {
                         .foregroundColor(PhotoHubPalette.orange)
                         .padding(.top, 2)
                     Text(
-                        liveOrMotionMissingCount > 0
-                            ? "\(liveOrMotionMissingCount) Live/Motion Photo(s) will restore as static proxies to save space. Full motion originals remain safe on your Home Server."
-                            : "Restored items keep their original dates & GPS and are tagged as proxies so photoHub never re-uploads them. Live/Motion Photos restore as static proxies with full originals safe on your Home Server."
+                        restoreLiveAsLive
+                            ? "Live Photos restore as full native Live Photos by default; static photos restore as lightweight proxies. Restored items keep original dates & GPS and won't be re-uploaded."
+                            : "Live Photos will restore as static proxies to save space. Full Live originals remain safe on your Home Server."
                     )
                     .font(.caption)
                     .foregroundColor(PhotoHubPalette.muted)
@@ -4970,7 +4904,7 @@ private struct RestoreMissingProxiesSheetView: View {
                 Button {
                     startRestoreLoop()
                 } label: {
-                    Text("Restore \(targetItems.count) Missing Proxy(s)")
+                    Text("Restore \(targetItems.count) Missing Item(s)")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(PhotoHubPrimaryButtonStyle())
@@ -4991,7 +4925,7 @@ private struct RestoreMissingProxiesSheetView: View {
                 Text(
                     isPausedOffline
                         ? "Paused — Home Storage Offline"
-                        : (isDone ? "Restore Complete" : "Restoring Proxies…")
+                        : (isDone ? "Restore Complete" : "Restoring Missing Items…")
                 )
                 .font(.headline.weight(.bold))
                 .foregroundColor(isPausedOffline ? PhotoHubPalette.rose : PhotoHubPalette.ink)
@@ -5107,6 +5041,7 @@ private struct RestoreMissingProxiesSheetView: View {
             isDone = true
             return
         }
+        let restoreLive = restoreLiveAsLive
         isRestoring = true
         isPausedOffline = false
         isDone = false
@@ -5127,92 +5062,26 @@ private struct RestoreMissingProxiesSheetView: View {
             for item in queue {
                 if Task.isCancelled { break }
                 let normHash = item.hash.lowercased()
-                await MainActor.run {
-                    statusPhase = "Downloading proxy: \(item.originalName)"
-                }
-
-                var tempFileURL: URL?
-                defer {
-                    if let tmp = tempFileURL {
-                        try? FileManager.default.removeItem(at: tmp)
-                    }
-                }
 
                 do {
-                    var downloadedURL: URL?
-                    for attempt in 0..<6 {
-                        if Task.isCancelled { break }
-                        let result = try await client.downloadDeviceProxy(hash: item.hash, generate: true)
-                        switch result {
-                        case .downloaded(let fileURL, _):
-                            downloadedURL = fileURL
-                        case .generating(let retrySec):
-                            await MainActor.run {
-                                statusPhase = "Generating server proxy for \(item.originalName) (retry \(attempt + 1)/6)…"
-                            }
-                            let backoffNs = UInt64(max(1, min(10, retrySec + attempt))) * 1_000_000_000
-                            try? await Task.sleep(nanoseconds: backoffNs)
+                    let outcome = try await PhotoLibraryService.restoreMediaItem(
+                        photo: item,
+                        client: client,
+                        mode: .bulkProxy(restoreLiveAsLive: restoreLive),
+                        skipServerProtect: true,
+                        onStatus: { phase in
+                            Task { @MainActor in statusPhase = phase }
                         }
-                        if downloadedURL != nil { break }
-                    }
+                    )
 
                     if Task.isCancelled { break }
-                    guard let fileURL = downloadedURL else {
+                    if outcome.skippedPendingProxy {
                         await MainActor.run {
                             skippedPendingCount += 1
                             processedCount += 1
                             completedHashes.insert(normHash)
                         }
                         continue
-                    }
-                    tempFileURL = fileURL
-
-                    let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
-                    let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-                    guard fileSize > 0, PhotoLibraryService.isValidMediaFileHeader(url: fileURL, isVideo: item.isVideo) else {
-                        await MainActor.run {
-                            failedCount += 1
-                            processedCount += 1
-                        }
-                        continue
-                    }
-
-                    let proxySha = (try? ProxyGenerator.computeFileSHA256(url: fileURL)) ?? ""
-                    await MainActor.run {
-                        statusPhase = "Saving to Apple Photos: \(item.originalName)"
-                    }
-
-                    let prefixTag = ProxyGenerator.proxyPrefixTag(forMasterHash: item.hash)
-                    let baseName = (item.originalName as NSString).deletingPathExtension
-                    let safeBase = baseName.isEmpty ? "MEDIA" : baseName
-                    let ext = fileURL.pathExtension.isEmpty ? (item.isVideo ? "mp4" : "jpg") : fileURL.pathExtension
-                    let proxyFilename = prefixTag.isEmpty
-                        ? "\(safeBase).\(ext)"
-                        : "\(ProxyGenerator.proxyFilenamePrefix)\(prefixTag)_\(safeBase).\(ext)"
-
-                    let newAssetId = try await PhotoLibraryService.saveRestoredDeviceProxyToPhotosAsync(
-                        isVideo: item.isVideo,
-                        originalFilename: proxyFilename,
-                        creationDate: item.parsedCreationDate,
-                        gpsLat: item.gpsLat,
-                        gpsLng: item.gpsLng,
-                        fileURL: fileURL,
-                        masterHash: item.hash,
-                        proxySha256: proxySha,
-                        masterSizeBytes: item.size,
-                        localProxySizeBytes: fileSize,
-                        originalNameForTracker: item.originalName
-                    )
-
-                    if !newAssetId.isEmpty {
-                        LocalProxyTracker.shared.markAsProxy(
-                            assetId: newAssetId,
-                            proxySha256: proxySha,
-                            masterHash: item.hash,
-                            originalName: item.originalName,
-                            masterSizeBytes: item.size,
-                            localProxySizeBytes: fileSize
-                        )
                     }
 
                     await MainActor.run {
@@ -5243,7 +5112,7 @@ private struct RestoreMissingProxiesSheetView: View {
             await MainActor.run {
                 if !isPausedOffline {
                     isDone = true
-                    statusPhase = "Finished restoring missing proxies."
+                    statusPhase = "Finished restoring missing items."
                 }
             }
         }

@@ -1498,8 +1498,19 @@ class HashIndex {
     const yearNum = /^\d{4}/.test(fallbackDay) ? Number(fallbackDay.slice(0, 4)) : null;
     const effectiveOriginalName =
       entry.originalName || path.basename(String(entry.relativePath || '')) || 'photo';
+    const isVideoItem = /\.(?:mov|mp4|m4v|3gp|avi|mkv|webm)$/i.test(
+      `${effectiveOriginalName} ${entry.relativePath || ''}`
+    );
+    let pairedVideoSize = null;
+    if (entry.pairedVideoHash) {
+      const pairedRec = this.records.get(String(entry.pairedVideoHash).toLowerCase());
+      if (pairedRec && Number.isFinite(Number(pairedRec.size)) && Number(pairedRec.size) > 0) {
+        pairedVideoSize = Number(pairedRec.size);
+      }
+    }
     return {
       hash: canonicalHash,
+      mediaType: isVideoItem ? 'video' : 'photo',
       originalName: effectiveOriginalName,
       originalFilename: effectiveOriginalName,
       size: entry.size || 0,
@@ -1528,6 +1539,7 @@ class HashIndex {
       deviceProxyMime: entry.deviceProxyMime || null,
       isLivePhoto: Boolean(entry.isLivePhoto && entry.pairedVideoHash),
       pairedVideoHash: entry.pairedVideoHash || null,
+      pairedVideoSize,
       contentIdentifier: entry.contentIdentifier || null,
       isMotionPhoto: Boolean(entry.isMotionPhoto),
       motionPhotoFormat: entry.motionPhotoFormat || null,
