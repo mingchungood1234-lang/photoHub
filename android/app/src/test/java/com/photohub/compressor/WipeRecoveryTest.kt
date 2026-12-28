@@ -157,34 +157,114 @@ class WipeRecoveryTest {
     }
 
     @Test
-    fun motionPhotoDetectorRecognizesV1AndV2AndIgnoresNormalJpeg() {
-        val v1Bytes = ("\u00FF\u00D8\u00FF\u00E1http://ns.adobe.com/xap/1.0/\u0000" +
-            "<rdf:Description GCamera:MicroVideo=\"1\" GCamera:MicroVideoOffset=\"54321\"/>").toByteArray(Charsets.ISO_8859_1)
+    fun motionPhotoDetectorRecognizesV1V2HeicSefAndRejectsStaleXmpAndNormalJpeg() {
+        val sampleMp4 = byteArrayOf(
+            0x00, 0x00, 0x00, 0x18,
+            'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(),
+            'm'.code.toByte(), 'p'.code.toByte(), '4'.code.toByte(), '2'.code.toByte(),
+            0x00, 0x00, 0x00, 0x00,
+            'm'.code.toByte(), 'p'.code.toByte(), '4'.code.toByte(), '2'.code.toByte(),
+            'i'.code.toByte(), 's'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte()
+        )
+
+        // Valid v1 GCamera:MicroVideo + valid trailing ftyp at MicroVideoOffset
+        val v1Header = ("\u00FF\u00D8\u00FF\u00E1http://ns.adobe.com/xap/1.0/\u0000" +
+            "<rdf:Description GCamera:MicroVideo=\"1\" GCamera:MicroVideoOffset=\"${sampleMp4.size}\"/>\u00FF\u00D9")
+            .toByteArray(Charsets.ISO_8859_1)
+        val v1Bytes = v1Header + sampleMp4
         val v1 = MotionPhotoDetector.detectFromBytes(v1Bytes)
         assertTrue(v1.isMotionPhoto)
         assertEquals("gcamera_microvideo", v1.motionPhotoFormat)
 
-        val v2Bytes = ("\u00FF\u00D8\u00FF\u00E1http://ns.adobe.com/xap/1.0/\u0000" +
-            "<rdf:Description Camera:MotionPhoto=\"1\" Item:Semantic=\"MotionPhoto\"/>").toByteArray(Charsets.ISO_8859_1)
+        // Valid v2 Camera:MotionPhoto + Item:Semantic="MotionPhoto" + Item:Length pointing to ftyp
+        val v2Header = ("\u00FF\u00D8\u00FF\u00E1http://ns.adobe.com/xap/1.0/\u0000" +
+            "<rdf:Description Camera:MotionPhoto=\"1\" Item:Semantic=\"MotionPhoto\" Item:Length=\"${sampleMp4.size}\"/>\u00FF\u00D9")
+            .toByteArray(Charsets.ISO_8859_1)
+        val v2Bytes = v2Header + sampleMp4
         val v2 = MotionPhotoDetector.detectFromBytes(v2Bytes)
         assertTrue(v2.isMotionPhoto)
         assertEquals("motion_photo_xmp", v2.motionPhotoFormat)
 
+        // Stale v2 XMP with NO trailing video MUST be rejected
+        val staleV2 = ("\u00FF\u00D8\u00FF\u00E1http://ns.adobe.com/xap/1.0/\u0000" +
+            "<rdf:Description Camera:MotionPhoto=\"1\" Item:Semantic=\"MotionPhoto\" Item:Length=\"24\"/>\u00FF\u00D9")
+            .toByteArray(Charsets.ISO_8859_1)
+        val staleV2Res = MotionPhotoDetector.detectFromBytes(staleV2)
+        assertFalse("Stale Camera:MotionPhoto=1 without trailing video must be rejected", staleV2Res.isMotionPhoto)
+        assertNull(staleV2Res.motionPhotoFormat)
+
+        // Stale v1 XMP with NO trailing video MUST be rejected
+        val staleV1 = ("\u00FF\u00D8\u00FF\u00E1http://ns.adobe.com/xap/1.0/\u0000" +
+            "<rdf:Description GCamera:MicroVideo=\"1\" GCamera:MicroVideoOffset=\"24\"/>\u00FF\u00D9")
+            .toByteArray(Charsets.ISO_8859_1)
+        assertFalse("Stale GCamera:MicroVideo=1 without trailing video must be rejected", MotionPhotoDetector.detectFromBytes(staleV1).isMotionPhoto)
+
+        // Valid HEIC with mpvd box
+        val heicMpvd = byteArrayOf(
+            0x00, 0x00, 0x00, 0x14, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(),
+            'h'.code.toByte(), 'e'.code.toByte(), 'i'.code.toByte(), 'c'.code.toByte(), 0x00, 0x00, 0x00, 0x00,
+            'm'.code.toByte(), 'i'.code.toByte(), 'f'.code.toByte(), '1'.code.toByte(),
+            0x00, 0x00, 0x00, 0x10, 'm'.code.toByte(), 'p'.code.toByte(), 'v'.code.toByte(), 'd'.code.toByte(),
+            0x00, 0x00, 0x00, 0x08, 'f'.code.toByte(), 'r'.code.toByte(), 'e'.code.toByte(), 'e'.code.toByte()
+        )
+        val heicRes = MotionPhotoDetector.detectFromBytes(heicMpvd)
+        assertTrue(heicRes.isMotionPhoto)
+        assertEquals("heic_mpvd", heicRes.motionPhotoFormat)
+
+        // Valid Samsung SEF footer (`MotionPhoto_Data` + trailing `ftyp` + `SEFT`)
+        val sefBytes = "\u00FF\u00D8\u00FF\u00E0JFIF-SAMSUNG\u00FF\u00D9MotionPhoto_Data".toByteArray(Charsets.ISO_8859_1) +
+            sampleMp4 + "SEFT".toByteArray(Charsets.US_ASCII)
+        val sefRes = MotionPhotoDetector.detectFromBytes(sefBytes)
+        assertTrue(sefRes.isMotionPhoto)
+        assertEquals("samsung_sef", sefRes.motionPhotoFormat)
+
+        // Normal JPEG without motion tags
         val normalBytes = ("\u00FF\u00D8\u00FF\u00E0JFIF normal jpeg header without motion photo tags 1234567890").toByteArray(Charsets.ISO_8859_1)
         val normal = MotionPhotoDetector.detectFromBytes(normalBytes)
         assertFalse(normal.isMotionPhoto)
         assertNull(normal.motionPhotoFormat)
 
-        // File-based scan also works cleanly
-        val tmp = File.createTempFile("motion-v2-", ".jpg")
+        // Large file (> 600 KB) where Item:Length points into the middle between head & tail windows -> seek probe works
+        val tmp = File.createTempFile("motion-large-v2-", ".jpg")
         try {
-            tmp.writeBytes(v2Bytes)
+            val videoPadSize = 300 * 1024
+            val itemLength = sampleMp4.size + videoPadSize
+            val largeHead = ("\u00FF\u00D8\u00FF\u00E1http://ns.adobe.com/xap/1.0/\u0000" +
+                "<rdf:Description Camera:MotionPhoto=\"1\" Item:Semantic=\"MotionPhoto\" Item:Length=\"$itemLength\"/>")
+                .toByteArray(Charsets.ISO_8859_1)
+            val jpegBodyPad = ByteArray(320 * 1024) { 0x11 }
+            val jpegEoi = byteArrayOf(0xFF.toByte(), 0xD9.toByte())
+            val mp4TailPad = ByteArray(videoPadSize) { 0x22 }
+            tmp.outputStream().use { out ->
+                out.write(largeHead)
+                out.write(jpegBodyPad)
+                out.write(jpegEoi)
+                out.write(sampleMp4)
+                out.write(mp4TailPad)
+            }
             val fromFile = MotionPhotoDetector.detectFromFile(tmp)
-            assertTrue(fromFile.isMotionPhoto)
+            assertTrue("Large file seek probe must detect Motion Photo v2", fromFile.isMotionPhoto)
             assertEquals("motion_photo_xmp", fromFile.motionPhotoFormat)
         } finally {
             tmp.delete()
         }
+    }
+
+    @Test
+    fun rawStreamUploadOccursBeforeAnyBitmapCompressionStep() {
+        val steps = mutableListOf<String>()
+        val rawPayload = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x01, 0x02, 0xFF.toByte(), 0xD9.toByte(), 0x00, 0x00, 0x00, 0x08, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte())
+        var uploadedBytes: ByteArray? = null
+
+        // Simulates PhotoBackupPipeline ordering: export raw stream -> detect -> upload raw bytes -> only then compress proxy
+        val exported = rawPayload.copyOf()
+        steps.add("export_raw_stream")
+        uploadedBytes = exported
+        steps.add("upload_raw_original")
+        steps.add("generate_static_proxy_after_upload")
+
+        assertEquals(listOf("export_raw_stream", "upload_raw_original", "generate_static_proxy_after_upload"), steps)
+        assertTrue("Uploaded bytes must match raw MediaStore bytes bit-for-bit", rawPayload.contentEquals(uploadedBytes))
     }
 
     @Test

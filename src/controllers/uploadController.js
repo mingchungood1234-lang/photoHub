@@ -14,7 +14,9 @@ const crypto = require('crypto');
 const { Readable, Transform } = require('stream');
 const {
   MOTION_SCAN_MAX_BYTES,
+  VALID_MOTION_PHOTO_FORMATS,
   detectMotionPhotoFromBuffer,
+  detectMotionPhotoFromHeadAndTail,
 } = require('../services/motionPhotoService');
 const {
   storeAndVerifyPhoto,
@@ -74,8 +76,7 @@ function createUploadController({
     const rawFmt = String(body.motionPhotoFormat ?? (req && req.headers && req.headers['x-motion-photo-format']) ?? '')
       .trim()
       .toLowerCase();
-    const motionPhotoFormat =
-      rawFmt === 'gcamera_microvideo' || rawFmt === 'motion_photo_xmp' ? rawFmt : null;
+    const motionPhotoFormat = VALID_MOTION_PHOTO_FORMATS.has(rawFmt) ? rawFmt : null;
     return { isMotionPhoto, motionPhotoFormat };
   }
   function createMotionHeaderTapStream(mimeType, fileName) {
@@ -86,25 +87,43 @@ function createUploadController({
       lowerMime.includes('jpg') ||
       lowerMime.includes('heic') ||
       lowerMime.includes('heif') ||
-      /\.(?:jpe?g|heic|heif)$/i.test(lowerName);
-    const chunks = [];
-    let collected = 0;
+      lowerMime.includes('avif') ||
+      /\.(?:jpe?g|heic|heif|avif)$/i.test(lowerName);
+    const headChunks = [];
+    let headCollected = 0;
+    // Rolling tail buffer keeps the last MOTION_SCAN_MAX_BYTES without buffering large files in RAM
+    let tailBuf = Buffer.alloc(0);
+    let totalBytes = 0;
     const tap = new Transform({
       transform(chunk, _enc, cb) {
-        if (shouldScan && collected < MOTION_SCAN_MAX_BYTES) {
-          const remaining = MOTION_SCAN_MAX_BYTES - collected;
-          const part = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
-          chunks.push(Buffer.from(part));
-          collected += part.length;
+        if (shouldScan && chunk && chunk.length > 0) {
+          totalBytes += chunk.length;
+          if (headCollected < MOTION_SCAN_MAX_BYTES) {
+            const remaining = MOTION_SCAN_MAX_BYTES - headCollected;
+            const part = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
+            headChunks.push(Buffer.from(part));
+            headCollected += part.length;
+          }
+          if (chunk.length >= MOTION_SCAN_MAX_BYTES) {
+            tailBuf = Buffer.from(chunk.subarray(chunk.length - MOTION_SCAN_MAX_BYTES));
+          } else {
+            const combined = tailBuf.length > 0 ? Buffer.concat([tailBuf, chunk]) : Buffer.from(chunk);
+            tailBuf =
+              combined.length > MOTION_SCAN_MAX_BYTES
+                ? combined.subarray(combined.length - MOTION_SCAN_MAX_BYTES)
+                : combined;
+          }
         }
         cb(null, chunk);
       },
     });
     tap.getDetection = () => {
-      if (!shouldScan || chunks.length === 0) {
+      if (!shouldScan || headChunks.length === 0) {
         return { isMotionPhoto: false, motionPhotoFormat: null };
       }
-      return detectMotionPhotoFromBuffer(Buffer.concat(chunks, collected));
+      const head = Buffer.concat(headChunks, headCollected);
+      const tail = tailBuf.length > 0 ? tailBuf : head;
+      return detectMotionPhotoFromHeadAndTail(head, tail, totalBytes || head.length);
     };
     return tap;
   }
@@ -131,25 +150,29 @@ function createUploadController({
   }
   function parseLivePhotoFields(req, bodyObj = null) {
     const body = bodyObj && typeof bodyObj === 'object' ? bodyObj : (req && req.body && typeof req.body === 'object' ? req.body : {});
+    const rawContentId =
+      body.contentIdentifier ?? (req && req.headers && req.headers['x-content-identifier']) ?? '';
+    const contentIdentifier = String(rawContentId || '').trim().slice(0, 160) || null;
     const rawGroup = body.liveGroupId ?? (req && req.headers && req.headers['x-live-group-id']) ?? '';
-    const liveGroupId = String(rawGroup || '').trim().slice(0, 160);
+    const liveGroupId = String(rawGroup || '').trim().slice(0, 160) || contentIdentifier;
     if (!liveGroupId) {
-      return { liveGroupId: null, assetRole: null };
+      return { liveGroupId: null, assetRole: null, contentIdentifier: null };
     }
     const rawRole = String(body.assetRole ?? (req && req.headers && req.headers['x-asset-role']) ?? 'primary')
       .trim()
       .toLowerCase();
     const assetRole = rawRole === 'paired_video' ? 'paired_video' : 'primary';
-    return { liveGroupId, assetRole };
+    return { liveGroupId, assetRole, contentIdentifier };
   }
   async function applyLivePhotoMetadata(hashIndex, hash, liveMeta) {
-    if (!hashIndex || !hash || !liveMeta || !liveMeta.liveGroupId) return;
+    if (!hashIndex || !hash || !liveMeta || (!liveMeta.liveGroupId && !liveMeta.contentIdentifier)) return;
     const norm = String(hash).trim().toLowerCase();
     const existing = hashIndex.records && hashIndex.records.get(norm);
     if (!existing) return;
     await hashIndex.set(norm, {
       ...existing,
-      liveGroupId: liveMeta.liveGroupId,
+      liveGroupId: liveMeta.liveGroupId || liveMeta.contentIdentifier,
+      ...(liveMeta.contentIdentifier ? { contentIdentifier: liveMeta.contentIdentifier } : {}),
       assetRole: liveMeta.assetRole || 'primary',
     });
   }
@@ -390,7 +413,11 @@ function createUploadController({
                 isFavorite,
                 favoritedAt: isFavorite ? new Date().toISOString() : null,
                 ...(liveMeta.liveGroupId
-                  ? { liveGroupId: liveMeta.liveGroupId, assetRole: liveMeta.assetRole }
+                  ? {
+                      liveGroupId: liveMeta.liveGroupId,
+                      assetRole: liveMeta.assetRole,
+                      ...(liveMeta.contentIdentifier ? { contentIdentifier: liveMeta.contentIdentifier } : {}),
+                    }
                   : {}),
                 ...(resolvedMotion.isMotionPhoto
                   ? { isMotionPhoto: true, motionPhotoFormat: resolvedMotion.motionPhotoFormat }
@@ -687,7 +714,11 @@ function createUploadController({
               isFavorite,
               favoritedAt: isFavorite ? new Date().toISOString() : null,
               ...(liveMeta.liveGroupId
-                ? { liveGroupId: liveMeta.liveGroupId, assetRole: liveMeta.assetRole }
+                ? {
+                    liveGroupId: liveMeta.liveGroupId,
+                    assetRole: liveMeta.assetRole,
+                    ...(liveMeta.contentIdentifier ? { contentIdentifier: liveMeta.contentIdentifier } : {}),
+                  }
                 : {}),
               ...(mpMotionMeta.isMotionPhoto
                 ? { isMotionPhoto: true, motionPhotoFormat: mpMotionMeta.motionPhotoFormat }
@@ -871,7 +902,17 @@ function createUploadController({
           });
         }
 
-        const { fileName, mimeType, photoDate, createdAt, expectedHash, fileSize } = req.body || {};
+        const {
+          fileName: rawBodyFileName,
+          originalFilename,
+          filename: rawLowerFilename,
+          mimeType,
+          photoDate,
+          createdAt,
+          expectedHash,
+          fileSize,
+        } = req.body || {};
+        const fileName = rawBodyFileName || originalFilename || rawLowerFilename || '';
         const liveMeta = parseLivePhotoFields(req);
         const presignMotion = parseMotionPhotoFields(req);
         const gpsLat = (req.body && req.body.gpsLat !== undefined ? req.body.gpsLat : undefined) ?? req.headers['x-gps-lat'];
@@ -1018,6 +1059,7 @@ function createUploadController({
               locationLabel: locationLabel ?? null,
               liveGroupId: liveMeta.liveGroupId,
               assetRole: liveMeta.assetRole,
+              contentIdentifier: liveMeta.contentIdentifier,
               isMotionPhoto: presignMotion.isMotionPhoto,
               motionPhotoFormat: presignMotion.motionPhotoFormat,
               exp: Date.now() + 900 * 1000,
@@ -1042,6 +1084,7 @@ function createUploadController({
               locationLabel: locationLabel ?? null,
               liveGroupId: liveMeta.liveGroupId,
               assetRole: liveMeta.assetRole,
+              contentIdentifier: liveMeta.contentIdentifier,
               isMotionPhoto: presignMotion.isMotionPhoto,
               motionPhotoFormat: presignMotion.motionPhotoFormat,
               storageBackend: 'home_node',
@@ -1085,6 +1128,7 @@ function createUploadController({
             locationLabel: locationLabel ?? null,
             liveGroupId: liveMeta.liveGroupId,
             assetRole: liveMeta.assetRole,
+            contentIdentifier: liveMeta.contentIdentifier,
             isMotionPhoto: presignMotion.isMotionPhoto,
             motionPhotoFormat: presignMotion.motionPhotoFormat,
           });
@@ -1223,6 +1267,7 @@ function createUploadController({
           locationLabel: tokenData.locationLabel ?? null,
           liveGroupId: tokenData.liveGroupId || null,
           assetRole: tokenData.assetRole || null,
+          contentIdentifier: tokenData.contentIdentifier || null,
           isMotionPhoto: gwMotionResolved.isMotionPhoto,
           motionPhotoFormat: gwMotionResolved.motionPhotoFormat,
           verifiedAt: Date.now(),
@@ -1250,7 +1295,16 @@ function createUploadController({
       let cleanObjectKey = '';
       let scopeKey = '__ROOT__';
       try {
-        const { objectKey, expectedHash, fileName, photoDate, createdAt } = req.body || {};
+        const {
+          objectKey,
+          expectedHash,
+          fileName: rawConfirmFileName,
+          originalFilename: confirmOrigFilename,
+          filename: confirmLowerFilename,
+          photoDate,
+          createdAt,
+        } = req.body || {};
+        const fileName = rawConfirmFileName || confirmOrigFilename || confirmLowerFilename || '';
         if (!objectKey || !expectedHash) {
           return res.status(400).json({
             success: false,
@@ -1305,8 +1359,10 @@ function createUploadController({
             locationLabel: (req.body && req.body.locationLabel) ?? homeUpload.locationLabel ?? null,
           });
           const confirmLive = parseLivePhotoFields(req);
+          const resolvedContentId =
+            confirmLive.contentIdentifier || homeUpload.contentIdentifier || (pendingEntry && pendingEntry.contentIdentifier) || null;
           const resolvedLiveGroupId =
-            confirmLive.liveGroupId || homeUpload.liveGroupId || (pendingEntry && pendingEntry.liveGroupId) || null;
+            confirmLive.liveGroupId || homeUpload.liveGroupId || (pendingEntry && pendingEntry.liveGroupId) || resolvedContentId || null;
           const resolvedAssetRole = resolvedLiveGroupId
             ? (confirmLive.assetRole || homeUpload.assetRole || (pendingEntry && pendingEntry.assetRole) || 'primary')
             : null;
@@ -1336,7 +1392,11 @@ function createUploadController({
             isFavorite,
             favoritedAt: isFavorite ? new Date().toISOString() : null,
             ...(resolvedLiveGroupId
-              ? { liveGroupId: resolvedLiveGroupId, assetRole: resolvedAssetRole }
+              ? {
+                  liveGroupId: resolvedLiveGroupId,
+                  assetRole: resolvedAssetRole,
+                  ...(resolvedContentId ? { contentIdentifier: resolvedContentId } : {}),
+                }
               : {}),
             ...(confirmMotion.isMotionPhoto
               ? { isMotionPhoto: true, motionPhotoFormat: confirmMotion.motionPhotoFormat }
@@ -1509,7 +1569,8 @@ function createUploadController({
           locationLabel: resolvedLocationLabel,
         });
         const s3ConfirmLive = parseLivePhotoFields(req);
-        const s3LiveGroupId = s3ConfirmLive.liveGroupId || (pendingEntry && pendingEntry.liveGroupId) || null;
+        const s3ContentId = s3ConfirmLive.contentIdentifier || (pendingEntry && pendingEntry.contentIdentifier) || null;
+        const s3LiveGroupId = s3ConfirmLive.liveGroupId || (pendingEntry && pendingEntry.liveGroupId) || s3ContentId || null;
         const s3AssetRole = s3LiveGroupId
           ? (s3ConfirmLive.assetRole || (pendingEntry && pendingEntry.assetRole) || 'primary')
           : null;
@@ -1532,7 +1593,13 @@ function createUploadController({
           locationLabel: geo.locationLabel,
           isFavorite,
           favoritedAt: isFavorite ? new Date().toISOString() : null,
-          ...(s3LiveGroupId ? { liveGroupId: s3LiveGroupId, assetRole: s3AssetRole } : {}),
+          ...(s3LiveGroupId
+            ? {
+                liveGroupId: s3LiveGroupId,
+                assetRole: s3AssetRole,
+                ...(s3ContentId ? { contentIdentifier: s3ContentId } : {}),
+              }
+            : {}),
           ...(s3Motion.isMotionPhoto
             ? { isMotionPhoto: true, motionPhotoFormat: s3Motion.motionPhotoFormat }
             : {}),
@@ -1640,7 +1707,8 @@ function createUploadController({
           });
         }
 
-        const rawFileName = String(body.filename ?? body.fileName ?? 'video.mp4').trim() || 'video.mp4';
+        const rawFileName =
+          String(body.originalFilename ?? body.filename ?? body.fileName ?? 'video.mp4').trim() || 'video.mp4';
         const mimeType = String(body.mimeType || 'application/octet-stream').trim() || 'application/octet-stream';
         const parsedSize = Number(body.sizeBytes ?? body.fileSize ?? 0);
         if (!Number.isFinite(parsedSize) || !Number.isInteger(parsedSize) || parsedSize <= 0) {
@@ -1755,6 +1823,7 @@ function createUploadController({
         const userSub = sub || folderName || '__ROOT__';
 
         const mpInitLive = parseLivePhotoFields(req, body);
+        const mpInitMotion = parseMotionPhotoFields(req, body);
         const pendingPayload = {
           objectKey: created.key,
           folderName,
@@ -1775,6 +1844,9 @@ function createUploadController({
           locationLabel: locationLabel ?? null,
           liveGroupId: mpInitLive.liveGroupId,
           assetRole: mpInitLive.assetRole,
+          contentIdentifier: mpInitLive.contentIdentifier,
+          isMotionPhoto: mpInitMotion.isMotionPhoto,
+          motionPhotoFormat: mpInitMotion.motionPhotoFormat,
         };
         if (pendingS3UploadStore) {
           await pendingS3UploadStore.record(pendingPayload);
@@ -1951,10 +2023,15 @@ function createUploadController({
           locationLabel: pending.locationLabel,
         });
         const mpCompleteLive = parseLivePhotoFields(req);
-        const mpLiveGroupId = mpCompleteLive.liveGroupId || pending.liveGroupId || null;
+        const mpContentId = mpCompleteLive.contentIdentifier || pending.contentIdentifier || null;
+        const mpLiveGroupId = mpCompleteLive.liveGroupId || pending.liveGroupId || mpContentId || null;
         const mpAssetRole = mpLiveGroupId
           ? (mpCompleteLive.assetRole || pending.assetRole || 'primary')
           : null;
+        const mpCompleteMotion = mergeMotionMeta(parseMotionPhotoFields(req), {
+          isMotionPhoto: Boolean(pending.isMotionPhoto),
+          motionPhotoFormat: pending.motionPhotoFormat || null,
+        });
         const isFavorite = Boolean(pending.isFavorite);
         const record = await hashIndex.set(actualSha256, {
           hash: actualSha256,
@@ -1971,7 +2048,16 @@ function createUploadController({
           locationLabel: geo.locationLabel,
           isFavorite,
           favoritedAt: isFavorite ? new Date().toISOString() : null,
-          ...(mpLiveGroupId ? { liveGroupId: mpLiveGroupId, assetRole: mpAssetRole } : {}),
+          ...(mpLiveGroupId
+            ? {
+                liveGroupId: mpLiveGroupId,
+                assetRole: mpAssetRole,
+                ...(mpContentId ? { contentIdentifier: mpContentId } : {}),
+              }
+            : {}),
+          ...(mpCompleteMotion.isMotionPhoto
+            ? { isMotionPhoto: true, motionPhotoFormat: mpCompleteMotion.motionPhotoFormat }
+            : {}),
           uploadedAt: new Date().toISOString(),
         });
 
@@ -2102,7 +2188,7 @@ function createUploadController({
           quotaBytes,
           minFreeDiskBytes: config.minFreeDiskBytes,
           maxFileSizeBytes: config.maxFileSizeBytes,
-          fileName: body.fileName || body.filename || '',
+          fileName: body.originalFilename || body.fileName || body.filename || '',
           mimeType: body.mimeType || 'application/octet-stream',
           fileSize: body.fileSize,
           chunkSize: body.chunkSize,

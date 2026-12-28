@@ -1322,13 +1322,15 @@ class HashIndex {
 
   /**
    * Cross-links a primary Live Photo still and its paired `.mov` video sharing `liveGroupId`
-   * regardless of which part arrived first.
+   * or normalized `contentIdentifier` (regardless of upload order), and heals an earlier
+   * primary still that was uploaded before its paired video arrived.
    */
   _linkLivePhotoPairInMemory(canonicalHash) {
     const entry = this.records.get(canonicalHash);
-    if (!entry || !entry.liveGroupId) return false;
-    const groupId = String(entry.liveGroupId).trim();
-    if (!groupId) return false;
+    if (!entry) return false;
+    const groupId = String(entry.liveGroupId || '').trim();
+    const contentId = String(entry.contentIdentifier || '').trim().toUpperCase();
+    if (!groupId && !contentId) return false;
     const role = entry.assetRole === 'paired_video' ? 'paired_video' : 'primary';
     const wantRole = role === 'primary' ? 'paired_video' : 'primary';
 
@@ -1336,10 +1338,16 @@ class HashIndex {
       if (!other || otherKey === canonicalHash) continue;
       const otherCanonical = (other.diskHash || other.hash || otherKey).toLowerCase();
       if (otherCanonical === canonicalHash) continue;
-      if (String(other.liveGroupId || '').trim() !== groupId) continue;
+      const otherGroupId = String(other.liveGroupId || '').trim();
+      const otherContentId = String(other.contentIdentifier || '').trim().toUpperCase();
+      const sameGroup = Boolean(groupId && otherGroupId && otherGroupId === groupId);
+      const sameContentId = Boolean(contentId && otherContentId && otherContentId === contentId);
+      if (!sameGroup && !sameContentId) continue;
       const otherRole = other.assetRole === 'paired_video' ? 'paired_video' : 'primary';
       if (otherRole !== wantRole) continue;
 
+      const effectiveGroupId = groupId || otherGroupId || contentId || otherContentId;
+      const effectiveContentId = contentId || otherContentId || null;
       const primaryKey = role === 'primary' ? canonicalHash : otherCanonical;
       const videoKey = role === 'paired_video' ? canonicalHash : otherCanonical;
       const primaryFound = this.findMasterRecordKeys(primaryKey);
@@ -1351,6 +1359,8 @@ class HashIndex {
             rec.isLivePhoto = true;
             rec.pairedVideoHash = videoKey;
             rec.assetRole = 'primary';
+            if (effectiveGroupId && !rec.liveGroupId) rec.liveGroupId = effectiveGroupId;
+            if (effectiveContentId && !rec.contentIdentifier) rec.contentIdentifier = effectiveContentId;
           }
         }
       }
@@ -1361,6 +1371,8 @@ class HashIndex {
             rec.isLivePhoto = true;
             rec.primaryPhotoHash = primaryKey;
             rec.assetRole = 'paired_video';
+            if (effectiveGroupId && !rec.liveGroupId) rec.liveGroupId = effectiveGroupId;
+            if (effectiveContentId && !rec.contentIdentifier) rec.contentIdentifier = effectiveContentId;
           }
         }
       }
@@ -1403,9 +1415,10 @@ class HashIndex {
             deviceProxyUpdatedAt: existing.deviceProxyUpdatedAt ?? null,
           }
         : {}),
-      ...(existing && existing.liveGroupId
+      ...(existing && (existing.liveGroupId || existing.contentIdentifier)
         ? {
-            liveGroupId: existing.liveGroupId,
+            liveGroupId: existing.liveGroupId || existing.contentIdentifier || null,
+            contentIdentifier: existing.contentIdentifier || null,
             assetRole: existing.assetRole || 'primary',
             isLivePhoto: Boolean(existing.isLivePhoto),
             pairedVideoHash: existing.pairedVideoHash || null,
@@ -1424,12 +1437,18 @@ class HashIndex {
       diskHash: record.diskHash || record.hash || normalized,
       hash: normalized,
     };
+    if (merged.contentIdentifier) {
+      merged.contentIdentifier = String(merged.contentIdentifier).trim();
+    }
     if (merged.liveGroupId) {
       merged.liveGroupId = String(merged.liveGroupId).trim();
       merged.assetRole = merged.assetRole === 'paired_video' ? 'paired_video' : 'primary';
+    } else if (merged.contentIdentifier) {
+      merged.liveGroupId = merged.contentIdentifier;
+      merged.assetRole = merged.assetRole === 'paired_video' ? 'paired_video' : 'primary';
     }
     this.records.set(normalized, merged);
-    if (merged.liveGroupId) {
+    if (merged.liveGroupId || merged.contentIdentifier) {
       this._linkLivePhotoPairInMemory(normalized);
     }
     this._markDirty();
@@ -1477,9 +1496,12 @@ class HashIndex {
       (entry.takenAt ? String(entry.takenAt).slice(0, 10) : '') ||
       (entry.uploadedAt ? String(entry.uploadedAt).slice(0, 10) : '');
     const yearNum = /^\d{4}/.test(fallbackDay) ? Number(fallbackDay.slice(0, 4)) : null;
+    const effectiveOriginalName =
+      entry.originalName || path.basename(String(entry.relativePath || '')) || 'photo';
     return {
       hash: canonicalHash,
-      originalName: entry.originalName,
+      originalName: effectiveOriginalName,
+      originalFilename: effectiveOriginalName,
       size: entry.size || 0,
       photoDate: entry.photoDate || fallbackDay,
       takenAt: entry.takenAt || null,
@@ -1506,6 +1528,7 @@ class HashIndex {
       deviceProxyMime: entry.deviceProxyMime || null,
       isLivePhoto: Boolean(entry.isLivePhoto && entry.pairedVideoHash),
       pairedVideoHash: entry.pairedVideoHash || null,
+      contentIdentifier: entry.contentIdentifier || null,
       isMotionPhoto: Boolean(entry.isMotionPhoto),
       motionPhotoFormat: entry.motionPhotoFormat || null,
       keepOriginalOnDevice: Boolean(entry.keepOriginalOnDevice),

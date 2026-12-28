@@ -51,49 +51,327 @@ data class MotionPhotoDetection(
 )
 
 /**
- * Lightweight, dependency-free XMP header scanner for Android Motion Photos (v1 GCamera:MicroVideo
- * and v2 Camera:MotionPhoto / Item:Semantic). Scans at most the first 256 KB without bitmap decoding.
+ * Lightweight, dependency-free Motion Photo byte verifier (never decodes pixels).
+ * Scans up to the first 256 KB + last 256 KB (plus a targeted 64-byte seek probe when an XMP
+ * video offset falls in the middle of a large file) to verify:
+ *  - Google Motion Photo 1.0 (`motion_photo_xmp` / `heic_mpvd`): `Camera:MotionPhoto="1"` AND
+ *    `Item:Semantic="MotionPhoto"` AND positive `Item:Length` pointing to an `ftyp` or `mpvd` box.
+ *    Rejects stale `Camera:MotionPhoto="1"` XMP when no trailing video track exists.
+ *  - HEIC/AVIF Motion Photo (`heic_mpvd`): ISO BMFF HEIC/HEIF/AVIF header containing an `mpvd` box.
+ *  - Legacy GCamera MicroVideo (`gcamera_microvideo`): `GCamera:MicroVideo="1"` AND positive
+ *    `GCamera:MicroVideoOffset` pointing to a trailing `ftyp` box.
+ *  - Samsung SEF (`samsung_sef`): `MotionPhoto_Data` footer with trailing `ftyp` or `SEFT` marker.
  */
 object MotionPhotoDetector {
     private const val MAX_SCAN_BYTES = 256 * 1024
-    private val v2Regex = Regex(
-        """(?:Camera:MotionPhoto\s*=\s*["']1["']|<Camera:MotionPhoto>\s*1\s*</Camera:MotionPhoto>|Item:Semantic\s*=\s*["']MotionPhoto["'])""",
+    private val FTYP = byteArrayOf('f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte())
+    private val MPVD = byteArrayOf('m'.code.toByte(), 'p'.code.toByte(), 'v'.code.toByte(), 'd'.code.toByte())
+    private val SEF_MOTION = "MotionPhoto_Data".toByteArray(Charsets.US_ASCII)
+    private val SEFT = "SEFT".toByteArray(Charsets.US_ASCII)
+
+    private val motionPhotoFlagRegex = Regex(
+        """(?:Camera:MotionPhoto\s*=\s*["']1["']|<Camera:MotionPhoto>\s*1\s*</Camera:MotionPhoto>)""",
         RegexOption.IGNORE_CASE
     )
-    private val v1Regex = Regex(
-        """(?:GCamera:MicroVideo\s*=\s*["']1["']|<GCamera:MicroVideo>\s*1\s*</GCamera:MicroVideo>|MicroVideoOffset\s*=\s*["']\d+["']|<GCamera:MicroVideoOffset>\s*\d+\s*</GCamera:MicroVideoOffset>)""",
+    private val motionSemanticRegex = Regex(
+        """(?:Item:Semantic\s*=\s*["']MotionPhoto["']|<Item:Semantic>\s*MotionPhoto\s*</Item:Semantic>)""",
         RegexOption.IGNORE_CASE
     )
+    private val motionTagRegex = Regex(
+        """<[^>]*(?:Item:Semantic\s*=\s*["']MotionPhoto["']|<Item:Semantic>\s*MotionPhoto\s*</Item:Semantic>)[^>]*>""",
+        RegexOption.IGNORE_CASE
+    )
+    private val itemLengthAttrRegex = Regex("""Item:Length\s*=\s*["'](\d+)["']""", RegexOption.IGNORE_CASE)
+    private val itemLengthElemAfterRegex = Regex(
+        """<Item:Semantic>\s*MotionPhoto\s*</Item:Semantic>[\s\S]{0,400}?<Item:Length>\s*(\d+)\s*</Item:Length>""",
+        RegexOption.IGNORE_CASE
+    )
+    private val itemLengthElemBeforeRegex = Regex(
+        """<Item:Length>\s*(\d+)\s*</Item:Length>[\s\S]{0,400}?<Item:Semantic>\s*MotionPhoto\s*</Item:Semantic>""",
+        RegexOption.IGNORE_CASE
+    )
+    private val microVideoFlagRegex = Regex(
+        """(?:GCamera:MicroVideo\s*=\s*["']1["']|<GCamera:MicroVideo>\s*1\s*</GCamera:MicroVideo>)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val microOffsetAttrRegex = Regex("""(?:GCamera:)?MicroVideoOffset\s*=\s*["'](\d+)["']""", RegexOption.IGNORE_CASE)
+    private val microOffsetElemRegex = Regex("""<(?:GCamera:)?MicroVideoOffset>\s*(\d+)\s*</(?:GCamera:)?MicroVideoOffset>""", RegexOption.IGNORE_CASE)
+    private val heicBrandRegex = Regex("""(?:heic|heix|hevc|hevx|mif1|msf1|avif|avis)""", RegexOption.IGNORE_CASE)
+
+    private fun readUInt32BE(buf: ByteArray, offset: Int): Long {
+        if (offset < 0 || offset + 4 > buf.size) return -1L
+        return ((buf[offset].toLong() and 0xFFL) shl 24) or
+            ((buf[offset + 1].toLong() and 0xFFL) shl 16) or
+            ((buf[offset + 2].toLong() and 0xFFL) shl 8) or
+            (buf[offset + 3].toLong() and 0xFFL)
+    }
+
+    private fun matchesMarkerAt(buf: ByteArray, offset: Int, marker: ByteArray): Boolean {
+        if (offset < 0 || offset + marker.size > buf.size) return false
+        for (i in marker.indices) {
+            if (buf[offset + i] != marker[i]) return false
+        }
+        return true
+    }
+
+    private fun hasIsoBoxAt(buf: ByteArray, offset: Int, boxMarker: ByteArray): Boolean {
+        if (offset < 0 || offset + 8 > buf.size) return false
+        if (!matchesMarkerAt(buf, offset + 4, boxMarker)) return false
+        val size = readUInt32BE(buf, offset)
+        return size == 0L || size == 1L || size >= 8L
+    }
+
+    private fun indexOfBytes(buf: ByteArray, needle: ByteArray, fromIndex: Int = 0): Int {
+        if (needle.isEmpty() || buf.size < needle.size) return -1
+        val start = fromIndex.coerceAtLeast(0)
+        val limit = buf.size - needle.size
+        outer@ for (i in start..limit) {
+            for (j in needle.indices) {
+                if (buf[i + j] != needle[j]) continue@outer
+            }
+            return i
+        }
+        return -1
+    }
+
+    private fun findIsoBoxOffset(buf: ByteArray, boxMarker: ByteArray, fromIndex: Int = 0): Int {
+        var pos = (fromIndex + 4).coerceAtLeast(4)
+        while (pos + 4 <= buf.size) {
+            val idx = indexOfBytes(buf, boxMarker, pos)
+            if (idx < 4) return -1
+            val boxStart = idx - 4
+            if (hasIsoBoxAt(buf, boxStart, boxMarker)) return boxStart
+            pos = idx + 4
+        }
+        return -1
+    }
+
+    private fun isHeicOrAvifHeader(head: ByteArray): Boolean {
+        if (head.size < 12 || !matchesMarkerAt(head, 4, FTYP)) return false
+        val brandLen = (head.size - 8).coerceAtMost(40)
+        val brands = String(head, 8, brandLen, Charsets.US_ASCII)
+        return heicBrandRegex.containsMatchIn(brands)
+    }
+
+    private fun extractMotionPhotoItemLength(xmpText: String): Long {
+        for (m in motionTagRegex.findAll(xmpText)) {
+            val len = itemLengthAttrRegex.find(m.value)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+            if (len > 0L) return len
+        }
+        itemLengthElemAfterRegex.find(xmpText)?.groupValues?.getOrNull(1)?.toLongOrNull()?.let {
+            if (it > 0L) return it
+        }
+        itemLengthElemBeforeRegex.find(xmpText)?.groupValues?.getOrNull(1)?.toLongOrNull()?.let {
+            if (it > 0L) return it
+        }
+        val semMatch = motionSemanticRegex.find(xmpText)
+        if (semMatch != null) {
+            val start = (semMatch.range.first - 200).coerceAtLeast(0)
+            val end = (semMatch.range.last + 320).coerceAtMost(xmpText.length)
+            val snippet = xmpText.substring(start, end)
+            val len = itemLengthAttrRegex.find(snippet)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+            if (len > 0L) return len
+        }
+        return 0L
+    }
+
+    private fun extractMicroVideoOffset(xmpText: String): Long {
+        microOffsetAttrRegex.find(xmpText)?.groupValues?.getOrNull(1)?.toLongOrNull()?.let {
+            if (it > 0L) return it
+        }
+        microOffsetElemRegex.find(xmpText)?.groupValues?.getOrNull(1)?.toLongOrNull()?.let {
+            if (it > 0L) return it
+        }
+        return 0L
+    }
+
+    private fun verifyVideoBoxAtOffset(
+        head: ByteArray,
+        tail: ByteArray,
+        totalLength: Long,
+        expectedFileOffset: Long,
+        probeBuf: ByteArray? = null,
+        probeOffset: Long = -1L,
+        allowMpvd: Boolean = false
+    ): String? {
+        if (expectedFileOffset < 0L || expectedFileOffset >= totalLength) return null
+
+        fun checkWindow(buf: ByteArray, bufStart: Long): String? {
+            if (buf.size < 8) return null
+            val relLong = expectedFileOffset - bufStart
+            if (relLong < 0L || relLong + 8L > buf.size.toLong()) return null
+            val rel = relLong.toInt()
+            for (delta in intArrayOf(0, 8, -8, 4, -4, 16, -16)) {
+                val pos = rel + delta
+                if (hasIsoBoxAt(buf, pos, FTYP)) return "ftyp"
+                if (allowMpvd && hasIsoBoxAt(buf, pos, MPVD)) return "mpvd"
+            }
+            return null
+        }
+
+        if (probeBuf != null && probeOffset >= 0L) {
+            checkWindow(probeBuf, probeOffset)?.let { return it }
+        }
+        val tailStart = (totalLength - tail.size.toLong()).coerceAtLeast(0L)
+        checkWindow(tail, tailStart)?.let { return it }
+        checkWindow(head, 0L)?.let { return it }
+        return null
+    }
+
+    fun detectFromHeadAndTail(
+        head: ByteArray,
+        tail: ByteArray,
+        totalLength: Long,
+        probeBuf: ByteArray? = null,
+        probeOffset: Long = -1L
+    ): MotionPhotoDetection {
+        if (head.size < 16 || totalLength < 32L) return MotionPhotoDetection(false, null)
+        val isHeic = isHeicOrAvifHeader(head)
+
+        // 1. HEIC/AVIF embedded `mpvd` box
+        if (isHeic) {
+            if (findIsoBoxOffset(head, MPVD, 12) >= 0 || findIsoBoxOffset(tail, MPVD, 0) >= 0) {
+                return MotionPhotoDetection(true, "heic_mpvd")
+            }
+        }
+
+        val headText = String(head, 0, head.size.coerceAtMost(MAX_SCAN_BYTES), Charsets.ISO_8859_1)
+        val tailText = if (tail !== head) {
+            val tailLen = tail.size.coerceAtMost(MAX_SCAN_BYTES)
+            String(tail, tail.size - tailLen, tailLen, Charsets.ISO_8859_1)
+        } else ""
+        val combinedText = if (tailText.isNotEmpty()) "$headText\n$tailText" else headText
+
+        // 2. Google Motion Photo 1.0: Camera:MotionPhoto="1" + Item:Semantic="MotionPhoto" + valid Item:Length -> ftyp/mpvd
+        if (motionPhotoFlagRegex.containsMatchIn(combinedText) && motionSemanticRegex.containsMatchIn(combinedText)) {
+            val itemLength = extractMotionPhotoItemLength(combinedText)
+            if (itemLength in 1L until totalLength) {
+                val videoOffset = totalLength - itemLength
+                val hit = verifyVideoBoxAtOffset(
+                    head = head,
+                    tail = tail,
+                    totalLength = totalLength,
+                    expectedFileOffset = videoOffset,
+                    probeBuf = probeBuf,
+                    probeOffset = probeOffset,
+                    allowMpvd = true
+                )
+                if (hit == "mpvd" || (hit == "ftyp" && isHeic)) {
+                    return MotionPhotoDetection(true, "heic_mpvd")
+                }
+                if (hit == "ftyp") {
+                    return MotionPhotoDetection(true, "motion_photo_xmp")
+                }
+            }
+        }
+
+        // 3. Legacy GCamera MicroVideo: GCamera:MicroVideo="1" + valid GCamera:MicroVideoOffset -> ftyp
+        if (microVideoFlagRegex.containsMatchIn(combinedText)) {
+            val microOffset = extractMicroVideoOffset(combinedText)
+            if (microOffset in 1L until totalLength) {
+                val videoOffset = totalLength - microOffset
+                val hit = verifyVideoBoxAtOffset(
+                    head = head,
+                    tail = tail,
+                    totalLength = totalLength,
+                    expectedFileOffset = videoOffset,
+                    probeBuf = probeBuf,
+                    probeOffset = probeOffset,
+                    allowMpvd = false
+                )
+                if (hit == "ftyp") {
+                    return MotionPhotoDetection(true, "gcamera_microvideo")
+                }
+            }
+        }
+
+        // 4. Samsung SEF footer (`MotionPhoto_Data` + trailing `ftyp` or `SEFT` footer)
+        val sefTail = indexOfBytes(tail, SEF_MOTION, 0)
+        val sefHead = if (sefTail < 0) indexOfBytes(head, SEF_MOTION, 0) else -1
+        if (sefTail >= 0) {
+            val hasFtypAfter = findIsoBoxOffset(tail, FTYP, sefTail + SEF_MOTION.size) >= 0
+            val hasSeft = indexOfBytes(tail, SEFT, (tail.size - 64).coerceAtLeast(0)) >= 0
+            if (hasFtypAfter || hasSeft) {
+                return MotionPhotoDetection(true, "samsung_sef")
+            }
+        } else if (sefHead >= 0) {
+            val hasFtypAfter = findIsoBoxOffset(head, FTYP, sefHead + SEF_MOTION.size) >= 0 ||
+                findIsoBoxOffset(tail, FTYP, 0) >= 0
+            val hasSeft = indexOfBytes(tail, SEFT, (tail.size - 64).coerceAtLeast(0)) >= 0
+            if (hasFtypAfter || hasSeft) {
+                return MotionPhotoDetection(true, "samsung_sef")
+            }
+        }
+
+        return MotionPhotoDetection(false, null)
+    }
 
     fun detectFromBytes(bytes: ByteArray, length: Int = bytes.size): MotionPhotoDetection {
-        val scanLen = length.coerceAtMost(bytes.size).coerceAtMost(MAX_SCAN_BYTES)
-        if (scanLen < 32) return MotionPhotoDetection(false, null)
-        val text = String(bytes, 0, scanLen, Charsets.ISO_8859_1)
-        if (v2Regex.containsMatchIn(text)) {
-            return MotionPhotoDetection(true, "motion_photo_xmp")
-        }
-        if (v1Regex.containsMatchIn(text)) {
-            return MotionPhotoDetection(true, "gcamera_microvideo")
-        }
-        return MotionPhotoDetection(false, null)
+        val total = length.coerceAtMost(bytes.size)
+        if (total < 32) return MotionPhotoDetection(false, null)
+        val head = if (total > MAX_SCAN_BYTES) bytes.copyOfRange(0, MAX_SCAN_BYTES) else bytes.copyOfRange(0, total)
+        val tail = if (total > MAX_SCAN_BYTES) bytes.copyOfRange(total - MAX_SCAN_BYTES, total) else head
+        val probe = if (total > MAX_SCAN_BYTES * 2) bytes.copyOfRange(0, total) else null
+        return detectFromHeadAndTail(
+            head = head,
+            tail = tail,
+            totalLength = total.toLong(),
+            probeBuf = probe,
+            probeOffset = if (probe != null) 0L else -1L
+        )
     }
 
     fun detectFromFile(file: File): MotionPhotoDetection {
         if (!file.exists() || !file.isFile) return MotionPhotoDetection(false, null)
         return runCatching {
-            val len = file.length().coerceAtMost(MAX_SCAN_BYTES.toLong()).toInt()
-            if (len < 32) return MotionPhotoDetection(false, null)
-            val buf = ByteArray(len)
-            val read = file.inputStream().use { input ->
-                var total = 0
-                while (total < len) {
-                    val n = input.read(buf, total, len - total)
-                    if (n <= 0) break
-                    total += n
+            val totalLength = file.length()
+            if (totalLength < 32L) return MotionPhotoDetection(false, null)
+            java.io.RandomAccessFile(file, "r").use { raf ->
+                val headLen = totalLength.coerceAtMost(MAX_SCAN_BYTES.toLong()).toInt()
+                val head = ByteArray(headLen)
+                raf.seek(0L)
+                raf.readFully(head)
+
+                val tail: ByteArray = if (totalLength > MAX_SCAN_BYTES.toLong()) {
+                    val tailLen = totalLength.coerceAtMost(MAX_SCAN_BYTES.toLong()).toInt()
+                    val t = ByteArray(tailLen)
+                    raf.seek(totalLength - tailLen.toLong())
+                    raf.readFully(t)
+                    t
+                } else {
+                    head
                 }
-                total
+
+                // If XMP declares a video offset between head and tail, seek directly to verify the 64-byte box header
+                var probeBuf: ByteArray? = null
+                var probeOffset = -1L
+                val tailStart = (totalLength - tail.size.toLong()).coerceAtLeast(0L)
+                val headText = String(head, Charsets.ISO_8859_1)
+                val declaredLen = extractMotionPhotoItemLength(headText).takeIf { it > 0L }
+                    ?: extractMicroVideoOffset(headText)
+                if (declaredLen in 1L until totalLength) {
+                    val targetOff = totalLength - declaredLen
+                    if (targetOff >= head.size.toLong() && targetOff < tailStart) {
+                        val pStart = (targetOff - 16L).coerceAtLeast(0L)
+                        val pSize = (totalLength - pStart).coerceAtMost(64L).toInt()
+                        if (pSize >= 8) {
+                            val p = ByteArray(pSize)
+                            raf.seek(pStart)
+                            raf.readFully(p)
+                            probeBuf = p
+                            probeOffset = pStart
+                        }
+                    }
+                }
+
+                detectFromHeadAndTail(
+                    head = head,
+                    tail = tail,
+                    totalLength = totalLength,
+                    probeBuf = probeBuf,
+                    probeOffset = probeOffset
+                )
             }
-            detectFromBytes(buf, read)
         }.getOrDefault(MotionPhotoDetection(false, null))
     }
 }

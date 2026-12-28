@@ -565,7 +565,15 @@ class PhotoHubApiClient(
         masterHash = json.optString("masterHash").takeIf { it.isNotBlank() && !json.isNull("masterHash") },
         savedPath = json.optString("savedPath").takeIf { it.isNotBlank() && !json.isNull("savedPath") },
         originalName = json.optString("originalName").takeIf { it.isNotBlank() && !json.isNull("originalName") },
-        size = if (json.has("size") && !json.isNull("size")) json.optLong("size") else null
+        originalFilename = json.optString("originalFilename").takeIf { it.isNotBlank() && !json.isNull("originalFilename") }
+            ?: json.optString("originalName").takeIf { it.isNotBlank() && !json.isNull("originalName") },
+        size = if (json.has("size") && !json.isNull("size")) json.optLong("size") else null,
+        isLivePhoto = json.optBoolean("isLivePhoto", false),
+        pairedVideoHash = json.optString("pairedVideoHash").takeIf { it.isNotBlank() && !json.isNull("pairedVideoHash") },
+        isMotionPhoto = json.optBoolean("isMotionPhoto", false),
+        motionPhotoFormat = json.optString("motionPhotoFormat").takeIf { it.isNotBlank() && !json.isNull("motionPhotoFormat") },
+        assetRole = json.optString("assetRole").takeIf { it.isNotBlank() && !json.isNull("assetRole") },
+        isTrashed = json.optBoolean("isTrashed", false)
     )
 
     suspend fun checkHash(sha256: String): CheckResponse = withContext(Dispatchers.IO) {
@@ -1665,7 +1673,7 @@ class PhotoHubApiClient(
         allowParallelRanges: Boolean = true,
         onProgress: ((downloadedBytes: Long, totalBytes: Long?) -> Unit)? = null
     ): DownloadedFileResult {
-        val path = "/api/photo/$hash"
+        val path = "/api/photo/$hash?download=1"
         val fallback = if (isVideo) "video_${hash.take(8)}.mp4" else "photo_${hash.take(8)}.jpg"
         // During batch restore with 6 concurrent files, single-stream avoids 24-30 competing range sockets
         // and keeps server disk reads sequential; small files (< 4 MB) also finish faster in 1 keep-alive GET.
@@ -1945,6 +1953,9 @@ class PhotoHubApiClient(
                     }
                 }
             }
+        }
+        if (totalLen != null && totalLen > 0L && downloaded != totalLen) {
+            throw IOException("Truncated download: expected $totalLen bytes from Content-Length, received $downloaded bytes.")
         }
         onProgress?.invoke(downloaded, totalLen)
         return downloaded

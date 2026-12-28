@@ -33,6 +33,7 @@ struct ExportedMaster {
 
 struct ExportedLivePairedVideo {
     let liveGroupId: String
+    let contentIdentifier: String?
     let fileURL: URL
     let sha256: String
     let sizeBytes: Int64
@@ -907,7 +908,8 @@ final class PhotoLibraryService {
         completion: @escaping (Result<ExportedMaster, Error>) -> Void
     ) {
         let resources = PHAssetResource.assetResources(for: asset)
-        guard let resource = Self.pickOriginalResource(from: resources) else {
+        let isLivePhoto = asset.mediaSubtypes.contains(.photoLive)
+        guard let resource = Self.pickOriginalResource(from: resources, isLivePhoto: isLivePhoto) else {
             completion(.failure(PhotoLibraryError.noOriginalResourceFound))
             return
         }
@@ -967,6 +969,39 @@ final class PhotoLibraryService {
         }
     }
 
+    /// Reads Apple's Live Photo `ContentIdentifier` from MakerApple key `"17"` on an image URL.
+    static func extractImageContentIdentifier(from imageURL: URL?) -> String? {
+        guard let imageURL,
+              let src = CGImageSourceCreateWithURL(imageURL as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let makerApple = props[kCGImagePropertyMakerAppleDictionary] as? [String: Any],
+              let contentId = makerApple["17"] as? String else {
+            return nil
+        }
+        let clean = contentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        return clean.isEmpty ? nil : clean
+    }
+
+    /// Reads Apple's Live Photo `ContentIdentifier` from QuickTime metadata on a `.mov` URL.
+    static func extractVideoContentIdentifier(from videoURL: URL?) -> String? {
+        guard let videoURL else { return nil }
+        let avAsset = AVURLAsset(url: videoURL)
+        for item in avAsset.metadata {
+            if let key = item.key as? String,
+               key == "com.apple.quicktime.content.identifier",
+               let val = item.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !val.isEmpty {
+                return val
+            }
+            if item.identifier == .quickTimeMetadataContentIdentifier,
+               let val = item.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !val.isEmpty {
+                return val
+            }
+        }
+        return nil
+    }
+
     /// Reads Apple's Live Photo `ContentIdentifier` from MakerApple key `"17"` on the image,
     /// or `com.apple.quicktime.content.identifier` on the paired `.mov`, falling back to `asset.localIdentifier`.
     static func extractLivePhotoContentIdentifier(
@@ -974,42 +1009,32 @@ final class PhotoLibraryService {
         pairedVideoURL: URL? = nil,
         fallbackAssetId: String
     ) -> String {
-        if let imageURL,
-           let src = CGImageSourceCreateWithURL(imageURL as CFURL, nil),
-           let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
-           let makerApple = props[kCGImagePropertyMakerAppleDictionary] as? [String: Any],
-           let contentId = makerApple["17"] as? String {
-            let clean = contentId.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !clean.isEmpty { return clean }
-        }
-        if let pairedVideoURL {
-            let avAsset = AVURLAsset(url: pairedVideoURL)
-            for item in avAsset.metadata {
-                if let key = item.key as? String,
-                   key == "com.apple.quicktime.content.identifier",
-                   let val = item.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !val.isEmpty {
-                    return val
-                }
-                if item.identifier == .quickTimeMetadataContentIdentifier,
-                   let val = item.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !val.isEmpty {
-                    return val
-                }
-            }
-        }
+        if let imgId = extractImageContentIdentifier(from: imageURL) { return imgId }
+        if let vidId = extractVideoContentIdentifier(from: pairedVideoURL) { return vidId }
         return fallbackAssetId
     }
 
-    /// For Apple Live Photos (`asset.mediaSubtypes.contains(.photoLive)`), exports the untouched
-    /// `.pairedVideo` `.mov` resource before any local compression happens.
+    /// For Apple Live Photos (`asset.mediaSubtypes.contains(.photoLive)`), exports the matching
+    /// paired `.mov` resource before any local compression happens:
+    /// - If both `.fullSizePhoto` and `.fullSizePairedVideo` exist (edited Live Photo), exports
+    ///   `.fullSizePairedVideo` to match `pickOriginalResource(from:isLivePhoto: true)` so edited
+    ///   stills are never mixed with unedited motion clips.
+    /// - Otherwise exports `.pairedVideo`.
+    /// - If both still and `.mov` expose a `ContentIdentifier` and they differ, logs a warning and
+    ///   returns `nil` to abort pairing rather than producing a broken Live Photo.
     func exportLivePhotoPairedVideoAsync(
         for asset: PHAsset,
         primaryImageURL: URL? = nil
     ) async -> ExportedLivePairedVideo? {
         guard asset.mediaSubtypes.contains(.photoLive) else { return nil }
         let resources = PHAssetResource.assetResources(for: asset)
-        guard let pairedRes = resources.first(where: { $0.type == .pairedVideo || $0.type == .fullSizePairedVideo }) else {
+        let hasRenderedEditedPair =
+            resources.contains(where: { $0.type == .fullSizePhoto }) &&
+            resources.contains(where: { $0.type == .fullSizePairedVideo })
+        let pairedRes: PHAssetResource? = hasRenderedEditedPair
+            ? resources.first(where: { $0.type == .fullSizePairedVideo })
+            : (resources.first(where: { $0.type == .pairedVideo }) ?? resources.first(where: { $0.type == .fullSizePairedVideo }))
+        guard let pairedRes else {
             return nil
         }
 
@@ -1046,16 +1071,23 @@ final class PhotoLibraryService {
                         continuation.resume(returning: nil)
                         return
                     }
+                    let imgContentId = Self.extractImageContentIdentifier(from: primaryImageURL)
+                    let vidContentId = Self.extractVideoContentIdentifier(from: tempURL)
+                    if let imgContentId, let vidContentId,
+                       imgContentId.caseInsensitiveCompare(vidContentId) != .orderedSame {
+                        NSLog("[LivePhoto] Warning: ContentIdentifier mismatch between still (%@) and paired video (%@) for asset %@; aborting pairing.", imgContentId, vidContentId, asset.localIdentifier)
+                        try? FileManager.default.removeItem(at: tempURL)
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    let resolvedContentId = imgContentId ?? vidContentId
+                    let liveGroupId = resolvedContentId ?? asset.localIdentifier
                     let sha256 = try ProxyGenerator.computeFileSHA256(url: tempURL)
                     let mimeType = UTType(pairedRes.uniformTypeIdentifier)?.preferredMIMEType ?? "video/quicktime"
-                    let liveGroupId = Self.extractLivePhotoContentIdentifier(
-                        fromImageURL: primaryImageURL,
-                        pairedVideoURL: tempURL,
-                        fallbackAssetId: asset.localIdentifier
-                    )
                     continuation.resume(
                         returning: ExportedLivePairedVideo(
                             liveGroupId: liveGroupId,
+                            contentIdentifier: resolvedContentId,
                             fileURL: tempURL,
                             sha256: sha256,
                             sizeBytes: sizeBytes,
@@ -1591,6 +1623,23 @@ final class PhotoLibraryService {
         masterHash: String? = nil,
         pairedVideoHash: String? = nil
     ) async throws -> String {
+        guard PHAssetCreationRequest.supportsAssetResourceTypes([
+            NSNumber(value: PHAssetResourceType.photo.rawValue),
+            NSNumber(value: PHAssetResourceType.pairedVideo.rawValue),
+        ]) else {
+            throw PhotoLibraryError.proxyReplacementFailed("This device does not support creating Live Photos via PhotoKit.")
+        }
+        let photoSize = Int64((try? FileManager.default.attributesOfItem(atPath: photoURL.path)[.size] as? NSNumber)?.int64Value ?? 0)
+        let videoSize = Int64((try? FileManager.default.attributesOfItem(atPath: pairedVideoURL.path)[.size] as? NSNumber)?.int64Value ?? 0)
+        guard photoSize > 0, videoSize > 0 else {
+            throw PhotoLibraryError.proxyReplacementFailed("Downloaded Live Photo still or motion clip was empty.")
+        }
+        if let imgCid = extractImageContentIdentifier(from: photoURL),
+           let vidCid = extractVideoContentIdentifier(from: pairedVideoURL),
+           imgCid.caseInsensitiveCompare(vidCid) != .orderedSame {
+            throw PhotoLibraryError.proxyReplacementFailed("Live Photo still and motion clip ContentIdentifier metadata do not match.")
+        }
+
         LocalProxyTracker.shared.beginInFlightRestore()
         return try await withCheckedThrowingContinuation { continuation in
             var placeholderId: String?
@@ -1897,8 +1946,18 @@ final class PhotoLibraryService {
         }
     }
 
-    private static func pickOriginalResource(from resources: [PHAssetResource]) -> PHAssetResource? {
-        resources.first(where: { $0.type == .photo || $0.type == .video })
+    private static func pickOriginalResource(from resources: [PHAssetResource], isLivePhoto: Bool = false) -> PHAssetResource? {
+        if isLivePhoto {
+            // If edited (both rendered full-size resources exist), keep the pair consistent
+            if let editedStill = resources.first(where: { $0.type == .fullSizePhoto }),
+               resources.contains(where: { $0.type == .fullSizePairedVideo }) {
+                return editedStill
+            }
+            if let origStill = resources.first(where: { $0.type == .photo }) {
+                return origStill
+            }
+        }
+        return resources.first(where: { $0.type == .photo || $0.type == .video })
             ?? resources.first(where: { $0.type == .fullSizePhoto || $0.type == .fullSizeVideo })
             ?? resources.first
     }

@@ -177,7 +177,14 @@ data class CheckResponse(
     val masterHash: String?,
     val savedPath: String?,
     val originalName: String? = null,
-    val size: Long? = null
+    val originalFilename: String? = null,
+    val size: Long? = null,
+    val isLivePhoto: Boolean = false,
+    val pairedVideoHash: String? = null,
+    val isMotionPhoto: Boolean = false,
+    val motionPhotoFormat: String? = null,
+    val assetRole: String? = null,
+    val isTrashed: Boolean = false
 )
 
 data class UploadConfirmResponse(

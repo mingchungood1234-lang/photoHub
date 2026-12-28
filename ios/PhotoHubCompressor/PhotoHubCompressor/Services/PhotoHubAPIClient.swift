@@ -693,7 +693,17 @@ struct CheckResponse: Decodable {
     let masterHash: String?
     let savedPath: String?
     let originalName: String?
+    let originalFilename: String?
     let size: Int64?
+    let isLivePhoto: Bool?
+    let pairedVideoHash: String?
+    let primaryPhotoHash: String?
+    let isMotionPhoto: Bool?
+    let motionPhotoFormat: String?
+    let assetRole: String?
+    let liveGroupId: String?
+    let contentIdentifier: String?
+    let isTrashed: Bool?
 }
 
 private struct BatchCheckResponse: Decodable {
@@ -3632,6 +3642,7 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         gpsLng: Double? = nil,
         liveGroupId: String? = nil,
         assetRole: String? = nil,
+        contentIdentifier: String? = nil,
         onProgress: @Sendable @escaping (Double) -> Void
     ) async throws -> UploadConfirmResponse {
         let fileSize = Int64((try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
@@ -3648,6 +3659,7 @@ final class PhotoHubAPIClient: @unchecked Sendable {
                     gpsLng: gpsLng,
                     liveGroupId: liveGroupId,
                     assetRole: assetRole,
+                    contentIdentifier: contentIdentifier,
                     onProgress: onProgress
                 )
                 if isFavorite {
@@ -3696,6 +3708,9 @@ final class PhotoHubAPIClient: @unchecked Sendable {
             request.setValue(liveGroupId, forHTTPHeaderField: "X-Live-Group-Id")
             request.setValue(assetRole ?? "primary", forHTTPHeaderField: "X-Asset-Role")
         }
+        if let contentIdentifier, !contentIdentifier.isEmpty {
+            request.setValue(contentIdentifier, forHTTPHeaderField: "X-Content-Identifier")
+        }
 
         let progressDelegate = TaskUploadProgressDelegate(
             allowSelfSignedHTTPS: false,
@@ -3723,6 +3738,7 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         gpsLng: Double? = nil,
         liveGroupId: String? = nil,
         assetRole: String? = nil,
+        contentIdentifier: String? = nil,
         onProgress: @Sendable @escaping (Double) -> Void
     ) async throws -> UploadConfirmResponse {
         let resumeKey = "\(filename)|\(fileSize)|\(expectedSha256.lowercased())"
@@ -3903,6 +3919,9 @@ final class PhotoHubAPIClient: @unchecked Sendable {
             completePayload["liveGroupId"] = liveGroupId
             completePayload["assetRole"] = assetRole ?? "primary"
         }
+        if let contentIdentifier, !contentIdentifier.isEmpty {
+            completePayload["contentIdentifier"] = contentIdentifier
+        }
         completeReq.httpBody = try JSONSerialization.data(withJSONObject: completePayload)
 
         let (compData, compResp) = try await pooledSession.data(for: completeReq)
@@ -3929,6 +3948,7 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         gpsLng: Double? = nil,
         liveGroupId: String? = nil,
         assetRole: String? = nil,
+        contentIdentifier: String? = nil,
         onProgress: @Sendable @escaping (Double) -> Void
     ) async throws -> UploadConfirmResponse {
         let fileSize = Int64((try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
@@ -3967,6 +3987,9 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         if let liveGroupId, !liveGroupId.isEmpty {
             initPayload["liveGroupId"] = liveGroupId
             initPayload["assetRole"] = assetRole ?? "primary"
+        }
+        if let contentIdentifier, !contentIdentifier.isEmpty {
+            initPayload["contentIdentifier"] = contentIdentifier
         }
         initReq.httpBody = try JSONSerialization.data(withJSONObject: initPayload)
 
@@ -4155,6 +4178,9 @@ final class PhotoHubAPIClient: @unchecked Sendable {
                 mpCompleteBody["liveGroupId"] = liveGroupId
                 mpCompleteBody["assetRole"] = assetRole ?? "primary"
             }
+            if let contentIdentifier, !contentIdentifier.isEmpty {
+                mpCompleteBody["contentIdentifier"] = contentIdentifier
+            }
             completeReq.httpBody = try JSONSerialization.data(withJSONObject: mpCompleteBody)
 
             let (compData, compResp) = try await performRequestWithBackoff(completeReq)
@@ -4195,6 +4221,7 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         gpsLng: Double? = nil,
         liveGroupId: String? = nil,
         assetRole: String? = nil,
+        contentIdentifier: String? = nil,
         onProgress: @Sendable @escaping (Double) -> Void
     ) async throws -> UploadConfirmResponse {
         // 1. Request pre-signed PUT URL
@@ -4221,6 +4248,13 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         if let gpsLat, let gpsLng {
             presignPayload["gpsLat"] = gpsLat
             presignPayload["gpsLng"] = gpsLng
+        }
+        if let liveGroupId, !liveGroupId.isEmpty {
+            presignPayload["liveGroupId"] = liveGroupId
+            presignPayload["assetRole"] = assetRole ?? "primary"
+        }
+        if let contentIdentifier, !contentIdentifier.isEmpty {
+            presignPayload["contentIdentifier"] = contentIdentifier
         }
         presignReq.httpBody = try JSONSerialization.data(withJSONObject: presignPayload)
 
@@ -4326,6 +4360,9 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         if let liveGroupId, !liveGroupId.isEmpty {
             confirmPayload["liveGroupId"] = liveGroupId
             confirmPayload["assetRole"] = assetRole ?? "primary"
+        }
+        if let contentIdentifier, !contentIdentifier.isEmpty {
+            confirmPayload["contentIdentifier"] = contentIdentifier
         }
         confirmReq.httpBody = try JSONSerialization.data(withJSONObject: confirmPayload)
 

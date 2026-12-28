@@ -6,17 +6,30 @@
  * Reads from: `req.userContext.hashIndex` (`models/hashIndexModel.js`).
  * Why it exists: Before uploading a giant photo or video, the phone sends its SHA-256 hash here.
  * If the server already has the master (or recognizes it as a compressed proxy), the phone skips
- * uploading and immediately learns `canReplaceWithProxy`, `hasProxy`, or `isProtectedOriginal`.
+ * uploading and immediately learns `canReplaceWithProxy`, `hasProxy`, `isProtectedOriginal`,
+ * and Live/Motion Photo pairing state (`isLivePhoto`, `pairedVideoHash`, `isMotionPhoto`, `isTrashed`).
  */
 
-function formatCheckPayload(lookupResult, reqHash, folderName) {
-  const record = lookupResult.record;
-  const exists = lookupResult.status !== 'missing';
-  const isMaster = lookupResult.status === 'master';
-  const isProxy = lookupResult.status === 'proxy';
-  const keepOriginalOnDevice = Boolean(record && record.keepOriginalOnDevice);
-  const hasProxy = Boolean(record && record.proxyHash);
-  const proxySize = (record && (record.proxySize || record.videoProxySize)) || null;
+function formatCheckPayload(lookupResult, reqHash, folderName, { trashedLookup = null } = {}) {
+  const activeRecord = lookupResult && lookupResult.record;
+  const trashedRecord = !activeRecord && trashedLookup && trashedLookup.record ? trashedLookup.record : null;
+  const record = activeRecord || trashedRecord;
+  const isTrashed = Boolean(trashedRecord && trashedRecord.deletedAt);
+  const exists = Boolean(lookupResult && lookupResult.status !== 'missing');
+  const isMaster = Boolean(lookupResult && lookupResult.status === 'master');
+  const isProxy = Boolean(lookupResult && lookupResult.status === 'proxy');
+  const keepOriginalOnDevice = Boolean(activeRecord && activeRecord.keepOriginalOnDevice);
+  const hasProxy = Boolean(activeRecord && activeRecord.proxyHash);
+  const proxySize = (activeRecord && (activeRecord.proxySize || activeRecord.videoProxySize)) || null;
+  const pairedVideoHash = record && record.pairedVideoHash ? record.pairedVideoHash : null;
+  const isLivePhoto = Boolean(record && record.isLivePhoto && pairedVideoHash);
+  const isMotionPhoto = Boolean(record && record.isMotionPhoto);
+  const motionPhotoFormat = (record && record.motionPhotoFormat) || null;
+  const assetRole = (record && record.assetRole) || (record ? 'primary' : null);
+  const liveGroupId = (record && record.liveGroupId) || null;
+  const contentIdentifier = (record && record.contentIdentifier) || null;
+  const originalName = record ? (record.originalName || null) : null;
+
   return {
     exists,
     isMaster,
@@ -27,24 +40,47 @@ function formatCheckPayload(lookupResult, reqHash, folderName) {
     keepOriginalOnDevice,
     canDelete: isMaster && !keepOriginalOnDevice,
     canReplaceWithProxy: isMaster && !keepOriginalOnDevice,
-    masterHash: lookupResult.masterHash,
+    masterHash: (lookupResult && lookupResult.masterHash) || (trashedLookup && trashedLookup.masterHash) || null,
     ...(folderName !== undefined ? { userFolder: folderName } : {}),
     ...(reqHash !== undefined ? { hash: reqHash } : {}),
-    savedPath: record ? record.relativePath : null,
-    originalName: record ? (record.originalName || null) : null,
+    savedPath: activeRecord ? activeRecord.relativePath : null,
+    originalName,
+    originalFilename: originalName,
     size: record && Number.isFinite(record.size) ? record.size : null,
+    isLivePhoto,
+    pairedVideoHash,
+    primaryPhotoHash: (record && record.primaryPhotoHash) || null,
+    isMotionPhoto,
+    motionPhotoFormat,
+    assetRole,
+    liveGroupId,
+    contentIdentifier,
+    isTrashed,
+    inTrash: isTrashed,
   };
 }
 
 function createCheckController() {
+  async function lookupWithTrashFallback(hashIndex, normalized) {
+    const lookupResult = await hashIndex.lookup(normalized);
+    if (lookupResult.status !== 'missing') {
+      return { lookupResult, trashedLookup: null };
+    }
+    const trashedLookup = await hashIndex.lookup(normalized, { includeTrashed: true });
+    if (trashedLookup.status !== 'missing' && trashedLookup.record && trashedLookup.record.deletedAt) {
+      return { lookupResult, trashedLookup };
+    }
+    return { lookupResult, trashedLookup: null };
+  }
+
   async function checkSingleHash(req, res, rawHash) {
     try {
       const { hashIndex, folderName } = req.userContext;
       const normalized = String(rawHash || '').trim().toLowerCase();
-      const lookupResult = await hashIndex.lookup(normalized);
+      const { lookupResult, trashedLookup } = await lookupWithTrashFallback(hashIndex, normalized);
       return res.json({
         success: true,
-        ...formatCheckPayload(lookupResult, normalized, folderName),
+        ...formatCheckPayload(lookupResult, normalized, folderName, { trashedLookup }),
       });
     } catch (err) {
       return res.status(500).json({
@@ -97,8 +133,8 @@ function createCheckController() {
         for (const rawHash of hashes) {
           if (typeof rawHash !== 'string' || !rawHash.trim()) continue;
           const normalized = rawHash.trim().toLowerCase();
-          const lookupResult = await hashIndex.lookup(normalized);
-          results[normalized] = formatCheckPayload(lookupResult, undefined, undefined);
+          const { lookupResult, trashedLookup } = await lookupWithTrashFallback(hashIndex, normalized);
+          results[normalized] = formatCheckPayload(lookupResult, undefined, undefined, { trashedLookup });
         }
 
         return res.json({

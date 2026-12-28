@@ -1106,12 +1106,14 @@ class MediaLibraryService(private val context: Context) {
         isVideo: Boolean,
         originalFilename: String,
         creationDateMs: Long?,
+        expectedSizeBytes: Long? = null,
         beforePublishPending: ((insertedUri: String) -> Unit)? = null
     ): String = saveFileToGallery(
         file = file,
         isVideo = isVideo,
         displayName = originalFilename,
         creationDateMs = creationDateMs,
+        expectedSizeBytes = expectedSizeBytes,
         beforePublishPending = beforePublishPending
     )
 
@@ -1256,10 +1258,18 @@ class MediaLibraryService(private val context: Context) {
         isVideo: Boolean,
         displayName: String,
         creationDateMs: Long?,
+        expectedSizeBytes: Long? = null,
         beforePublishPending: ((insertedUri: String) -> Unit)? = null
     ): String = withContext(Dispatchers.IO) {
         val tracker = LocalProxyTracker.getInstance(context)
         val resolver = context.contentResolver
+        val sourceLength = file.length()
+        if (sourceLength <= 0L) {
+            throw IOException("Cannot save empty media file to Gallery.")
+        }
+        if (expectedSizeBytes != null && expectedSizeBytes > 0L && sourceLength != expectedSizeBytes) {
+            throw IOException("Downloaded file size mismatch: expected $expectedSizeBytes bytes, got $sourceLength bytes.")
+        }
         val inferred = ShareUtils.inferMimeType(file, fallbackName = displayName)
         val mime = if (isVideo) {
             if (inferred.startsWith("video/")) inferred else "video/mp4"
@@ -1271,12 +1281,28 @@ class MediaLibraryService(private val context: Context) {
         } else {
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI
         }
+        val orientationDegrees: Int? = if (!isVideo) {
+            runCatching {
+                when (androidx.exifinterface.media.ExifInterface(file).getAttributeInt(
+                    androidx.exifinterface.media.ExifInterface.TAG_ORIENTATION,
+                    androidx.exifinterface.media.ExifInterface.ORIENTATION_NORMAL
+                )) {
+                    androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                    androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                    androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                    else -> 0
+                }
+            }.getOrNull()
+        } else null
 
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
             put(MediaStore.MediaColumns.MIME_TYPE, mime)
             if (creationDateMs != null && creationDateMs > 0L) {
                 put(MediaStore.MediaColumns.DATE_TAKEN, creationDateMs)
+            }
+            if (!isVideo && orientationDegrees != null) {
+                put(MediaStore.Images.ImageColumns.ORIENTATION, orientationDegrees)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val relDir = if (isVideo) {
@@ -1304,10 +1330,13 @@ class MediaLibraryService(private val context: Context) {
         try {
             val out = resolver.openOutputStream(insertedUri)
                 ?: throw IOException("Could not open MediaStore output stream.")
-            out.use { output ->
+            val bytesWritten = out.use { output ->
                 file.inputStream().use { input ->
                     input.copyTo(output, bufferSize = 256 * 1024)
                 }
+            }
+            if (bytesWritten != sourceLength) {
+                throw IOException("Incomplete MediaStore write: expected $sourceLength bytes, wrote $bytesWritten bytes.")
             }
             // Persist tracker record BEFORE flipping IS_PENDING = 0 so ContentObserver & WorkManager never race
             beforePublishPending?.invoke(uriStr)

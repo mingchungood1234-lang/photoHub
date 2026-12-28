@@ -11516,17 +11516,30 @@ test('96. Tier 1 Motion Handling: XMP scanner, static-only proxy guards, paired_
   const { detectMotionPhotoFromBuffer } = require('../src/services/motionPhotoService');
   resetHomeNodeHealthCache();
 
-  // 1. Unit-test XMP scanner directly: v1, v2, and normal JPEG
-  const v1Buf = Buffer.from(
-    '\xff\xd8\xff\xe1\x00\x80http://ns.adobe.com/xap/1.0/\0<rdf:Description GCamera:MicroVideo="1" GCamera:MicroVideoOffset="12345"/>'
-  );
+  // 1. Unit-test XMP + EOF box verifier directly: v1, v2, stale XMP, and normal JPEG
+  const sampleMp4Box = Buffer.from([
+    0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70,
+    0x6d, 0x70, 0x34, 0x32, 0x00, 0x00, 0x00, 0x00,
+    0x6d, 0x70, 0x34, 0x32, 0x69, 0x73, 0x6f, 0x6d,
+  ]);
+  const v1Buf = Buffer.concat([
+    Buffer.from(
+      `\xff\xd8\xff\xe1\x00\x80http://ns.adobe.com/xap/1.0/\0<rdf:Description GCamera:MicroVideo="1" GCamera:MicroVideoOffset="${sampleMp4Box.length}"/>\xff\xd9`,
+      'latin1'
+    ),
+    sampleMp4Box,
+  ]);
   const v1Res = detectMotionPhotoFromBuffer(v1Buf);
   assert.equal(v1Res.isMotionPhoto, true);
   assert.equal(v1Res.motionPhotoFormat, 'gcamera_microvideo');
 
-  const v2Buf = Buffer.from(
-    '\xff\xd8\xff\xe1\x00\x90http://ns.adobe.com/xap/1.0/\0<rdf:Description Camera:MotionPhoto="1" Item:Semantic="MotionPhoto"/>'
-  );
+  const v2Buf = Buffer.concat([
+    Buffer.from(
+      `\xff\xd8\xff\xe1\x00\x90http://ns.adobe.com/xap/1.0/\0<rdf:Description Camera:MotionPhoto="1" Item:Semantic="MotionPhoto" Item:Length="${sampleMp4Box.length}"/>\xff\xd9`,
+      'latin1'
+    ),
+    sampleMp4Box,
+  ]);
   const v2Res = detectMotionPhotoFromBuffer(v2Buf);
   assert.equal(v2Res.isMotionPhoto, true);
   assert.equal(v2Res.motionPhotoFormat, 'motion_photo_xmp');
@@ -11540,16 +11553,20 @@ test('96. Tier 1 Motion Handling: XMP scanner, static-only proxy guards, paired_
   assert.equal(normalRes.isMotionPhoto, false);
   assert.equal(normalRes.motionPhotoFormat, null);
 
-  // Build a realistic Android Motion Photo JPEG: valid JPEG + APP1 XMP Camera:MotionPhoto="1" + trailing MP4 bytes after EOI
+  // Build a realistic Android Motion Photo JPEG: valid JPEG + APP1 XMP Camera:MotionPhoto="1" + Item:Length + trailing MP4 bytes after EOI
+  const trailingMp4 = Buffer.from([
+    0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70,
+    0x6d, 0x70, 0x34, 0x32, 0x4d, 0x4f, 0x56, 0x49,
+    0x00, 0x00, 0x00, 0x08, 0x66, 0x72, 0x65, 0x65,
+  ]);
   const xmpPayload = Buffer.from(
-    'http://ns.adobe.com/xap/1.0/\0<x:xmpmeta><rdf:RDF><rdf:Description Camera:MotionPhoto="1" Item:Semantic="MotionPhoto"/></rdf:RDF></x:xmpmeta>',
+    `http://ns.adobe.com/xap/1.0/\0<x:xmpmeta><rdf:RDF><rdf:Description Camera:MotionPhoto="1" Item:Semantic="MotionPhoto" Item:Length="${trailingMp4.length}"/></rdf:RDF></x:xmpmeta>`,
     'latin1'
   );
   const app1Header = Buffer.alloc(4);
   app1Header[0] = 0xff;
   app1Header[1] = 0xe1;
   app1Header.writeUInt16BE(xmpPayload.length + 2, 2);
-  const trailingMp4 = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32, 0x4d, 0x4f, 0x56, 0x49]);
   const motionPhotoBytes = Buffer.concat([
     normalJpg.subarray(0, 2),
     app1Header,
@@ -11687,4 +11704,252 @@ test('96. Tier 1 Motion Handling: XMP scanner, static-only proxy guards, paired_
   const dlOrig = await gwCtx.request(`/api/photo/${motionSha}?download=1`, { headers });
   assert.equal(dlOrig.status, 200);
   assert.deepEqual(dlOrig.buffer, motionPhotoBytes);
+});
+
+test('97. End-to-end Live Photo pairing/healing, strict Motion Photo verification, /api/check & fail-closed offline', async (t) => {
+  const { resetHomeNodeHealthCache } = require('../src/services/homeNodeService');
+  const { detectMotionPhotoFromBuffer } = require('../src/services/motionPhotoService');
+  resetHomeNodeHealthCache();
+
+  // 1. Strict Motion Photo verification: reject stale XMP without trailing video, accept v1/v2/heic_mpvd/samsung_sef
+  const staleV2 = Buffer.from(
+    '\xff\xd8\xff\xe1\x00\x90http://ns.adobe.com/xap/1.0/\0<rdf:Description Camera:MotionPhoto="1" Item:Semantic="MotionPhoto" Item:Length="24"/>\xff\xd9',
+    'latin1'
+  );
+  assert.equal(detectMotionPhotoFromBuffer(staleV2).isMotionPhoto, false, 'Stale Camera:MotionPhoto="1" with no trailing ftyp must be rejected');
+
+  const staleV1 = Buffer.from(
+    '\xff\xd8\xff\xe1\x00\x90http://ns.adobe.com/xap/1.0/\0<rdf:Description GCamera:MicroVideo="1" GCamera:MicroVideoOffset="24"/>\xff\xd9',
+    'latin1'
+  );
+  assert.equal(detectMotionPhotoFromBuffer(staleV1).isMotionPhoto, false, 'Stale GCamera:MicroVideo="1" with no trailing ftyp must be rejected');
+
+  const heicMpvd = Buffer.concat([
+    Buffer.from([0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63, 0x00, 0x00, 0x00, 0x00, 0x6d, 0x69, 0x66, 0x31]),
+    Buffer.from([0x00, 0x00, 0x00, 0x10, 0x6d, 0x70, 0x76, 0x64, 0x00, 0x00, 0x00, 0x08, 0x66, 0x72, 0x65, 0x65]),
+  ]);
+  const heicRes = detectMotionPhotoFromBuffer(heicMpvd);
+  assert.equal(heicRes.isMotionPhoto, true);
+  assert.equal(heicRes.motionPhotoFormat, 'heic_mpvd');
+
+  const samsungSef = Buffer.concat([
+    Buffer.from('\xff\xd8\xff\xe0\x00\x10JFIF\0\x01\x01\0\0\x01\0\x01\0\0\xff\xd9MotionPhoto_Data', 'latin1'),
+    Buffer.from([0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32, 0x00, 0x00, 0x00, 0x00, 0x69, 0x73, 0x6f, 0x6d]),
+    Buffer.from('SEFT', 'ascii'),
+  ]);
+  const sefRes = detectMotionPhotoFromBuffer(samsungSef);
+  assert.equal(sefRes.isMotionPhoto, true);
+  assert.equal(sefRes.motionPhotoFormat, 'samsung_sef');
+
+  // 2. Spin up Home Node + Gateway in fail-closed hybrid mode
+  const NODE_KEY = 'e2e-motion-live-key-97';
+  const nodeCtx = await startTestServer({ homeNodeApiKey: NODE_KEY, rateLimitEnabled: false });
+  const nodeServer = http.createServer(nodeCtx.app);
+  await new Promise((r) => nodeServer.listen(0, '127.0.0.1', r));
+  const liveNodeUrl = `http://127.0.0.1:${nodeServer.address().port}`;
+
+  const gwCtx = await startTestServer({
+    userKeys: 'mc_97:mingchun',
+    storageMode: 'hybrid',
+    homeNodeUrl: liveNodeUrl,
+    homeNodeApiKey: NODE_KEY,
+    homeNodeAllowedUsers: 'mingchun',
+    hybridPrimaryTarget: 'home_node',
+    hybridFallbackToS3: false,
+    rateLimitEnabled: false,
+  });
+
+  t.after(async () => {
+    resetHomeNodeHealthCache();
+    if (typeof nodeServer.closeAllConnections === 'function') nodeServer.closeAllConnections();
+    await new Promise((r) => nodeServer.close(r));
+    await gwCtx.cleanup();
+    await nodeCtx.cleanup();
+  });
+
+  const headers = { 'X-API-Key': 'mc_97' };
+
+  // 3. Reverse upload order (paired_video FIRST, then primary) using contentIdentifier
+  const revMovBytes = Buffer.from('REV-LIVE-MOV-97-DATA');
+  const revMovSha = crypto.createHash('sha256').update(revMovBytes).digest('hex');
+  const revStillBytes = Buffer.from('\xff\xd8\xff\xe0\x00\x10JFIF-REV-STILL-97\xff\xd9', 'latin1');
+  const revStillSha = crypto.createHash('sha256').update(revStillBytes).digest('hex');
+
+  assert.equal(
+    (
+      await gwCtx.request('/api/upload', {
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Type': 'video/quicktime',
+          'X-File-Name': 'IMG_REV_97.MOV',
+          'X-File-Sha256': revMovSha,
+          'X-Content-Identifier': 'UUID-REV-PAIR-97',
+          'X-Asset-Role': 'paired_video',
+        },
+        body: revMovBytes,
+      })
+    ).status,
+    200
+  );
+  assert.equal(
+    (
+      await gwCtx.request('/api/upload', {
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Type': 'image/jpeg',
+          'X-File-Name': 'IMG_REV_97.HEIC',
+          'X-File-Sha256': revStillSha,
+          'X-Content-Identifier': 'UUID-REV-PAIR-97',
+          'X-Asset-Role': 'primary',
+        },
+        body: revStillBytes,
+      })
+    ).status,
+    200
+  );
+
+  // 4. Incomplete Live Photo heal via /api/check (still uploaded first -> /api/check reports pairedVideoHash: null -> upload .mov -> paired!)
+  const healStillBytes = Buffer.from('\xff\xd8\xff\xe0\x00\x10JFIF-HEAL-STILL-97\xff\xd9', 'latin1');
+  const healStillSha = crypto.createHash('sha256').update(healStillBytes).digest('hex');
+  const healMovBytes = Buffer.from('HEAL-MOV-97-DATA');
+  const healMovSha = crypto.createHash('sha256').update(healMovBytes).digest('hex');
+
+  assert.equal(
+    (
+      await gwCtx.request('/api/upload', {
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Type': 'image/jpeg',
+          'X-File-Name': 'IMG_HEAL_97.HEIC',
+          'X-File-Sha256': healStillSha,
+          'X-Live-Group-Id': 'HEAL-GROUP-97',
+          'X-Asset-Role': 'primary',
+        },
+        body: healStillBytes,
+      })
+    ).status,
+    200
+  );
+
+  const checkBeforeHeal = await (await gwCtx.request(`/api/check/${healStillSha}`, { headers })).json();
+  assert.equal(checkBeforeHeal.exists, true);
+  assert.equal(checkBeforeHeal.isLivePhoto, false);
+  assert.equal(checkBeforeHeal.pairedVideoHash, null);
+  assert.equal(checkBeforeHeal.isTrashed, false);
+
+  assert.equal(
+    (
+      await gwCtx.request('/api/upload', {
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Type': 'video/quicktime',
+          'X-File-Name': 'IMG_HEAL_97.MOV',
+          'X-File-Sha256': healMovSha,
+          'X-Live-Group-Id': 'HEAL-GROUP-97',
+          'X-Asset-Role': 'paired_video',
+        },
+        body: healMovBytes,
+      })
+    ).status,
+    200
+  );
+
+  const checkAfterHeal = await (await gwCtx.request(`/api/check/${healStillSha}`, { headers })).json();
+  assert.equal(checkAfterHeal.exists, true);
+  assert.equal(checkAfterHeal.isLivePhoto, true);
+  assert.equal(checkAfterHeal.pairedVideoHash, healMovSha);
+
+  // 5. Upload Samsung SEF Motion Photo with Pixel-style filename & verify GET /api/photos + exact-byte download
+  const mpSha = crypto.createHash('sha256').update(samsungSef).digest('hex');
+  assert.equal(
+    (
+      await gwCtx.request('/api/upload', {
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Type': 'image/jpeg',
+          'X-File-Name': 'PXL_20261205_123456.MP.jpg',
+          'X-File-Sha256': mpSha,
+        },
+        body: samsungSef,
+      })
+    ).status,
+    200
+  );
+
+  const listRes = await gwCtx.request('/api/photos', { headers });
+  assert.equal(listRes.status, 200);
+  assert.equal(listRes.headers['cache-control'], 'no-store');
+  const listBody = await listRes.json();
+  // Exactly 3 items (2 Live Photo stills + 1 Motion Photo; both paired_video records excluded)
+  assert.equal(listBody.photos.length, 3);
+  const revItem = listBody.photos.find((p) => p.hash === revStillSha);
+  const mpItem = listBody.photos.find((p) => p.hash === mpSha);
+  assert.equal(revItem.isLivePhoto, true);
+  assert.equal(revItem.pairedVideoHash, revMovSha);
+  assert.equal(mpItem.isMotionPhoto, true);
+  assert.equal(mpItem.motionPhotoFormat, 'samsung_sef');
+  assert.equal(mpItem.originalFilename, 'PXL_20261205_123456.MP.jpg');
+
+  const dlRes = await gwCtx.request(`/api/photo/${mpSha}?download=1`, { headers });
+  assert.equal(dlRes.status, 200);
+  assert.equal(Number(dlRes.headers['content-length']), samsungSef.length);
+  assert.match(String(dlRes.headers['content-disposition'] || ''), /PXL_20261205_123456\.MP\.jpg/);
+  assert.deepEqual(dlRes.buffer, samsungSef);
+
+  // 6. Cascading trash -> /api/check reports isTrashed: true -> restore -> permanent delete
+  assert.equal(
+    (
+      await gwCtx.request('/api/photos/trash', {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hashes: [revStillSha] }),
+      })
+    ).status,
+    200
+  );
+  const checkTrashedStill = await (await gwCtx.request(`/api/check/${revStillSha}`, { headers })).json();
+  assert.equal(checkTrashedStill.exists, false);
+  assert.equal(checkTrashedStill.isTrashed, true);
+  const checkTrashedMov = await (await gwCtx.request(`/api/check/${revMovSha}`, { headers })).json();
+  assert.equal(checkTrashedMov.exists, false);
+  assert.equal(checkTrashedMov.isTrashed, true);
+
+  assert.equal(
+    (
+      await gwCtx.request('/api/photos/trash/restore', {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hashes: [revStillSha] }),
+      })
+    ).status,
+    200
+  );
+  const checkRestoredStill = await (await gwCtx.request(`/api/check/${revStillSha}`, { headers })).json();
+  assert.equal(checkRestoredStill.exists, true);
+  assert.equal(checkRestoredStill.isTrashed, false);
+
+  // 7. Fail-closed 503 HOME_NODE_OFFLINE when node1 goes offline
+  if (typeof nodeServer.closeAllConnections === 'function') nodeServer.closeAllConnections();
+  await new Promise((r) => nodeServer.close(r));
+  resetHomeNodeHealthCache();
+
+  const offlineBytes = Buffer.from('\xff\xd8\xff\xe0OFFLINE-97\xff\xd9', 'latin1');
+  const offlineSha = crypto.createHash('sha256').update(offlineBytes).digest('hex');
+  const offlineRes = await gwCtx.request('/api/upload', {
+    method: 'POST',
+    headers: {
+      ...headers,
+      'Content-Type': 'image/jpeg',
+      'X-File-Name': 'OFFLINE_97.jpg',
+      'X-File-Sha256': offlineSha,
+    },
+    body: offlineBytes,
+  });
+  assert.equal(offlineRes.status, 503);
+  assert.equal((await offlineRes.json()).code, 'HOME_NODE_OFFLINE');
 });
