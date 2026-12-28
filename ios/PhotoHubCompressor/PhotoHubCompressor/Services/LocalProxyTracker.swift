@@ -160,6 +160,18 @@ final class LocalProxyTracker {
         lock.unlock()
     }
 
+    func endInFlightRestore(localIdentifiers: [String]) {
+        lock.lock()
+        activeRestoreOperationsCount = max(0, activeRestoreOperationsCount - 1)
+        for raw in localIdentifiers {
+            let id = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !id.isEmpty {
+                inFlightRestoredLocalIDs.remove(id)
+            }
+        }
+        lock.unlock()
+    }
+
     func isInFlightRestored(assetId: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }

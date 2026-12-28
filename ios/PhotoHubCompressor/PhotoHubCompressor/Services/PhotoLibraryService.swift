@@ -1735,16 +1735,10 @@ final class PhotoLibraryService {
                             pairedVideoHash: item.photo.pairedVideoHash
                         )
                     }
-                    for id in placeholderIds where !id.isEmpty {
-                        LocalProxyTracker.shared.endInFlightRestore(localIdentifier: id)
-                    }
-                    LocalProxyTracker.shared.endInFlightRestore()
+                    LocalProxyTracker.shared.endInFlightRestore(localIdentifiers: placeholderIds)
                     continuation.resume(returning: placeholderIds)
                 } else {
-                    for id in placeholderIds where !id.isEmpty {
-                        LocalProxyTracker.shared.endInFlightRestore(localIdentifier: id)
-                    }
-                    LocalProxyTracker.shared.endInFlightRestore()
+                    LocalProxyTracker.shared.endInFlightRestore(localIdentifiers: placeholderIds)
                     let msg = error?.localizedDescription ?? "Unknown error"
                     continuation.resume(throwing: PhotoLibraryError.proxyReplacementFailed(msg))
                 }

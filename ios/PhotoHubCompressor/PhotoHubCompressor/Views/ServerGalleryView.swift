@@ -4169,9 +4169,11 @@ private struct ServerPhotoDetailView: View {
                 deviceProxySize: currentPhoto.deviceProxySize,
                 deviceProxyMime: currentPhoto.deviceProxyMime,
                 isLivePhoto: currentPhoto.isLivePhoto,
-                pairedVideoHash: currentPhoto.pairedVideoHash
+                pairedVideoHash: currentPhoto.pairedVideoHash,
+                isMotionPhoto: currentPhoto.isMotionPhoto,
+                motionPhotoFormat: currentPhoto.motionPhotoFormat
             )
-            onPhotoUpdated(updated)
+            replaceCurrentPhoto(updated)
             saveMessage = "Restored full Live Photo to Apple Photos."
         } catch {
             saveMessage = "Live Photo restore failed: \(error.localizedDescription)"
@@ -5092,7 +5094,7 @@ private struct RestoreMissingProxiesSheetView: View {
                     missing.append(photo)
                 }
             }
-            allMissingItems = AsyncBatchHelpers.sortServerPhotosOldestFirst(missing)
+            allMissingItems = PhotoChronologicalOrder.sortServerPhotosOldestFirst(missing)
             alreadyOnPhoneCount = presentCount
         } catch {
             scanError = error.localizedDescription
