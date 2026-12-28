@@ -6,6 +6,7 @@ import Security
 enum APIClientError: LocalizedError {
     case invalidServerURL
     case httpError(Int, String)
+    case homeNodeOffline(String)
     case checksumNotConfirmed(String)
     case invalidResponse
 
@@ -15,6 +16,8 @@ enum APIClientError: LocalizedError {
             return "Server connection is not configured for this build."
         case .httpError(let code, let message):
             return "Server returned HTTP \(code): \(message)"
+        case .homeNodeOffline(let message):
+            return message.isEmpty ? "Home storage node is offline." : message
         case .checksumNotConfirmed(let detail):
             return "Backend did not confirm master checksum: \(detail)"
         case .invalidResponse:
@@ -108,6 +111,13 @@ struct ServerPhoto: Codable, Identifiable, Hashable, Sendable {
     var hasOriginal: Bool? = nil
     var isProxiedOnDevice: Bool? = nil
     var createdAt: String? = nil
+    var hasDeviceProxy: Bool? = nil
+    var deviceProxySize: Int64? = nil
+    var deviceProxyMime: String? = nil
+    var isLivePhoto: Bool? = nil
+    var pairedVideoHash: String? = nil
+    var isMotionPhoto: Bool? = nil
+    var motionPhotoFormat: String? = nil
 
     private enum CodingKeys: String, CodingKey {
         case hash, originalName, size, photoDate, takenAt, uploadedAt, savedPath
@@ -115,6 +125,8 @@ struct ServerPhoto: Codable, Identifiable, Hashable, Sendable {
         case keepOriginalOnDevice, isFavorite, deletedAt, daysRemaining
         case cameraModel, gpsLat, gpsLng, locationLabel, albumIds
         case hasOriginal, isProxiedOnDevice, createdAt
+        case hasDeviceProxy, deviceProxySize, deviceProxyMime, isLivePhoto, pairedVideoHash
+        case isMotionPhoto, motionPhotoFormat
     }
 
     init(
@@ -142,7 +154,14 @@ struct ServerPhoto: Codable, Identifiable, Hashable, Sendable {
         albumIds: [String]? = nil,
         hasOriginal: Bool? = nil,
         isProxiedOnDevice: Bool? = nil,
-        createdAt: String? = nil
+        createdAt: String? = nil,
+        hasDeviceProxy: Bool? = nil,
+        deviceProxySize: Int64? = nil,
+        deviceProxyMime: String? = nil,
+        isLivePhoto: Bool? = nil,
+        pairedVideoHash: String? = nil,
+        isMotionPhoto: Bool? = nil,
+        motionPhotoFormat: String? = nil
     ) {
         self.hash = hash
         self.originalName = originalName
@@ -169,6 +188,13 @@ struct ServerPhoto: Codable, Identifiable, Hashable, Sendable {
         self.hasOriginal = hasOriginal
         self.isProxiedOnDevice = isProxiedOnDevice
         self.createdAt = createdAt
+        self.hasDeviceProxy = hasDeviceProxy
+        self.deviceProxySize = deviceProxySize
+        self.deviceProxyMime = deviceProxyMime
+        self.isLivePhoto = isLivePhoto
+        self.pairedVideoHash = pairedVideoHash
+        self.isMotionPhoto = isMotionPhoto
+        self.motionPhotoFormat = motionPhotoFormat
     }
 
     init(from decoder: Decoder) throws {
@@ -210,9 +236,24 @@ struct ServerPhoto: Codable, Identifiable, Hashable, Sendable {
         self.hasOriginal = try? c.decodeIfPresent(Bool.self, forKey: .hasOriginal)
         self.isProxiedOnDevice = try? c.decodeIfPresent(Bool.self, forKey: .isProxiedOnDevice)
         self.createdAt = try? c.decodeIfPresent(String.self, forKey: .createdAt)
+        self.hasDeviceProxy = try? c.decodeIfPresent(Bool.self, forKey: .hasDeviceProxy)
+        self.deviceProxySize = try? c.decodeIfPresent(Int64.self, forKey: .deviceProxySize)
+        self.deviceProxyMime = try? c.decodeIfPresent(String.self, forKey: .deviceProxyMime)
+        self.isLivePhoto = try? c.decodeIfPresent(Bool.self, forKey: .isLivePhoto)
+        self.pairedVideoHash = try? c.decodeIfPresent(String.self, forKey: .pairedVideoHash)
+        self.isMotionPhoto = try? c.decodeIfPresent(Bool.self, forKey: .isMotionPhoto)
+        self.motionPhotoFormat = try? c.decodeIfPresent(String.self, forKey: .motionPhotoFormat)
     }
 
     var id: String { hash }
+
+    var isLivePhotoAsset: Bool {
+        isLivePhoto == true && !(pairedVideoHash ?? "").isEmpty
+    }
+
+    var isMotionPhotoAsset: Bool {
+        isMotionPhoto == true
+    }
 
     var isProtectedOriginal: Bool {
         keepOriginalOnDevice == true
@@ -3589,6 +3630,8 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         isFavorite: Bool = false,
         gpsLat: Double? = nil,
         gpsLng: Double? = nil,
+        liveGroupId: String? = nil,
+        assetRole: String? = nil,
         onProgress: @Sendable @escaping (Double) -> Void
     ) async throws -> UploadConfirmResponse {
         let fileSize = Int64((try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
@@ -3603,6 +3646,8 @@ final class PhotoHubAPIClient: @unchecked Sendable {
                     expectedSha256: expectedSha256,
                     gpsLat: gpsLat,
                     gpsLng: gpsLng,
+                    liveGroupId: liveGroupId,
+                    assetRole: assetRole,
                     onProgress: onProgress
                 )
                 if isFavorite {
@@ -3647,6 +3692,10 @@ final class PhotoHubAPIClient: @unchecked Sendable {
             request.setValue(String(gpsLat), forHTTPHeaderField: "X-GPS-Lat")
             request.setValue(String(gpsLng), forHTTPHeaderField: "X-GPS-Lng")
         }
+        if let liveGroupId, !liveGroupId.isEmpty {
+            request.setValue(liveGroupId, forHTTPHeaderField: "X-Live-Group-Id")
+            request.setValue(assetRole ?? "primary", forHTTPHeaderField: "X-Asset-Role")
+        }
 
         let progressDelegate = TaskUploadProgressDelegate(
             allowSelfSignedHTTPS: false,
@@ -3672,6 +3721,8 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         expectedSha256: String,
         gpsLat: Double? = nil,
         gpsLng: Double? = nil,
+        liveGroupId: String? = nil,
+        assetRole: String? = nil,
         onProgress: @Sendable @escaping (Double) -> Void
     ) async throws -> UploadConfirmResponse {
         let resumeKey = "\(filename)|\(fileSize)|\(expectedSha256.lowercased())"
@@ -3844,10 +3895,15 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         completeReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
         completeReq.setValue("chunked-ios", forHTTPHeaderField: "X-Upload-Source")
         applyAuth(to: &completeReq)
-        completeReq.httpBody = try JSONSerialization.data(withJSONObject: [
+        var completePayload: [String: Any] = [
             "expectedHash": expectedSha256,
             "strictChecksum": true,
-        ])
+        ]
+        if let liveGroupId, !liveGroupId.isEmpty {
+            completePayload["liveGroupId"] = liveGroupId
+            completePayload["assetRole"] = assetRole ?? "primary"
+        }
+        completeReq.httpBody = try JSONSerialization.data(withJSONObject: completePayload)
 
         let (compData, compResp) = try await pooledSession.data(for: completeReq)
         try validateHTTP(response: compResp, data: compData)
@@ -3871,6 +3927,8 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         isFavorite: Bool = false,
         gpsLat: Double? = nil,
         gpsLng: Double? = nil,
+        liveGroupId: String? = nil,
+        assetRole: String? = nil,
         onProgress: @Sendable @escaping (Double) -> Void
     ) async throws -> UploadConfirmResponse {
         let fileSize = Int64((try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
@@ -3905,6 +3963,10 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         if let gpsLat, let gpsLng {
             initPayload["gpsLat"] = gpsLat
             initPayload["gpsLng"] = gpsLng
+        }
+        if let liveGroupId, !liveGroupId.isEmpty {
+            initPayload["liveGroupId"] = liveGroupId
+            initPayload["assetRole"] = assetRole ?? "primary"
         }
         initReq.httpBody = try JSONSerialization.data(withJSONObject: initPayload)
 
@@ -4085,10 +4147,15 @@ final class PhotoHubAPIClient: @unchecked Sendable {
                     "ETag": part.eTag,
                 ]
             }
-            completeReq.httpBody = try JSONSerialization.data(withJSONObject: [
+            var mpCompleteBody: [String: Any] = [
                 "uploadId": uploadId,
                 "parts": partsPayload,
-            ])
+            ]
+            if let liveGroupId, !liveGroupId.isEmpty {
+                mpCompleteBody["liveGroupId"] = liveGroupId
+                mpCompleteBody["assetRole"] = assetRole ?? "primary"
+            }
+            completeReq.httpBody = try JSONSerialization.data(withJSONObject: mpCompleteBody)
 
             let (compData, compResp) = try await performRequestWithBackoff(completeReq)
             try validateHTTP(response: compResp, data: compData)
@@ -4126,6 +4193,8 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         isFavorite: Bool = false,
         gpsLat: Double? = nil,
         gpsLng: Double? = nil,
+        liveGroupId: String? = nil,
+        assetRole: String? = nil,
         onProgress: @Sendable @escaping (Double) -> Void
     ) async throws -> UploadConfirmResponse {
         // 1. Request pre-signed PUT URL
@@ -4253,6 +4322,10 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         if let gpsLat, let gpsLng {
             confirmPayload["gpsLat"] = gpsLat
             confirmPayload["gpsLng"] = gpsLng
+        }
+        if let liveGroupId, !liveGroupId.isEmpty {
+            confirmPayload["liveGroupId"] = liveGroupId
+            confirmPayload["assetRole"] = assetRole ?? "primary"
         }
         confirmReq.httpBody = try JSONSerialization.data(withJSONObject: confirmPayload)
 
@@ -4607,9 +4680,105 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         return pool
     }
 
+    // MARK: - Device-Proxy Mirror APIs (`PUT`/`GET /api/photo/:hash/device-proxy`)
+
+    enum DeviceProxyDownloadResult: Sendable {
+        case downloaded(URL, String)
+        case generating(retryAfterSeconds: Int)
+    }
+
+    private struct DeviceProxyGeneratingPayload: Decodable {
+        let retryAfterSeconds: Int?
+    }
+
+    func uploadDeviceProxy(
+        masterHash: String,
+        fileURL: URL,
+        mimeType: String,
+        filename: String? = nil
+    ) async throws {
+        let encodedHash = masterHash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let url = try makeURL("/api/photo/\(encodedHash)/device-proxy")
+        var request = URLRequest(url: url)
+        request.httpMethod = "PUT"
+        request.timeoutInterval = 180
+        request.setValue(mimeType, forHTTPHeaderField: "Content-Type")
+        if let filename, !filename.isEmpty {
+            request.setValue(
+                filename.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? filename,
+                forHTTPHeaderField: "X-File-Name"
+            )
+        }
+        applyAuth(to: &request)
+        let (data, response) = try await pooledSession.upload(for: request, fromFile: fileURL)
+        try validateHTTP(response: response, data: data)
+    }
+
+    func downloadDeviceProxy(
+        hash: String,
+        generate: Bool = true
+    ) async throws -> DeviceProxyDownloadResult {
+        let cleanHash = hash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var queryItems: [URLQueryItem] = []
+        if generate {
+            queryItems.append(URLQueryItem(name: "generate", value: "1"))
+        }
+        let url = try makeURL("/api/photo/\(cleanHash)/device-proxy", queryItems: queryItems)
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 180
+        applyAuth(to: &request)
+
+        let (tempDownloadURL, response) = try await pooledSession.download(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            try? FileManager.default.removeItem(at: tempDownloadURL)
+            throw APIClientError.invalidResponse
+        }
+
+        if http.statusCode == 202 {
+            let bodyData = (try? Data(contentsOf: tempDownloadURL)) ?? Data()
+            try? FileManager.default.removeItem(at: tempDownloadURL)
+            let parsed = try? JSONDecoder().decode(DeviceProxyGeneratingPayload.self, from: bodyData)
+            let retry = parsed?.retryAfterSeconds
+                ?? Int(http.value(forHTTPHeaderField: "Retry-After") ?? "")
+                ?? 3
+            return .generating(retryAfterSeconds: max(1, retry))
+        }
+
+        if !(200...299).contains(http.statusCode) {
+            let errData = (try? Data(contentsOf: tempDownloadURL)) ?? Data()
+            try? FileManager.default.removeItem(at: tempDownloadURL)
+            try validateHTTP(response: response, data: errData)
+        }
+
+        let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "image/jpeg")
+            .split(separator: ";")
+            .first
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            ?? "image/jpeg"
+        let ext: String
+        switch contentType {
+        case "video/mp4": ext = "mp4"
+        case "video/quicktime": ext = "mov"
+        case "image/heic": ext = "heic"
+        case "image/heif": ext = "heif"
+        case "image/png": ext = "png"
+        case "image/webp": ext = "webp"
+        default: ext = "jpg"
+        }
+
+        let destURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("devproxy_\(cleanHash.prefix(12))_\(UUID().uuidString.prefix(8)).\(ext)")
+        try? FileManager.default.removeItem(at: destURL)
+        try FileManager.default.moveItem(at: tempDownloadURL, to: destURL)
+        return .downloaded(destURL, contentType)
+    }
+
     private struct ServerErrorPayload: Decodable {
         let error: String?
         let message: String?
+        let code: String?
     }
 
     private func validateHTTP(response: URLResponse, data: Data) throws {
@@ -4622,6 +4791,9 @@ final class PhotoHubAPIClient: @unchecked Sendable {
                 ?? (payload?.error?.isEmpty == false ? payload?.error : nil)
                 ?? String(data: data, encoding: .utf8)
                 ?? "Unknown error"
+            if http.statusCode == 503 && payload?.code == "HOME_NODE_OFFLINE" {
+                throw APIClientError.homeNodeOffline(msg)
+            }
             throw APIClientError.httpError(http.statusCode, msg)
         }
     }

@@ -15,6 +15,7 @@
 
 const fs = require('fs');
 const fsp = require('fs/promises');
+const os = require('os');
 const path = require('path');
 const zlib = require('zlib');
 const { promisify } = require('util');
@@ -24,15 +25,22 @@ const {
   headS3Object,
   deleteS3Object,
   fetchS3ObjectBuffer,
+  putS3Buffer,
+  uploadFileToS3,
   streamS3ObjectToResponse,
 } = require('../services/s3Service');
 const {
+  canUseHomeNode,
   isHomeNodeConfigured,
+  checkHomeNodeHealth,
   normalizeHomeNodePath,
+  buildDeviceProxyPath,
   buildHomeNodeCandidatePaths,
   probeHomeNodeFile,
+  putStreamToHomeNode,
   streamFromHomeNode,
   fetchBufferFromHomeNode,
+  downloadHomeNodeToFile,
   createHomeNodeReadStream,
   deleteFromHomeNode,
 } = require('../services/homeNodeService');
@@ -42,6 +50,7 @@ const {
   isNonBrowserImageFilename,
   generateGridThumbnail,
   generateBrowserSafePreview,
+  generateDeviceProxyToTempFile,
 } = require('../services/proxyService');
 const { buildMemories } = require('../services/memoryService');
 const { buildCleanupSuggestions } = require('../services/mediaAnalysisService');
@@ -564,6 +573,28 @@ function createPhotoController({ config }) {
       }
     }
 
+    // Delete pre-generated device-proxy mirror if present
+    if (record.deviceProxyPath) {
+      if (record.deviceProxyBackend === 'home_node') {
+        const devNodePath = normalizeHomeNodePath(folderName, record.deviceProxyPath);
+        if (devNodePath) {
+          await deleteFromHomeNode({ config, nodePath: devNodePath }).catch(() => {});
+        }
+      } else if (record.deviceProxyBackend === 's3') {
+        if (isS3Configured(config.s3)) {
+          await deleteS3Object({
+            s3Config: config.s3,
+            objectKey: record.deviceProxyPath,
+          }).catch(() => {});
+        }
+      } else {
+        const devLocalPath = resolveInsideStorageDir(storageDir, record.deviceProxyPath);
+        if (devLocalPath) {
+          await unlinkIfExists(devLocalPath).catch(() => {});
+        }
+      }
+    }
+
     // Clean up ALL cached local SSD grid thumbnail variants (360px, resized _<px>, _preview.jpg) for this photo
     const canonicalHash = String(record.diskHash || record.hash || '').trim().toLowerCase();
     if (canonicalHash) {
@@ -611,7 +642,9 @@ function createPhotoController({ config }) {
     const failed = [];
     let freedBytes = 0;
 
-    for (const found of foundList) {
+    const queue = Array.from(foundList || []);
+    for (let i = 0; i < queue.length; i += 1) {
+      const found = queue[i];
       if (!found || !found.record) continue;
       if (handledCanonical.has(found.canonicalHash)) continue;
       handledCanonical.add(found.canonicalHash);
@@ -620,6 +653,15 @@ function createPhotoController({ config }) {
         freedBytes += bytes;
         deleted.push(found.canonicalHash);
         for (const k of found.keys) keysToRemove.add(k);
+
+        // Cascade permanent delete to paired Live Photo companion video (or primary photo)
+        const pairedHash = found.record.pairedVideoHash || found.record.primaryPhotoHash;
+        if (pairedHash && !handledCanonical.has(String(pairedHash).toLowerCase())) {
+          const pairedFound = hashIndex.findMasterRecordKeys(pairedHash);
+          if (pairedFound && pairedFound.record) {
+            queue.push(pairedFound);
+          }
+        }
       } catch (err) {
         failed.push({ hash: found.canonicalHash, error: err.message || 'Delete failed' });
       }
@@ -665,7 +707,560 @@ function createPhotoController({ config }) {
     return deleted.length;
   }
 
+  const deviceProxyInFlight = new Map();
+  const DEVICE_PROXY_ASYNC_VIDEO_THRESHOLD = 25 * 1024 * 1024;
+  const DEVICE_PROXY_EXT_BY_MIME = {
+    'image/jpeg': '.jpg',
+    'image/jpg': '.jpg',
+    'image/heic': '.heic',
+    'image/heif': '.heif',
+    'image/webp': '.webp',
+    'image/png': '.png',
+    'video/mp4': '.mp4',
+    'video/quicktime': '.mov',
+  };
+
+  function resolveDeviceProxyBackend(req, record) {
+    const mode = String((config && config.storageMode) || 's3').trim().toLowerCase();
+    const targetPref = String((config && config.deviceProxyTarget) || 'same_as_original').trim().toLowerCase();
+    const origBackend =
+      record.storageBackend ||
+      (record.storageType === 'home_node' ? 'home_node' : record.storageType === 's3' ? 's3' : 'local');
+    const userAllowedHome = canUseHomeNode(req.userContext, config);
+
+    if (targetPref === 'home_node' && userAllowedHome && isHomeNodeConfigured(config)) {
+      return 'home_node';
+    }
+    if (origBackend === 'home_node') {
+      return 'home_node';
+    }
+    if (origBackend === 's3') {
+      return 's3';
+    }
+    if ((mode === 'home_node' || mode === 'hybrid') && userAllowedHome && isHomeNodeConfigured(config)) {
+      return 'home_node';
+    }
+    if (isS3Configured(config.s3)) {
+      return 's3';
+    }
+    return 'local';
+  }
+
+  async function downloadOriginalToTempFile(record, userFolder, storageDir, destPath) {
+    const origBackend =
+      record.storageBackend ||
+      (record.storageType === 'home_node' ? 'home_node' : record.storageType === 's3' ? 's3' : 'local');
+
+    if (origBackend === 'home_node') {
+      const candidates = buildHomeNodeCandidatePaths(userFolder, record);
+      let lastErr = null;
+      for (const candidate of candidates) {
+        try {
+          await downloadHomeNodeToFile({ config, nodePath: candidate, destPath });
+          return destPath;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      throw lastErr || new Error('Original file not found on home storage node.');
+    }
+
+    if (origBackend === 's3') {
+      if (!isS3Configured(config.s3)) {
+        const err = new Error('S3 is not configured on this server.');
+        err.statusCode = 503;
+        throw err;
+      }
+      const buf = await fetchS3ObjectBuffer({
+        s3Config: config.s3,
+        objectKey: record.relativePath,
+        maxBytes: 256 * 1024 * 1024,
+      });
+      await fsp.writeFile(destPath, buf);
+      return destPath;
+    }
+
+    const localFull = resolveInsideStorageDir(storageDir, record.relativePath);
+    if (!localFull || !(await fileExistsAsync(localFull))) {
+      const err = new Error('Original file not found on disk.');
+      err.statusCode = 404;
+      throw err;
+    }
+    await fsp.copyFile(localFull, destPath);
+    return destPath;
+  }
+
+  async function storeDeviceProxyFile({
+    backend,
+    deviceProxyPath,
+    userFolder,
+    storageDir,
+    filePath,
+    size,
+    mimeType,
+  }) {
+    if (backend === 'home_node') {
+      const rs = fs.createReadStream(filePath);
+      await putStreamToHomeNode({
+        config,
+        nodePath: deviceProxyPath,
+        userFolder,
+        readableStream: rs,
+        contentLength: size,
+        contentType: mimeType,
+      });
+      return;
+    }
+    if (backend === 's3') {
+      await uploadFileToS3({
+        s3Config: config.s3,
+        objectKey: deviceProxyPath,
+        filePath,
+        contentType: mimeType,
+      });
+      return;
+    }
+    const localDest = resolveInsideStorageDir(storageDir, deviceProxyPath);
+    if (!localDest) {
+      throw new Error('Invalid local device-proxy path.');
+    }
+    await fsp.mkdir(path.dirname(localDest), { recursive: true });
+    const tmpDest = `${localDest}.${process.pid}.${Date.now()}.tmp`;
+    await fsp.copyFile(filePath, tmpDest);
+    await fsp.rename(tmpDest, localDest);
+  }
+
+  const STATIC_MOTION_PROXY_MIMES = new Set(['image/jpeg', 'image/jpg', 'image/heic', 'image/webp']);
+
+  async function generateAndStoreDeviceProxy({ req, record, masterHash, backend }) {
+    const { hashIndex, storageDir, folderName } = req.userContext;
+    const userFolder = folderName || '';
+    const workDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'photohub-devproxy-src-'));
+    const origExt = path.extname(record.originalName || record.relativePath || '') || '.bin';
+    const srcTemp = path.join(workDir, `orig${origExt}`);
+    let genResult = null;
+    try {
+      await downloadOriginalToTempFile(record, userFolder, storageDir, srcTemp);
+      // Tier 1: Live Photos & Motion Photos ALWAYS generate a static still proxy (never a video proxy)
+      const forceStaticStill = Boolean(record.isLivePhoto || record.pairedVideoHash || record.isMotionPhoto);
+      genResult = await generateDeviceProxyToTempFile({
+        sourcePath: srcTemp,
+        originalName: record.originalName || record.relativePath || '',
+        masterHash,
+        isVideo: forceStaticStill ? false : null,
+      });
+      const deviceProxyPath = buildDeviceProxyPath(userFolder, masterHash, genResult.ext);
+      await storeDeviceProxyFile({
+        backend,
+        deviceProxyPath,
+        userFolder,
+        storageDir,
+        filePath: genResult.filePath,
+        size: genResult.size,
+        mimeType: genResult.mimeType,
+      });
+      await hashIndex.setDeviceProxy(masterHash, {
+        deviceProxyPath,
+        deviceProxySize: genResult.size,
+        deviceProxyMime: genResult.mimeType,
+        deviceProxyBackend: backend,
+      });
+      const proxyBuffer = await fsp.readFile(genResult.filePath);
+      return {
+        deviceProxyPath,
+        deviceProxySize: genResult.size,
+        deviceProxyMime: genResult.mimeType,
+        deviceProxyBackend: backend,
+        buffer: proxyBuffer,
+      };
+    } finally {
+      if (genResult && typeof genResult.cleanup === 'function') {
+        await genResult.cleanup();
+      }
+      await fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
   return {
+    async uploadDeviceProxy(req, res) {
+      try {
+        const lookupResult = await lookupPhotoOr404(req, res, { includeTrashed: false });
+        if (!lookupResult) return undefined;
+
+        const { hashIndex, storageDir, folderName } = req.userContext;
+        const userFolder = folderName || '';
+        const record = lookupResult.record;
+        const masterHash = lookupResult.masterHash;
+        const callerUserId =
+          req.userContext.sub || req.userContext.email || req.userContext.folderName || null;
+        if (record.ownerUserId && callerUserId && record.ownerUserId !== callerUserId) {
+          return res.status(403).json({
+            success: false,
+            error: 'Forbidden: you do not own this photo.',
+          });
+        }
+
+        // Tier 1: paired_video companions never receive a device proxy
+        if (record.assetRole === 'paired_video') {
+          return res.status(400).json({
+            success: false,
+            code: 'PAIRED_VIDEO_PROXY_NOT_ALLOWED',
+            error: 'Device proxies are only stored for primary Live Photo stills under Tier 1.',
+          });
+        }
+
+        const rawContentType = String(req.headers['content-type'] || '')
+          .split(';')[0]
+          .trim()
+          .toLowerCase();
+        const fileNameHint = String(req.headers['x-file-name'] || '').trim();
+        const inferredMime = rawContentType && rawContentType !== 'application/octet-stream'
+          ? rawContentType
+          : inferMediaContentType(fileNameHint || record.originalName || '');
+        if (!inferredMime.startsWith('image/') && !inferredMime.startsWith('video/')) {
+          return res.status(400).json({
+            success: false,
+            error: 'Device proxy Content-Type must be a valid image/* or video/* MIME type.',
+          });
+        }
+
+        // Tier 1: Live Photos & Motion Photos MUST use a static image proxy (never video/*)
+        const isLiveOrMotion = Boolean(record.isLivePhoto || record.pairedVideoHash || record.isMotionPhoto);
+        if (isLiveOrMotion && !STATIC_MOTION_PROXY_MIMES.has(inferredMime)) {
+          return res.status(400).json({
+            success: false,
+            code: 'STATIC_PROXY_REQUIRED_FOR_MOTION',
+            error: 'Live Photos and Motion Photos require a static image device proxy (image/jpeg, image/heic, or image/webp) under Tier 1.',
+          });
+        }
+
+        const maxBytes = Number((config && config.deviceProxyMaxBytes) || 50 * 1024 * 1024);
+        const contentLengthHeader = Number(req.headers['content-length'] || 0);
+        if (Number.isFinite(contentLengthHeader) && contentLengthHeader > maxBytes) {
+          return res.status(413).json({
+            success: false,
+            error: `Device proxy exceeds maximum allowed size (${Math.round(maxBytes / (1024 * 1024))} MB).`,
+          });
+        }
+        if (req.headers['content-length'] !== undefined && contentLengthHeader === 0) {
+          return res.status(400).json({
+            success: false,
+            error: 'Device proxy payload cannot be empty.',
+          });
+        }
+
+        let targetBackend = resolveDeviceProxyBackend(req, record);
+        const fallbackToS3 = !config || config.hybridFallbackToS3 !== false;
+
+        if (targetBackend === 'home_node') {
+          const health = await checkHomeNodeHealth(config);
+          if (!health.online) {
+            if (fallbackToS3 && isS3Configured(config.s3)) {
+              targetBackend = 's3';
+            } else {
+              return res.status(503).json({
+                success: false,
+                code: 'HOME_NODE_OFFLINE',
+                error: 'Home storage node is offline and S3 fallback is disabled.',
+              });
+            }
+          }
+        } else if (targetBackend === 's3' && !isS3Configured(config.s3)) {
+          return res.status(503).json({
+            success: false,
+            error: 'S3 storage is not configured.',
+          });
+        }
+
+        const ext =
+          DEVICE_PROXY_EXT_BY_MIME[inferredMime] ||
+          (inferredMime.startsWith('video/') ? '.mp4' : '.jpg');
+        const deviceProxyPath = buildDeviceProxyPath(userFolder, masterHash, ext);
+
+        let bytesWritten = 0;
+        if (targetBackend === 'home_node') {
+          try {
+            const putRes = await putStreamToHomeNode({
+              config,
+              nodePath: deviceProxyPath,
+              userFolder,
+              readableStream: req,
+              contentLength: contentLengthHeader > 0 ? contentLengthHeader : null,
+              contentType: inferredMime,
+              maxBytes,
+            });
+            bytesWritten = putRes.size;
+          } catch (putErr) {
+            if (putErr && putErr.statusCode === 413) {
+              return res.status(413).json({ success: false, error: putErr.message });
+            }
+            return res.status(503).json({
+              success: false,
+              code: 'HOME_NODE_OFFLINE',
+              error: putErr.message || 'Home storage node upload failed.',
+            });
+          }
+          if (bytesWritten <= 0) {
+            await deleteFromHomeNode({ config, nodePath: deviceProxyPath }).catch(() => {});
+            return res.status(400).json({
+              success: false,
+              error: 'Device proxy payload cannot be empty.',
+            });
+          }
+        } else {
+          // Buffer up to maxBytes into a temp file (for S3 or standalone local mode)
+          const workDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'photohub-devproxy-put-'));
+          const tmpFile = path.join(workDir, `proxy${ext}`);
+          try {
+            await new Promise((resolve, reject) => {
+              let total = 0;
+              const ws = fs.createWriteStream(tmpFile);
+              req.on('data', (chunk) => {
+                total += chunk.length;
+                if (total > maxBytes) {
+                  const err = new Error('Device proxy exceeds maximum allowed size.');
+                  err.statusCode = 413;
+                  ws.destroy(err);
+                  req.destroy(err);
+                  reject(err);
+                }
+              });
+              req.on('error', (err) => {
+                ws.destroy(err);
+                reject(err);
+              });
+              ws.on('error', reject);
+              ws.on('finish', () => {
+                bytesWritten = total;
+                resolve();
+              });
+              req.pipe(ws);
+            });
+            if (bytesWritten <= 0) {
+              return res.status(400).json({
+                success: false,
+                error: 'Device proxy payload cannot be empty.',
+              });
+            }
+            await storeDeviceProxyFile({
+              backend: targetBackend,
+              deviceProxyPath,
+              userFolder,
+              storageDir,
+              filePath: tmpFile,
+              size: bytesWritten,
+              mimeType: inferredMime,
+            });
+          } finally {
+            await fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
+          }
+        }
+
+        await hashIndex.setDeviceProxy(masterHash, {
+          deviceProxyPath,
+          deviceProxySize: bytesWritten,
+          deviceProxyMime: inferredMime,
+          deviceProxyBackend: targetBackend,
+        });
+
+        return res.status(200).json({
+          success: true,
+          hash: masterHash,
+          hasDeviceProxy: true,
+          deviceProxyPath,
+          deviceProxySize: bytesWritten,
+          deviceProxyMime: inferredMime,
+          deviceProxyBackend: targetBackend,
+        });
+      } catch (err) {
+        const status = err.statusCode || 500;
+        return res.status(status).json({
+          success: false,
+          ...(err.code ? { code: err.code } : {}),
+          error: err.message,
+        });
+      }
+    },
+
+    async downloadDeviceProxy(req, res) {
+      try {
+        const lookupResult = await lookupPhotoOr404(req, res, { includeTrashed: false });
+        if (!lookupResult) return undefined;
+
+        const { storageDir, folderName } = req.userContext;
+        const userFolder = folderName || '';
+        const record = lookupResult.record;
+        const masterHash = lookupResult.masterHash;
+        const callerUserId =
+          req.userContext.sub || req.userContext.email || req.userContext.folderName || null;
+        if (record.ownerUserId && callerUserId && record.ownerUserId !== callerUserId) {
+          return res.status(403).json({
+            success: false,
+            error: 'Forbidden: you do not own this photo.',
+          });
+        }
+
+        // Tier 1: paired_video companions never have device proxies
+        if (record.assetRole === 'paired_video') {
+          return res.status(400).json({
+            success: false,
+            code: 'PAIRED_VIDEO_PROXY_NOT_ALLOWED',
+            error: 'Device proxies are only stored for primary Live Photo stills under Tier 1.',
+          });
+        }
+
+        // 1. Existing pre-generated device-proxy mirror
+        if (record.deviceProxyPath) {
+          const proxyBackend = record.deviceProxyBackend || resolveDeviceProxyBackend(req, record);
+          const proxyMime = record.deviceProxyMime || inferMediaContentType(record.deviceProxyPath);
+          if (proxyBackend === 'home_node') {
+            const health = await checkHomeNodeHealth(config);
+            if (!health.online) {
+              return res.status(503).json({
+                success: false,
+                code: 'HOME_NODE_OFFLINE',
+                error: 'Home storage node is offline and S3 fallback is disabled.',
+              });
+            }
+            const canonicalProxyPath = normalizeHomeNodePath(userFolder, record.deviceProxyPath);
+            await streamFromHomeNode({
+              config,
+              nodePath: canonicalProxyPath,
+              userFolder,
+              req,
+              res,
+              contentType: proxyMime,
+              cacheControl: 'private, max-age=3600',
+              masterHash,
+            });
+            return undefined;
+          }
+          if (proxyBackend === 's3') {
+            if (!isS3Configured(config.s3)) {
+              return res.status(503).json({ success: false, error: 'S3 storage is not configured.' });
+            }
+            await streamS3ObjectToResponse({
+              req,
+              res,
+              s3Config: config.s3,
+              objectKey: record.deviceProxyPath,
+              variant: 'device-proxy',
+              masterHash,
+              contentType: proxyMime,
+            });
+            return undefined;
+          }
+          const localProxyFull = resolveInsideStorageDir(storageDir, record.deviceProxyPath);
+          if (localProxyFull && (await fileExistsAsync(localProxyFull))) {
+            const stat = await fsp.stat(localProxyFull);
+            res.setHeader('Content-Type', proxyMime);
+            res.setHeader('Content-Length', String(stat.size));
+            res.setHeader('Cache-Control', 'private, max-age=3600');
+            res.setHeader('X-Master-Sha256', masterHash);
+            res.setHeader('X-Photo-Variant', 'device-proxy');
+            const rs = fs.createReadStream(localProxyFull);
+            res.once('close', () => rs.destroy());
+            rs.on('error', () => {
+              if (!res.headersSent) res.status(500).end();
+            });
+            rs.pipe(res);
+            return undefined;
+          }
+        }
+
+        // 2. Missing device proxy mirror
+        const rawGen = String((req.query && req.query.generate) || '').trim().toLowerCase();
+        const shouldGenerate = rawGen === '1' || rawGen === 'true';
+        if (!shouldGenerate) {
+          return res.status(404).json({
+            success: false,
+            code: 'DEVICE_PROXY_MISSING',
+            error: 'Device proxy mirror is not available yet.',
+          });
+        }
+
+        let targetBackend = resolveDeviceProxyBackend(req, record);
+        const origBackend =
+          record.storageBackend ||
+          (record.storageType === 'home_node' ? 'home_node' : record.storageType === 's3' ? 's3' : 'local');
+        const fallbackToS3 = !config || config.hybridFallbackToS3 !== false;
+
+        if (targetBackend === 'home_node' || origBackend === 'home_node') {
+          const health = await checkHomeNodeHealth(config);
+          if (!health.online) {
+            if (origBackend !== 'home_node' && fallbackToS3 && isS3Configured(config.s3)) {
+              targetBackend = 's3';
+            } else {
+              return res.status(503).json({
+                success: false,
+                code: 'HOME_NODE_OFFLINE',
+                error: 'Home storage node is offline and S3 fallback is disabled.',
+              });
+            }
+          }
+        }
+
+        const isVideo = isVideoFilename(record.originalName || record.relativePath || '');
+        const isLargeVideo = isVideo && (Number(record.size) || 0) >= DEVICE_PROXY_ASYNC_VIDEO_THRESHOLD;
+        const inFlightKey = `${userFolder}:${masterHash}`;
+
+        if (isLargeVideo || deviceProxyInFlight.has(inFlightKey)) {
+          if (!deviceProxyInFlight.has(inFlightKey)) {
+            const bgPromise = generateAndStoreDeviceProxy({
+              req,
+              record,
+              masterHash,
+              backend: targetBackend,
+            })
+              .catch(() => {})
+              .finally(() => {
+                deviceProxyInFlight.delete(inFlightKey);
+              });
+            deviceProxyInFlight.set(inFlightKey, bgPromise);
+          }
+          res.setHeader('Retry-After', '3');
+          return res.status(202).json({
+            success: true,
+            status: 'generating',
+            code: 'DEVICE_PROXY_GENERATING',
+            retryAfterSeconds: 3,
+          });
+        }
+
+        const genPromise = generateAndStoreDeviceProxy({
+          req,
+          record,
+          masterHash,
+          backend: targetBackend,
+        });
+        deviceProxyInFlight.set(inFlightKey, genPromise);
+        let generated;
+        try {
+          generated = await genPromise;
+        } finally {
+          deviceProxyInFlight.delete(inFlightKey);
+        }
+
+        res.setHeader('Content-Type', generated.deviceProxyMime);
+        res.setHeader('Content-Length', String(generated.buffer.length));
+        res.setHeader('Cache-Control', 'private, max-age=3600');
+        res.setHeader('X-Master-Sha256', masterHash);
+        res.setHeader('X-Photo-Variant', 'device-proxy');
+        res.setHeader('X-Storage-Backend', generated.deviceProxyBackend);
+        return res.status(200).send(generated.buffer);
+      } catch (err) {
+        if (!res.headersSent) {
+          const status = err.statusCode || 500;
+          return res.status(status).json({
+            success: false,
+            ...(err.code ? { code: err.code } : {}),
+            error: err.message,
+          });
+        }
+        return undefined;
+      }
+    },
+
     async listPhotos(req, res) {
       try {
         const { hashIndex, folderName, storageDir } = req.userContext;

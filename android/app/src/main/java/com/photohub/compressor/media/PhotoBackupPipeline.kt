@@ -292,7 +292,7 @@ object PhotoBackupPipeline {
             )
             return BackupPipelineResult.SkippedExistingProxy(null)
         }
-        if (tracker.isRestoredOriginal(candidate.id)) {
+        if (tracker.isInFlightSuppressed(candidate.id) || tracker.isRestoredOriginal(candidate.id)) {
             return BackupPipelineResult.SkippedProtectedOriginal(null)
         }
 
@@ -311,7 +311,7 @@ object PhotoBackupPipeline {
             }
 
             val normalizedMasterSha = master.sha256.lowercase(Locale.US)
-            if (!keepLocalProxy && normalizedMasterSha in knownExistingHashes) {
+            if (!keepLocalProxy && (normalizedMasterSha in knownExistingHashes || tracker.isKnownSyncedServerHash(normalizedMasterSha))) {
                 tracker.markUploadedOriginal(candidate.id, master.sha256)
                 tracker.markMasterHandledForPhotos(master.sha256)
                 return BackupPipelineResult.BackedUp(
@@ -394,6 +394,12 @@ object PhotoBackupPipeline {
                 val gpsLat = gpsPair?.first
                 val gpsLng = gpsPair?.second
 
+                val motionDetect = if (!candidate.isVideo) {
+                    com.photohub.compressor.sync.MotionPhotoDetector.detectFromFile(master.file)
+                } else {
+                    com.photohub.compressor.sync.MotionPhotoDetection(false, null)
+                }
+
                 if (needsUpload) {
                     val isLargeUpload = master.sizeBytes > LARGE_FILE_THRESHOLD_BYTES
                     val performUpload: suspend () -> Unit = {
@@ -410,6 +416,8 @@ object PhotoBackupPipeline {
                                 expectedSha256 = master.sha256,
                                 gpsLat = gpsLat,
                                 gpsLng = gpsLng,
+                                isMotionPhoto = motionDetect.isMotionPhoto,
+                                motionPhotoFormat = motionDetect.motionPhotoFormat,
                                 onProgress = progressHandler
                             )
                             UploadMode.S3_PRESIGNED -> if (isLargeUpload) {
@@ -422,6 +430,8 @@ object PhotoBackupPipeline {
                                         expectedSha256 = master.sha256,
                                         gpsLat = gpsLat,
                                         gpsLng = gpsLng,
+                                        isMotionPhoto = motionDetect.isMotionPhoto,
+                                        motionPhotoFormat = motionDetect.motionPhotoFormat,
                                         onProgress = progressHandler
                                     )
                                 } catch (httpErr: com.photohub.compressor.network.ApiHttpException) {
@@ -434,6 +444,8 @@ object PhotoBackupPipeline {
                                             expectedSha256 = master.sha256,
                                             gpsLat = gpsLat,
                                             gpsLng = gpsLng,
+                                            isMotionPhoto = motionDetect.isMotionPhoto,
+                                            motionPhotoFormat = motionDetect.motionPhotoFormat,
                                             onProgress = progressHandler
                                         )
                                         501 -> apiClient.uploadMasterDirect(
@@ -444,6 +456,8 @@ object PhotoBackupPipeline {
                                             expectedSha256 = master.sha256,
                                             gpsLat = gpsLat,
                                             gpsLng = gpsLng,
+                                            isMotionPhoto = motionDetect.isMotionPhoto,
+                                            motionPhotoFormat = motionDetect.motionPhotoFormat,
                                             onProgress = progressHandler
                                         )
                                         else -> throw httpErr
@@ -459,6 +473,8 @@ object PhotoBackupPipeline {
                                         expectedSha256 = master.sha256,
                                         gpsLat = gpsLat,
                                         gpsLng = gpsLng,
+                                        isMotionPhoto = motionDetect.isMotionPhoto,
+                                        motionPhotoFormat = motionDetect.motionPhotoFormat,
                                         onProgress = progressHandler
                                     )
                                 } catch (httpErr: com.photohub.compressor.network.ApiHttpException) {
@@ -471,6 +487,8 @@ object PhotoBackupPipeline {
                                             expectedSha256 = master.sha256,
                                             gpsLat = gpsLat,
                                             gpsLng = gpsLng,
+                                            isMotionPhoto = motionDetect.isMotionPhoto,
+                                            motionPhotoFormat = motionDetect.motionPhotoFormat,
                                             onProgress = progressHandler
                                         )
                                     } else {
@@ -536,6 +554,28 @@ object PhotoBackupPipeline {
                         )
                     }
 
+                    // Best-effort push of the local compressed proxy to the Device-Proxy Mirror
+                    // (`PUT /api/photo/<hash>/device-proxy`) without failing the original backup if offline/503.
+                    val deviceProxyMime = if (candidate.isVideo) {
+                        "video/mp4"
+                    } else {
+                        when (proxy.file.extension.lowercase(Locale.US)) {
+                            "heic" -> "image/heic"
+                            "heif" -> "image/heif"
+                            "png" -> "image/png"
+                            "webp" -> "image/webp"
+                            else -> "image/jpeg"
+                        }
+                    }
+                    val didUploadDeviceProxy = runCatching {
+                        apiClient.uploadDeviceProxy(
+                            masterHash = master.sha256,
+                            file = proxy.file,
+                            mimeType = deviceProxyMime,
+                            filename = proxy.file.name
+                        )
+                    }.getOrDefault(false)
+
                     val store = LocalProxyStore.getInstance(context)
                     if (previewFileForServer != null) store.copyPreviewFile(previewFileForServer, master.sha256)
                     if (candidate.isVideo) store.copyVideoProxy(proxy.file, master.sha256)
@@ -563,7 +603,12 @@ object PhotoBackupPipeline {
                             videoProxySize = if (candidate.isVideo) proxy.sizeBytes else null,
                             keepOriginalOnDevice = false,
                             gpsLat = gpsLat,
-                            gpsLng = gpsLng
+                            gpsLng = gpsLng,
+                            hasDeviceProxy = didUploadDeviceProxy,
+                            deviceProxySize = if (didUploadDeviceProxy) proxy.sizeBytes else null,
+                            deviceProxyMime = if (didUploadDeviceProxy) deviceProxyMime else null,
+                            isMotionPhoto = motionDetect.isMotionPhoto,
+                            motionPhotoFormat = motionDetect.motionPhotoFormat
                         ),
                         baseUrl = normalizedBaseUrl,
                         scopeKey = cacheScopeKey

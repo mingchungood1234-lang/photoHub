@@ -11,7 +11,11 @@
 
 const path = require('path');
 const crypto = require('crypto');
-const { Readable } = require('stream');
+const { Readable, Transform } = require('stream');
+const {
+  MOTION_SCAN_MAX_BYTES,
+  detectMotionPhotoFromBuffer,
+} = require('../services/motionPhotoService');
 const {
   storeAndVerifyPhoto,
   storeAndVerifyStream,
@@ -61,6 +65,93 @@ function createUploadController({
 }) {
   function getPrimaryS3Config() {
     return isPrimaryS3Backend(config) ? config.s3 : null;
+  }
+  function parseMotionPhotoFields(req, bodyObj = null) {
+    const body = bodyObj && typeof bodyObj === 'object' ? bodyObj : (req && req.body && typeof req.body === 'object' ? req.body : {});
+    const isMotionPhoto = parseFavoriteFlag(
+      body.isMotionPhoto ?? (req && req.headers && req.headers['x-is-motion-photo'])
+    );
+    const rawFmt = String(body.motionPhotoFormat ?? (req && req.headers && req.headers['x-motion-photo-format']) ?? '')
+      .trim()
+      .toLowerCase();
+    const motionPhotoFormat =
+      rawFmt === 'gcamera_microvideo' || rawFmt === 'motion_photo_xmp' ? rawFmt : null;
+    return { isMotionPhoto, motionPhotoFormat };
+  }
+  function createMotionHeaderTapStream(mimeType, fileName) {
+    const lowerMime = String(mimeType || '').toLowerCase();
+    const lowerName = String(fileName || '').toLowerCase();
+    const shouldScan =
+      lowerMime.includes('jpeg') ||
+      lowerMime.includes('jpg') ||
+      lowerMime.includes('heic') ||
+      lowerMime.includes('heif') ||
+      /\.(?:jpe?g|heic|heif)$/i.test(lowerName);
+    const chunks = [];
+    let collected = 0;
+    const tap = new Transform({
+      transform(chunk, _enc, cb) {
+        if (shouldScan && collected < MOTION_SCAN_MAX_BYTES) {
+          const remaining = MOTION_SCAN_MAX_BYTES - collected;
+          const part = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
+          chunks.push(Buffer.from(part));
+          collected += part.length;
+        }
+        cb(null, chunk);
+      },
+    });
+    tap.getDetection = () => {
+      if (!shouldScan || chunks.length === 0) {
+        return { isMotionPhoto: false, motionPhotoFormat: null };
+      }
+      return detectMotionPhotoFromBuffer(Buffer.concat(chunks, collected));
+    };
+    return tap;
+  }
+  function mergeMotionMeta(explicitMeta, detectedMeta) {
+    const isMotionPhoto = Boolean(
+      (explicitMeta && explicitMeta.isMotionPhoto) || (detectedMeta && detectedMeta.isMotionPhoto)
+    );
+    const motionPhotoFormat =
+      (detectedMeta && detectedMeta.motionPhotoFormat) ||
+      (explicitMeta && explicitMeta.motionPhotoFormat) ||
+      null;
+    return { isMotionPhoto, motionPhotoFormat };
+  }
+  async function applyMotionPhotoMetadata(hashIndex, hash, motionMeta) {
+    if (!hashIndex || !hash || !motionMeta || !motionMeta.isMotionPhoto) return;
+    const norm = String(hash).trim().toLowerCase();
+    const existing = hashIndex.records && hashIndex.records.get(norm);
+    if (!existing) return;
+    await hashIndex.set(norm, {
+      ...existing,
+      isMotionPhoto: true,
+      motionPhotoFormat: motionMeta.motionPhotoFormat || existing.motionPhotoFormat || null,
+    });
+  }
+  function parseLivePhotoFields(req, bodyObj = null) {
+    const body = bodyObj && typeof bodyObj === 'object' ? bodyObj : (req && req.body && typeof req.body === 'object' ? req.body : {});
+    const rawGroup = body.liveGroupId ?? (req && req.headers && req.headers['x-live-group-id']) ?? '';
+    const liveGroupId = String(rawGroup || '').trim().slice(0, 160);
+    if (!liveGroupId) {
+      return { liveGroupId: null, assetRole: null };
+    }
+    const rawRole = String(body.assetRole ?? (req && req.headers && req.headers['x-asset-role']) ?? 'primary')
+      .trim()
+      .toLowerCase();
+    const assetRole = rawRole === 'paired_video' ? 'paired_video' : 'primary';
+    return { liveGroupId, assetRole };
+  }
+  async function applyLivePhotoMetadata(hashIndex, hash, liveMeta) {
+    if (!hashIndex || !hash || !liveMeta || !liveMeta.liveGroupId) return;
+    const norm = String(hash).trim().toLowerCase();
+    const existing = hashIndex.records && hashIndex.records.get(norm);
+    if (!existing) return;
+    await hashIndex.set(norm, {
+      ...existing,
+      liveGroupId: liveMeta.liveGroupId,
+      assetRole: liveMeta.assetRole || 'primary',
+    });
   }
   function maybeEnqueueAutoProxy({ req, result, hashIndex, storageDir, folderName, source = 'upload' }) {
     if (!proxyQueue || !result || !result.success || result.isProxy || !result.hash) {
@@ -190,6 +281,8 @@ function createUploadController({
             ? safeDecodeURIComponent(req.headers['x-location-label'])
             : null;
           const isFavorite = parseFavoriteFlag(req.headers['x-photo-favorite']);
+          const liveMeta = parseLivePhotoFields(req);
+          const explicitMotionMeta = parseMotionPhotoFields(req);
 
           const { storageDir, hashIndex, folderName } = req.userContext;
           const quotaBytes = contextService.getQuotaBytesForContext(req.userContext);
@@ -206,6 +299,7 @@ function createUploadController({
               if (target.online === false) {
                 return res.status(503).json({
                   success: false,
+                  code: 'HOME_NODE_OFFLINE',
                   canDelete: false,
                   error: 'Home storage node is offline and S3 fallback is disabled.',
                 });
@@ -254,15 +348,19 @@ function createUploadController({
                   prefix: '',
                 })
               );
+              const motionTap = createMotionHeaderTapStream(mimeType, safeName);
+              req.on('error', (err) => motionTap.destroy(err));
+              const tappedStream = req.pipe(motionTap);
               const putRes = await putStreamToHomeNode({
                 config,
                 nodePath,
                 userFolder: folderName,
-                readableStream: req,
+                readableStream: tappedStream,
                 contentLength: contentLenHeader > 0 ? contentLenHeader : null,
                 contentType: mimeType,
                 expectedHash: cleanExp,
               });
+              const resolvedMotion = mergeMotionMeta(explicitMotionMeta, motionTap.getDetection());
               if (strictChecksum && cleanExp && putRes.sha256 !== cleanExp) {
                 await deleteFromHomeNode({ config, nodePath }).catch(() => {});
                 return res.status(422).json({
@@ -291,6 +389,12 @@ function createUploadController({
                 locationLabel: geo.locationLabel,
                 isFavorite,
                 favoritedAt: isFavorite ? new Date().toISOString() : null,
+                ...(liveMeta.liveGroupId
+                  ? { liveGroupId: liveMeta.liveGroupId, assetRole: liveMeta.assetRole }
+                  : {}),
+                ...(resolvedMotion.isMotionPhoto
+                  ? { isMotionPhoto: true, motionPhotoFormat: resolvedMotion.motionPhotoFormat }
+                  : {}),
                 uploadedAt: new Date().toISOString(),
               });
               const uploadSummary = await attachUploadSummary({
@@ -341,6 +445,12 @@ function createUploadController({
             folderName,
             quotaReservationService,
           });
+          if (liveMeta.liveGroupId && (result.serverSha256 || result.hash)) {
+            await applyLivePhotoMetadata(hashIndex, result.serverSha256 || result.hash, liveMeta);
+          }
+          if (explicitMotionMeta.isMotionPhoto && (result.serverSha256 || result.hash)) {
+            await applyMotionPhotoMetadata(hashIndex, result.serverSha256 || result.hash, explicitMotionMeta);
+          }
 
           result.userFolder = folderName;
           result.proxyQueued = maybeEnqueueAutoProxy({
@@ -470,6 +580,12 @@ function createUploadController({
           });
         }
 
+        const liveMeta = parseLivePhotoFields(req, bodyFields);
+        const mpMotionMeta = mergeMotionMeta(
+          parseMotionPhotoFields(req, bodyFields),
+          detectMotionPhotoFromBuffer(buffer)
+        );
+
         // Server-driven hybrid/home_node routing for multipart single-file uploads (e.g., Apple Shortcuts / form uploads)
         const mpMode = String((config && config.storageMode) || 's3').trim().toLowerCase();
         if (mpMode === 'home_node' || mpMode === 'hybrid') {
@@ -482,6 +598,7 @@ function createUploadController({
             if (target.online === false) {
               return res.status(503).json({
                 success: false,
+                code: 'HOME_NODE_OFFLINE',
                 canDelete: false,
                 error: 'Home storage node is offline and S3 fallback is disabled.',
               });
@@ -569,6 +686,12 @@ function createUploadController({
               locationLabel: geo.locationLabel,
               isFavorite,
               favoritedAt: isFavorite ? new Date().toISOString() : null,
+              ...(liveMeta.liveGroupId
+                ? { liveGroupId: liveMeta.liveGroupId, assetRole: liveMeta.assetRole }
+                : {}),
+              ...(mpMotionMeta.isMotionPhoto
+                ? { isMotionPhoto: true, motionPhotoFormat: mpMotionMeta.motionPhotoFormat }
+                : {}),
               uploadedAt: new Date().toISOString(),
             });
             const uploadSummary = await attachUploadSummary({
@@ -618,6 +741,12 @@ function createUploadController({
           folderName,
           quotaReservationService,
         });
+        if (liveMeta.liveGroupId && (result.serverSha256 || result.hash)) {
+          await applyLivePhotoMetadata(hashIndex, result.serverSha256 || result.hash, liveMeta);
+        }
+        if (mpMotionMeta.isMotionPhoto && (result.serverSha256 || result.hash)) {
+          await applyMotionPhotoMetadata(hashIndex, result.serverSha256 || result.hash, mpMotionMeta);
+        }
 
         result.userFolder = folderName;
         result.proxyQueued = maybeEnqueueAutoProxy({
@@ -730,6 +859,7 @@ function createUploadController({
         if (useHomeNode && routeDecision.online === false) {
           return res.status(503).json({
             success: false,
+            code: 'HOME_NODE_OFFLINE',
             error: 'Home storage node is offline and S3 fallback is disabled.',
           });
         }
@@ -742,6 +872,8 @@ function createUploadController({
         }
 
         const { fileName, mimeType, photoDate, createdAt, expectedHash, fileSize } = req.body || {};
+        const liveMeta = parseLivePhotoFields(req);
+        const presignMotion = parseMotionPhotoFields(req);
         const gpsLat = (req.body && req.body.gpsLat !== undefined ? req.body.gpsLat : undefined) ?? req.headers['x-gps-lat'];
         const gpsLng = (req.body && req.body.gpsLng !== undefined ? req.body.gpsLng : undefined) ?? req.headers['x-gps-lng'];
         const locationLabel =
@@ -884,6 +1016,10 @@ function createUploadController({
               gpsLat: gpsLat ?? null,
               gpsLng: gpsLng ?? null,
               locationLabel: locationLabel ?? null,
+              liveGroupId: liveMeta.liveGroupId,
+              assetRole: liveMeta.assetRole,
+              isMotionPhoto: presignMotion.isMotionPhoto,
+              motionPhotoFormat: presignMotion.motionPhotoFormat,
               exp: Date.now() + 900 * 1000,
             },
             config
@@ -904,6 +1040,10 @@ function createUploadController({
               gpsLat: gpsLat ?? null,
               gpsLng: gpsLng ?? null,
               locationLabel: locationLabel ?? null,
+              liveGroupId: liveMeta.liveGroupId,
+              assetRole: liveMeta.assetRole,
+              isMotionPhoto: presignMotion.isMotionPhoto,
+              motionPhotoFormat: presignMotion.motionPhotoFormat,
               storageBackend: 'home_node',
             });
           }
@@ -943,6 +1083,10 @@ function createUploadController({
             gpsLat: gpsLat ?? null,
             gpsLng: gpsLng ?? null,
             locationLabel: locationLabel ?? null,
+            liveGroupId: liveMeta.liveGroupId,
+            assetRole: liveMeta.assetRole,
+            isMotionPhoto: presignMotion.isMotionPhoto,
+            motionPhotoFormat: presignMotion.motionPhotoFormat,
           });
         }
 
@@ -1022,12 +1166,18 @@ function createUploadController({
         }
 
         let putRes;
+        const gwMotionTap = createMotionHeaderTapStream(
+          req.headers['content-type'] || tokenData.mimeType || '',
+          tokenData.fileName || tokenData.objectKey
+        );
         try {
+          req.on('error', (err) => gwMotionTap.destroy(err));
+          const gwTapped = req.pipe(gwMotionTap);
           putRes = await putStreamToHomeNode({
             config,
             nodePath: tokenData.objectKey,
             userFolder: tokenData.folderName || '',
-            readableStream: req,
+            readableStream: gwTapped,
             contentLength: contentLengthHeader > 0 ? contentLengthHeader : null,
             contentType: req.headers['content-type'] || tokenData.mimeType || 'application/octet-stream',
             expectedHash: tokenData.expectedHash || '',
@@ -1052,6 +1202,10 @@ function createUploadController({
           });
         }
 
+        const gwMotionResolved = mergeMotionMeta(
+          { isMotionPhoto: Boolean(tokenData.isMotionPhoto), motionPhotoFormat: tokenData.motionPhotoFormat || null },
+          gwMotionTap.getDetection()
+        );
         pruneVerifiedHomeNodeUploads();
         verifiedHomeNodeUploads.set(tokenData.objectKey, {
           objectKey: tokenData.objectKey,
@@ -1067,6 +1221,10 @@ function createUploadController({
           gpsLat: tokenData.gpsLat ?? null,
           gpsLng: tokenData.gpsLng ?? null,
           locationLabel: tokenData.locationLabel ?? null,
+          liveGroupId: tokenData.liveGroupId || null,
+          assetRole: tokenData.assetRole || null,
+          isMotionPhoto: gwMotionResolved.isMotionPhoto,
+          motionPhotoFormat: gwMotionResolved.motionPhotoFormat,
           verifiedAt: Date.now(),
         });
 
@@ -1079,8 +1237,10 @@ function createUploadController({
           size: putRes.size,
         });
       } catch (err) {
-        return res.status(err.statusCode || 502).json({
+        const status = err.statusCode || 503;
+        return res.status(status).json({
           success: false,
+          ...(status === 503 || status === 502 ? { code: 'HOME_NODE_OFFLINE' } : {}),
           error: err.message || 'Gateway proxy upload to home node failed.',
         });
       }
@@ -1144,6 +1304,19 @@ function createUploadController({
             gpsLng: (req.body && req.body.gpsLng) ?? homeUpload.gpsLng ?? null,
             locationLabel: (req.body && req.body.locationLabel) ?? homeUpload.locationLabel ?? null,
           });
+          const confirmLive = parseLivePhotoFields(req);
+          const resolvedLiveGroupId =
+            confirmLive.liveGroupId || homeUpload.liveGroupId || (pendingEntry && pendingEntry.liveGroupId) || null;
+          const resolvedAssetRole = resolvedLiveGroupId
+            ? (confirmLive.assetRole || homeUpload.assetRole || (pendingEntry && pendingEntry.assetRole) || 'primary')
+            : null;
+          const confirmMotion = mergeMotionMeta(
+            parseMotionPhotoFields(req),
+            {
+              isMotionPhoto: Boolean(homeUpload.isMotionPhoto || (pendingEntry && pendingEntry.isMotionPhoto)),
+              motionPhotoFormat: homeUpload.motionPhotoFormat || (pendingEntry && pendingEntry.motionPhotoFormat) || null,
+            }
+          );
           const callerOwnerId = req.userContext.sub || req.userContext.email || folderName || null;
           const record = await hashIndex.set(homeUpload.sha256, {
             hash: homeUpload.sha256,
@@ -1162,6 +1335,12 @@ function createUploadController({
             locationLabel: geo.locationLabel,
             isFavorite,
             favoritedAt: isFavorite ? new Date().toISOString() : null,
+            ...(resolvedLiveGroupId
+              ? { liveGroupId: resolvedLiveGroupId, assetRole: resolvedAssetRole }
+              : {}),
+            ...(confirmMotion.isMotionPhoto
+              ? { isMotionPhoto: true, motionPhotoFormat: confirmMotion.motionPhotoFormat }
+              : {}),
             uploadedAt: new Date().toISOString(),
           });
           verifiedHomeNodeUploads.delete(cleanObjectKey);
@@ -1329,6 +1508,15 @@ function createUploadController({
           gpsLng: resolvedGpsLng,
           locationLabel: resolvedLocationLabel,
         });
+        const s3ConfirmLive = parseLivePhotoFields(req);
+        const s3LiveGroupId = s3ConfirmLive.liveGroupId || (pendingEntry && pendingEntry.liveGroupId) || null;
+        const s3AssetRole = s3LiveGroupId
+          ? (s3ConfirmLive.assetRole || (pendingEntry && pendingEntry.assetRole) || 'primary')
+          : null;
+        const s3Motion = mergeMotionMeta(parseMotionPhotoFields(req), {
+          isMotionPhoto: Boolean(pendingEntry && pendingEntry.isMotionPhoto),
+          motionPhotoFormat: (pendingEntry && pendingEntry.motionPhotoFormat) || null,
+        });
         const record = await hashIndex.set(actualSha256, {
           hash: actualSha256,
           diskHash: actualSha256,
@@ -1344,6 +1532,10 @@ function createUploadController({
           locationLabel: geo.locationLabel,
           isFavorite,
           favoritedAt: isFavorite ? new Date().toISOString() : null,
+          ...(s3LiveGroupId ? { liveGroupId: s3LiveGroupId, assetRole: s3AssetRole } : {}),
+          ...(s3Motion.isMotionPhoto
+            ? { isMotionPhoto: true, motionPhotoFormat: s3Motion.motionPhotoFormat }
+            : {}),
           uploadedAt: new Date().toISOString(),
         });
 
@@ -1428,6 +1620,7 @@ function createUploadController({
         if (useHomeNode && routeDecision.online === false) {
           return res.status(503).json({
             success: false,
+            code: 'HOME_NODE_OFFLINE',
             error: 'Home storage node is offline and S3 fallback is disabled.',
           });
         }
@@ -1561,6 +1754,7 @@ function createUploadController({
         const totalParts = Math.max(1, Math.ceil(parsedSize / partSizeBytes));
         const userSub = sub || folderName || '__ROOT__';
 
+        const mpInitLive = parseLivePhotoFields(req, body);
         const pendingPayload = {
           objectKey: created.key,
           folderName,
@@ -1579,6 +1773,8 @@ function createUploadController({
           gpsLat: gpsLat ?? null,
           gpsLng: gpsLng ?? null,
           locationLabel: locationLabel ?? null,
+          liveGroupId: mpInitLive.liveGroupId,
+          assetRole: mpInitLive.assetRole,
         };
         if (pendingS3UploadStore) {
           await pendingS3UploadStore.record(pendingPayload);
@@ -1754,6 +1950,11 @@ function createUploadController({
           gpsLng: pending.gpsLng,
           locationLabel: pending.locationLabel,
         });
+        const mpCompleteLive = parseLivePhotoFields(req);
+        const mpLiveGroupId = mpCompleteLive.liveGroupId || pending.liveGroupId || null;
+        const mpAssetRole = mpLiveGroupId
+          ? (mpCompleteLive.assetRole || pending.assetRole || 'primary')
+          : null;
         const isFavorite = Boolean(pending.isFavorite);
         const record = await hashIndex.set(actualSha256, {
           hash: actualSha256,
@@ -1770,6 +1971,7 @@ function createUploadController({
           locationLabel: geo.locationLabel,
           isFavorite,
           favoritedAt: isFavorite ? new Date().toISOString() : null,
+          ...(mpLiveGroupId ? { liveGroupId: mpLiveGroupId, assetRole: mpAssetRole } : {}),
           uploadedAt: new Date().toISOString(),
         });
 
@@ -1990,6 +2192,7 @@ function createUploadController({
             if (target.online === false) {
               return res.status(503).json({
                 success: false,
+                code: 'HOME_NODE_OFFLINE',
                 error: 'Home storage node is offline and S3 fallback is disabled.',
               });
             }
@@ -2012,6 +2215,14 @@ function createUploadController({
           homeNodeConfig,
           ownerUserId: callerOwnerId,
         });
+        const chunkLive = parseLivePhotoFields(req, body);
+        if (chunkLive.liveGroupId && (result.serverSha256 || result.hash)) {
+          await applyLivePhotoMetadata(hashIndex, result.serverSha256 || result.hash, chunkLive);
+        }
+        const chunkMotion = parseMotionPhotoFields(req, body);
+        if (chunkMotion.isMotionPhoto && (result.serverSha256 || result.hash)) {
+          await applyMotionPhotoMetadata(hashIndex, result.serverSha256 || result.hash, chunkMotion);
+        }
         result.userFolder = folderName;
         result.proxyQueued = maybeEnqueueAutoProxy({
           req,

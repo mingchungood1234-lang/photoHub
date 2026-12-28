@@ -1,8 +1,11 @@
 package com.photohub.compressor.ui.screens
 
+import android.app.Activity
 import android.content.ComponentName
+import android.content.ContextWrapper
 import android.content.Intent
 import android.text.format.Formatter
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -58,9 +61,13 @@ import com.photohub.compressor.data.CleanupSuggestionsResult
 import com.photohub.compressor.data.ServerAlbum
 import com.photohub.compressor.data.ServerPhoto
 import com.photohub.compressor.media.MediaLibraryService
+import com.photohub.compressor.media.ProxyGenerator
 import com.photohub.compressor.media.ShareUtils
 import com.photohub.compressor.network.PhotoHubApiClient
 import com.photohub.compressor.sync.LocalProxySyncManager
+import com.photohub.compressor.sync.LocalProxyTracker
+import com.photohub.compressor.sync.WipeRecoveryPlanner
+import com.photohub.compressor.sync.WipeRecoveryRunner
 import com.photohub.compressor.ui.components.CloudLoadingSkeleton
 import com.photohub.compressor.ui.components.GradientPrimaryButton
 import com.photohub.compressor.ui.components.MascotMood
@@ -98,6 +105,7 @@ fun ServerGalleryScreen(
     var showSearchBar by remember { mutableStateOf(false) }
     var showAlbumsDialog by remember { mutableStateOf(false) }
     var showCleanupDialog by remember { mutableStateOf(false) }
+    var showRestoreMissingProxiesDialog by remember { mutableStateOf(false) }
     var pendingRestoreIncludeProtected by remember { mutableStateOf<Boolean?>(null) }
 
     if (showAlbumsDialog) {
@@ -120,6 +128,14 @@ fun ServerGalleryScreen(
             onTrashCompleted = {
                 showCleanupDialog = false
                 viewModel.loadPhotos()
+            }
+        )
+    }
+    if (showRestoreMissingProxiesDialog) {
+        RestoreMissingProxiesDialog(
+            onDismiss = { restored ->
+                showRestoreMissingProxiesDialog = false
+                if (restored > 0) viewModel.loadPhotos()
             }
         )
     }
@@ -545,6 +561,14 @@ fun ServerGalleryScreen(
                                     }
 
                                     HorizontalDivider()
+                                    DropdownMenuItem(
+                                        text = { Text("Restore Missing as Proxies") },
+                                        leadingIcon = { Icon(Icons.Rounded.CloudDownload, null) },
+                                        onClick = {
+                                            showMenu = false
+                                            showRestoreMissingProxiesDialog = true
+                                        }
+                                    )
                                     DropdownMenuItem(
                                         text = { Text("Smart Cleanup") },
                                         leadingIcon = { Icon(Icons.Rounded.AutoFixHigh, null) },
@@ -2287,6 +2311,25 @@ private fun ServerThumbnailCell(
                     color = Color.White
                 )
             }
+        } else if (photo.isMotionPhotoAsset || photo.isLivePhotoAsset) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(6.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFF14100E).copy(alpha = 0.72f))
+                    .padding(horizontal = 6.dp, vertical = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Icon(Icons.Rounded.MotionPhotosOn, null, tint = Color.White, modifier = Modifier.size(11.dp))
+                Text(
+                    if (photo.isMotionPhotoAsset) "MOTION" else "LIVE",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = Color.White
+                )
+            }
         }
 
         if (photo.isFavorited && !photo.isTrashed) {
@@ -2696,6 +2739,334 @@ private fun SmartCleanupDialog(
         dismissButton = {
             if (allSuggestedHashes.isNotEmpty()) {
                 TextButton(onClick = onDismiss) { Text("Cancel") }
+            }
+        }
+    )
+}
+
+private fun android.content.Context.findHostActivity(): Activity? {
+    var ctx = this
+    while (ctx is ContextWrapper) {
+        if (ctx is Activity) return ctx
+        ctx = ctx.baseContext
+    }
+    return null
+}
+
+@Composable
+private fun RestoreMissingProxiesDialog(
+    onDismiss: (restoredCount: Int) -> Unit
+) {
+    val context = LocalContext.current
+    val settings = remember { AppSettings.getInstance(context) }
+    val scope = rememberCoroutineScope()
+
+    var isScanning by remember { mutableStateOf(true) }
+    var scanError by remember { mutableStateOf<String?>(null) }
+    var allMissingItems by remember { mutableStateOf<List<ServerPhoto>>(emptyList()) }
+    var alreadyOnPhoneCount by remember { mutableStateOf(0) }
+    var includeVideos by remember { mutableStateOf(true) }
+
+    var isRestoring by remember { mutableStateOf(false) }
+    var isPausedOffline by remember { mutableStateOf(false) }
+    var isDone by remember { mutableStateOf(false) }
+    var statusPhase by remember { mutableStateOf("") }
+    var processedCount by remember { mutableStateOf(0) }
+    var restoredCount by remember { mutableStateOf(0) }
+    var skippedPendingCount by remember { mutableStateOf(0) }
+    var failedCount by remember { mutableStateOf(0) }
+    var completedHashes by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var cancelRequested by remember { mutableStateOf(false) }
+    var activeJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+
+    // Keep screen awake during foreground restore and always clear on finish/cancel/dismiss
+    DisposableEffect(isRestoring) {
+        val window = context.findHostActivity()?.window
+        if (isRestoring) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    val targetItems = remember(allMissingItems, includeVideos, completedHashes) {
+        WipeRecoveryPlanner.filterTargets(allMissingItems, includeVideos, completedHashes)
+    }
+    val totalPlanned = remember(allMissingItems, includeVideos) {
+        allMissingItems.count { includeVideos || !it.isVideo }
+    }
+    val estimatedBytes = remember(targetItems) {
+        WipeRecoveryPlanner.estimateDownloadBytes(targetItems)
+    }
+
+    fun runScan() {
+        isScanning = true
+        scanError = null
+        scope.launch {
+            try {
+                val api = PhotoHubApiClient(context, settings)
+                val serverPhotos = api.fetchAllServerPhotos(sync = true, bypassEtag = true)
+                val tracker = LocalProxyTracker.getInstance(context)
+                val mediaService = MediaLibraryService(context)
+                val tracked = tracker.allTrackedLocalAssetIdsByMaster()
+                val diff = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    WipeRecoveryPlanner.computeMissingItems(
+                        serverPhotos = serverPhotos,
+                        trackedByMaster = tracked,
+                        isUriLive = { uri -> mediaService.isMediaUriLive(uri) }
+                    )
+                }
+                allMissingItems = diff.missingItems
+                alreadyOnPhoneCount = diff.alreadyOnPhoneCount
+            } catch (err: Exception) {
+                scanError = err.localizedMessage ?: "Failed to scan Cloud library."
+            } finally {
+                isScanning = false
+            }
+        }
+    }
+
+    fun startRestore() {
+        val queue = targetItems
+        if (queue.isEmpty()) {
+            isDone = true
+            return
+        }
+        cancelRequested = false
+        isRestoring = true
+        isPausedOffline = false
+        isDone = false
+        val baseRestored = restoredCount
+        val baseSkipped = skippedPendingCount
+        val baseFailed = failedCount
+        val baseProcessed = processedCount
+
+        activeJob?.cancel()
+        activeJob = scope.launch {
+            val bgManager = com.photohub.compressor.background.BackgroundBackupManager.getInstance(context)
+            bgManager.beginRestorePause()
+            try {
+                val api = PhotoHubApiClient(context, settings)
+                val mediaService = MediaLibraryService(context)
+                val tracker = LocalProxyTracker.getInstance(context)
+                val summary = WipeRecoveryRunner.run(
+                    items = queue,
+                    alreadyOnPhoneCount = alreadyOnPhoneCount,
+                    initialCompletedHashes = completedHashes,
+                    isCancelled = { cancelRequested },
+                    downloadDeviceProxy = { item -> api.downloadDeviceProxy(item.hash, generate = true) },
+                    validateFile = { file, isVideo -> mediaService.isValidMediaFileHeader(file, isVideo) },
+                    computeSha256 = { file -> file.inputStream().use { ProxyGenerator.computeStreamSha256(it) } },
+                    saveToMediaStore = { item, file, mime ->
+                        val prefix = ProxyGenerator.proxyPrefixTag(item.hash)
+                        val baseName = item.originalName.substringBeforeLast('.', item.originalName).ifBlank { "MEDIA" }
+                        val ext = file.extension.ifBlank { if (item.isVideo) "mp4" else "jpg" }
+                        val displayName = if (prefix.isNotBlank()) "${ProxyGenerator.PROXY_FILENAME_PREFIX}${prefix}_${baseName}.$ext" else "$baseName.$ext"
+                        val proxySha = runCatching { file.inputStream().use { ProxyGenerator.computeStreamSha256(it) } }.getOrDefault("")
+                        mediaService.saveRestoredDeviceProxyToGallery(
+                            file = file,
+                            isVideo = item.isVideo,
+                            displayName = displayName,
+                            creationDateMs = item.parsedCreationDateMs,
+                            mimeType = mime,
+                            beforePublishPending = { pendingUri ->
+                                tracker.markAsProxy(
+                                    assetId = pendingUri,
+                                    proxySha256 = proxySha,
+                                    masterHash = item.hash,
+                                    originalName = item.originalName,
+                                    masterSizeBytes = item.size,
+                                    localProxySizeBytes = file.length(),
+                                    isGeneratedProxy = true
+                                )
+                            }
+                        )
+                    },
+                    markRestoredAsGeneratedProxy = { rec ->
+                        val target = queue.firstOrNull { it.hash.equals(rec.serverHash, ignoreCase = true) }
+                        tracker.markAsProxy(
+                            assetId = rec.mediaStoreUri,
+                            proxySha256 = rec.proxySha256,
+                            masterHash = rec.serverHash,
+                            originalName = target?.originalName,
+                            masterSizeBytes = target?.size,
+                            localProxySizeBytes = target?.deviceProxySize,
+                            isGeneratedProxy = rec.isGeneratedProxy
+                        )
+                    },
+                    onProgress = { prog ->
+                        processedCount = baseProcessed + prog.processed
+                        restoredCount = baseRestored + prog.restoredCount
+                        skippedPendingCount = baseSkipped + prog.skippedPendingCount
+                        failedCount = baseFailed + prog.failedCount
+                        statusPhase = prog.phase
+                    }
+                )
+                completedHashes = summary.completedHashes
+                restoredCount = baseRestored + summary.restoredCount
+                skippedPendingCount = baseSkipped + summary.skippedPendingCount
+                failedCount = baseFailed + summary.failedCount
+                isRestoring = false
+                if (summary.pausedOffline) {
+                    isPausedOffline = true
+                    statusPhase = summary.pauseMessage ?: "Home Storage Node is offline."
+                } else {
+                    isDone = true
+                    if (cancelRequested) statusPhase = "Cancelled by user."
+                }
+            } finally {
+                bgManager.endRestorePause()
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) { runScan() }
+
+    AlertDialog(
+        onDismissRequest = {
+            if (!isRestoring) {
+                onDismiss(restoredCount)
+            }
+        },
+        title = {
+            Text(
+                text = when {
+                    isPausedOffline -> "Paused — Storage Offline"
+                    isDone -> "Restore Complete"
+                    else -> "Restore Missing as Proxies"
+                },
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                when {
+                    isScanning -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(20.dp), color = PhotoHubOrange, strokeWidth = 2.dp)
+                            Text("Checking which Cloud items are missing from this device…", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                    scanError != null -> {
+                        Text(scanError.orEmpty(), color = PhotoHubRed, style = MaterialTheme.typography.bodySmall)
+                    }
+                    isRestoring || isPausedOffline || isDone -> {
+                        val denom = totalPlanned.coerceAtLeast(1)
+                        LinearProgressIndicator(
+                            progress = { (processedCount.toFloat() / denom.toFloat()).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = if (isPausedOffline) PhotoHubRed else PhotoHubOrange
+                        )
+                        Text(
+                            "$processedCount / $denom · $statusPhase",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        HorizontalDivider()
+                        Text("Restored: $restoredCount", style = MaterialTheme.typography.labelMedium, color = PhotoHubMint, fontWeight = FontWeight.Bold)
+                        Text("Already on Phone: $alreadyOnPhoneCount", style = MaterialTheme.typography.labelMedium)
+                        Text("Pending Proxy / Skipped: $skippedPendingCount", style = MaterialTheme.typography.labelMedium, color = PhotoHubAmber)
+                        Text("Failed: $failedCount", style = MaterialTheme.typography.labelMedium, color = PhotoHubRed)
+                    }
+                    else -> {
+                        if (targetItems.isEmpty()) {
+                            Text(
+                                "All $alreadyOnPhoneCount backed-up Cloud item(s) are already present on this phone.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PhotoHubMint,
+                                fontWeight = FontWeight.Bold
+                            )
+                        } else {
+                            Text(
+                                "${targetItems.size} missing item(s) found ($alreadyOnPhoneCount already on phone).",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                "Estimated download: ~${Formatter.formatFileSize(context, estimatedBytes)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("Include Videos", style = MaterialTheme.typography.bodyMedium)
+                                Switch(
+                                    checked = includeVideos,
+                                    onCheckedChange = { includeVideos = it }
+                                )
+                            }
+                            val motionOrLiveCount = targetItems.count { it.isMotionPhotoAsset || it.isLivePhotoAsset }
+                            Text(
+                                text = if (motionOrLiveCount > 0) {
+                                    "$motionOrLiveCount Live/Motion Photo(s) will restore as static proxies to save space. Full motion originals remain safe on your Home Server."
+                                } else {
+                                    "Restored proxies preserve capture dates & orientation and are tagged so photoHub never re-uploads them. Live/Motion Photos restore as static proxies while full originals remain safe on your Home Server."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            when {
+                isScanning -> {}
+                scanError != null -> {
+                    TextButton(onClick = { runScan() }) { Text("Retry", fontWeight = FontWeight.Bold) }
+                }
+                isRestoring -> {
+                    TextButton(
+                        onClick = {
+                            cancelRequested = true
+                            activeJob?.cancel()
+                            isRestoring = false
+                            isDone = true
+                            statusPhase = "Cancelled by user."
+                        }
+                    ) {
+                        Text("Cancel", color = PhotoHubRed, fontWeight = FontWeight.Bold)
+                    }
+                }
+                isPausedOffline && targetItems.isNotEmpty() -> {
+                    Button(
+                        onClick = { startRestore() },
+                        colors = ButtonDefaults.buttonColors(containerColor = PhotoHubOrange, contentColor = Color.White)
+                    ) {
+                        Text("Resume (${targetItems.size})")
+                    }
+                }
+                isDone || targetItems.isEmpty() -> {
+                    Button(
+                        onClick = { onDismiss(restoredCount) },
+                        colors = ButtonDefaults.buttonColors(containerColor = PhotoHubOrange, contentColor = Color.White)
+                    ) {
+                        Text("Done")
+                    }
+                }
+                else -> {
+                    Button(
+                        onClick = { startRestore() },
+                        colors = ButtonDefaults.buttonColors(containerColor = PhotoHubOrange, contentColor = Color.White)
+                    ) {
+                        Text("Restore ${targetItems.size}")
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            if (!isRestoring && !isDone) {
+                TextButton(onClick = { onDismiss(restoredCount) }) { Text("Close") }
             }
         }
     )

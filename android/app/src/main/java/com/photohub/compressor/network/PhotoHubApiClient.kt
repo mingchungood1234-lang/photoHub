@@ -17,6 +17,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import okhttp3.CacheControl
 import okhttp3.CertificatePinner
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
@@ -51,7 +52,19 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
-class ApiHttpException(val statusCode: Int, override val message: String) : Exception(message)
+class ApiHttpException(
+    val statusCode: Int,
+    override val message: String,
+    val errorCode: String? = null
+) : Exception(message) {
+    val isHomeNodeOffline: Boolean
+        get() = statusCode == 503 && errorCode == "HOME_NODE_OFFLINE"
+}
+
+sealed class DeviceProxyDownloadResult {
+    data class Downloaded(val file: File, val mimeType: String) : DeviceProxyDownloadResult()
+    data class Generating(val retryAfterSeconds: Int) : DeviceProxyDownloadResult()
+}
 
 private class StreamingFileRequestBody(
     private val file: File,
@@ -457,6 +470,7 @@ class PhotoHubApiClient(
 
     suspend fun fetchAllServerPhotos(
         sync: Boolean = true,
+        bypassEtag: Boolean = false,
         onPageLoaded: ((photos: List<ServerPhoto>, trashCount: Int) -> Unit)? = null
     ): List<ServerPhoto> = withContext(Dispatchers.IO) {
         val cur = settings.current
@@ -464,7 +478,7 @@ class PhotoHubApiClient(
         val cachedLocal = LocalProxyStore.getInstance(context)
             .cachedPhotos(cur.normalizedBaseUrl, cur.apiKeyCacheScope)
         val savedEtag = SharedHttpClientPool.getSavedPhotosEtag(scopeKey)
-        val conditionalEtag = if (savedEtag != null && cachedLocal.isNotEmpty() && savedEtag.second == cachedLocal.size) {
+        val conditionalEtag = if (!bypassEtag && savedEtag != null && cachedLocal.isNotEmpty() && savedEtag.second == cachedLocal.size) {
             savedEtag.first
         } else {
             null
@@ -480,7 +494,12 @@ class PhotoHubApiClient(
         while (true) {
             val syncParam = if (sync && offset == 0) "&sync=1" else ""
             val url = makeUrl("/api/photos?limit=$pageSize&offset=$offset$syncParam")
-            val reqBuilder = Request.Builder().url(url).get().applyAuth()
+            val reqBuilder = Request.Builder()
+                .url(url)
+                .cacheControl(CacheControl.FORCE_NETWORK)
+                .header("Cache-Control", "no-cache")
+                .get()
+                .applyAuth()
             if (offset == 0 && !conditionalEtag.isNullOrBlank()) {
                 reqBuilder.header("If-None-Match", conditionalEtag)
             }
@@ -723,6 +742,8 @@ class PhotoHubApiClient(
         expectedSha256: String,
         gpsLat: Double? = null,
         gpsLng: Double? = null,
+        isMotionPhoto: Boolean = false,
+        motionPhotoFormat: String? = null,
         onProgress: ((Double) -> Unit)? = null
     ): UploadConfirmResponse = withContext(Dispatchers.IO) {
         val fileSize = file.length()
@@ -737,6 +758,8 @@ class PhotoHubApiClient(
                     expectedSha256 = expectedSha256,
                     gpsLat = gpsLat,
                     gpsLng = gpsLng,
+                    isMotionPhoto = isMotionPhoto,
+                    motionPhotoFormat = motionPhotoFormat,
                     onProgress = onProgress
                 )
             } catch (apiErr: ApiHttpException) {
@@ -767,6 +790,12 @@ class PhotoHubApiClient(
             builder.header("X-GPS-Lat", gpsLat.toString())
             builder.header("X-GPS-Lng", gpsLng.toString())
         }
+        if (isMotionPhoto) {
+            builder.header("X-Is-Motion-Photo", "1")
+            if (!motionPhotoFormat.isNullOrBlank()) {
+                builder.header("X-Motion-Photo-Format", motionPhotoFormat)
+            }
+        }
 
         val body = StreamingFileRequestBody(file, mimeType.toMediaTypeOrNull(), onProgress)
         builder.post(body)
@@ -793,6 +822,8 @@ class PhotoHubApiClient(
         expectedSha256: String,
         gpsLat: Double? = null,
         gpsLng: Double? = null,
+        isMotionPhoto: Boolean = false,
+        motionPhotoFormat: String? = null,
         onProgress: ((Double) -> Unit)? = null
     ): UploadConfirmResponse = withContext(Dispatchers.IO) {
         val resumeKey = "$filename|$fileSize|${expectedSha256.lowercase(Locale.US)}"
@@ -944,6 +975,10 @@ class PhotoHubApiClient(
         val completePayload = JSONObject().apply {
             put("expectedHash", expectedSha256)
             put("strictChecksum", true)
+            if (isMotionPhoto) {
+                put("isMotionPhoto", true)
+                if (!motionPhotoFormat.isNullOrBlank()) put("motionPhotoFormat", motionPhotoFormat)
+            }
         }
         val completeReq = Request.Builder()
             .url(makeUrl("/api/upload/chunked/$encodedUploadId/complete"))
@@ -976,6 +1011,8 @@ class PhotoHubApiClient(
         expectedSha256: String,
         gpsLat: Double? = null,
         gpsLng: Double? = null,
+        isMotionPhoto: Boolean = false,
+        motionPhotoFormat: String? = null,
         onProgress: ((Double) -> Unit)? = null
     ): UploadConfirmResponse = withContext(Dispatchers.IO) {
         val fileSize = file.length()
@@ -1004,6 +1041,10 @@ class PhotoHubApiClient(
             if (gpsLat != null && gpsLng != null) {
                 put("gpsLat", gpsLat)
                 put("gpsLng", gpsLng)
+            }
+            if (isMotionPhoto) {
+                put("isMotionPhoto", true)
+                if (!motionPhotoFormat.isNullOrBlank()) put("motionPhotoFormat", motionPhotoFormat)
             }
         }.toString()
 
@@ -1179,6 +1220,8 @@ class PhotoHubApiClient(
         expectedSha256: String,
         gpsLat: Double? = null,
         gpsLng: Double? = null,
+        isMotionPhoto: Boolean = false,
+        motionPhotoFormat: String? = null,
         onProgress: ((Double) -> Unit)? = null
     ): UploadConfirmResponse = withContext(Dispatchers.IO) {
         val dateStr = if (createdAtMs != null && createdAtMs > 0L) {
@@ -1198,6 +1241,10 @@ class PhotoHubApiClient(
             if (gpsLat != null && gpsLng != null) {
                 put("gpsLat", gpsLat)
                 put("gpsLng", gpsLng)
+            }
+            if (isMotionPhoto) {
+                put("isMotionPhoto", true)
+                if (!motionPhotoFormat.isNullOrBlank()) put("motionPhotoFormat", motionPhotoFormat)
             }
         }.toString()
 
@@ -1283,6 +1330,10 @@ class PhotoHubApiClient(
             if (gpsLat != null && gpsLng != null) {
                 put("gpsLat", gpsLat)
                 put("gpsLng", gpsLng)
+            }
+            if (isMotionPhoto) {
+                put("isMotionPhoto", true)
+                if (!motionPhotoFormat.isNullOrBlank()) put("motionPhotoFormat", motionPhotoFormat)
             }
         }.toString()
 
@@ -2831,6 +2882,92 @@ class PhotoHubApiClient(
             if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
             val json = JSONObject(text)
             StoragePoolInfo.fromJson(json.optJSONObject("pool") ?: json)
+        }
+    }
+
+    private fun parseErrorCode(body: String): String? = runCatching {
+        JSONObject(body).optString("code").takeIf { it.isNotBlank() }
+    }.getOrNull()
+
+    suspend fun uploadDeviceProxy(
+        masterHash: String,
+        file: File,
+        mimeType: String,
+        filename: String? = null
+    ): Boolean = withContext(Dispatchers.IO) {
+        val cleanHash = masterHash.trim().lowercase(Locale.US)
+        val url = makeUrl("/api/photo/$cleanHash/device-proxy")
+        val mediaType = mimeType.toMediaTypeOrNull() ?: "application/octet-stream".toMediaTypeOrNull()
+        val body = StreamingFileRequestBody(file, mediaType, null)
+        val builder = Request.Builder()
+            .url(url)
+            .applyAuth()
+            .put(body)
+        if (!filename.isNullOrBlank()) {
+            val encoded = URLEncoder.encode(filename, StandardCharsets.UTF_8.name()).replace("+", "%20")
+            builder.header("X-File-Name", encoded)
+        }
+        client.newCall(builder.build()).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text), parseErrorCode(text))
+            }
+            true
+        }
+    }
+
+    suspend fun downloadDeviceProxy(
+        hash: String,
+        generate: Boolean = true
+    ): DeviceProxyDownloadResult = withContext(Dispatchers.IO) {
+        val cleanHash = hash.trim().lowercase(Locale.US)
+        val query = if (generate) "?generate=1" else ""
+        val url = makeUrl("/api/photo/$cleanHash/device-proxy$query")
+        val req = Request.Builder()
+            .url(url)
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .applyAuth()
+            .get()
+            .build()
+
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 202) {
+                val text = resp.body?.string().orEmpty()
+                val retryFromBody = runCatching { JSONObject(text).optInt("retryAfterSeconds", 0) }.getOrDefault(0)
+                val retryFromHeader = resp.header("Retry-After")?.toIntOrNull() ?: 0
+                val retry = (if (retryFromBody > 0) retryFromBody else retryFromHeader).coerceAtLeast(1)
+                return@withContext DeviceProxyDownloadResult.Generating(retry)
+            }
+            if (!resp.isSuccessful) {
+                val errText = resp.body?.string().orEmpty()
+                throw ApiHttpException(resp.code, parseErrorMessage(resp.code, errText), parseErrorCode(errText))
+            }
+            val contentType = (resp.header("Content-Type") ?: "image/jpeg")
+                .substringBefore(';')
+                .trim()
+                .lowercase(Locale.US)
+            val ext = when (contentType) {
+                "video/mp4" -> "mp4"
+                "video/quicktime" -> "mov"
+                "image/heic" -> "heic"
+                "image/heif" -> "heif"
+                "image/png" -> "png"
+                "image/webp" -> "webp"
+                else -> "jpg"
+            }
+            val outFile = File(context.cacheDir, "devproxy_${cleanHash.take(12)}_${UUID.randomUUID()}.$ext")
+            try {
+                val stream = resp.body?.byteStream() ?: throw IOException("Empty device-proxy response body.")
+                stream.use { input ->
+                    outFile.outputStream().use { output ->
+                        input.copyTo(output, bufferSize = 256 * 1024)
+                    }
+                }
+                DeviceProxyDownloadResult.Downloaded(outFile, contentType)
+            } catch (err: Exception) {
+                outFile.delete()
+                throw err
+            }
         }
     }
 

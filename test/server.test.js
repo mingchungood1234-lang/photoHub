@@ -11125,3 +11125,566 @@ test('93. Newly uploaded photo immediately appears in GET /api/photos with Cache
   assert.equal(bodyAfter.photos[0].hash, sha);
   assert.equal(bodyAfter.photos[0].originalName, 'IMG_9301.JPG');
 });
+
+test('94. Device-Proxy Mirror: PUT/GET /api/photo/:hash/device-proxy, ?generate=1, 503 HOME_NODE_OFFLINE fail-closed, and backfill CLI', async (t) => {
+  const sharp = require('sharp');
+  const { resetHomeNodeHealthCache } = require('../src/services/homeNodeService');
+  const { backfillDeviceProxiesForDb } = require('../scripts/backfill-device-proxies');
+  resetHomeNodeHealthCache();
+
+  const NODE_KEY = 'dev-proxy-key-94';
+  let nodeOnline = true;
+  const putPaths = [];
+  const deletedPaths = [];
+  const nodeCtx = await startTestServer({
+    homeNodeApiKey: NODE_KEY,
+    rateLimitEnabled: false,
+  });
+  const nodeServer = http.createServer((req, res) => {
+    if (!nodeOnline) {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'node offline' }));
+      return;
+    }
+    if (req.method === 'PUT' && req.url && req.url.startsWith('/files/')) {
+      putPaths.push(decodeURIComponent(req.url.slice('/files/'.length)));
+    }
+    if (req.method === 'DELETE' && req.url && req.url.startsWith('/files/')) {
+      deletedPaths.push(decodeURIComponent(req.url.slice('/files/'.length)));
+    }
+    return nodeCtx.app(req, res);
+  });
+  await new Promise((r) => nodeServer.listen(0, '127.0.0.1', r));
+  const liveNodeUrl = `http://127.0.0.1:${nodeServer.address().port}`;
+
+  const gwCtx = await startTestServer({
+    userKeys: 'mc_94:mingchun',
+    storageMode: 'hybrid',
+    homeNodeUrl: liveNodeUrl,
+    homeNodeApiKey: NODE_KEY,
+    homeNodeAllowedUsers: 'mingchun',
+    hybridPrimaryTarget: 'home_node',
+    hybridFallbackToS3: false,
+    rateLimitEnabled: false,
+  });
+
+  t.after(async () => {
+    resetHomeNodeHealthCache();
+    if (typeof nodeServer.closeAllConnections === 'function') nodeServer.closeAllConnections();
+    await new Promise((r) => nodeServer.close(r));
+    await gwCtx.cleanup();
+    await nodeCtx.cleanup();
+  });
+
+  const headers = { 'X-API-Key': 'mc_94' };
+  const origJpg = await sharp({
+    create: { width: 2400, height: 1600, channels: 3, background: { r: 220, g: 130, b: 60 } },
+  })
+    .jpeg({ quality: 92 })
+    .toBuffer();
+  const origSha = crypto.createHash('sha256').update(origJpg).digest('hex');
+
+  // 1. Upload original to home_node
+  const up1 = await gwCtx.request('/api/upload', {
+    method: 'POST',
+    headers: {
+      ...headers,
+      'Content-Type': 'image/jpeg',
+      'X-File-Name': 'VACATION_94.JPG',
+      'X-File-Sha256': origSha,
+    },
+    body: origJpg,
+  });
+  assert.equal(up1.status, 200);
+
+  // 2. Without device proxy and without ?generate=1 -> 404 DEVICE_PROXY_MISSING
+  const missRes = await gwCtx.request(`/api/photo/${origSha}/device-proxy`, { headers });
+  assert.equal(missRes.status, 404);
+  assert.equal((await missRes.json()).code, 'DEVICE_PROXY_MISSING');
+
+  // 3. Client PUT /api/photo/:hash/device-proxy writes cleanly under mingchun/.device-proxies/<h[0:2]>/<h>.jpg
+  const clientProxyJpg = await sharp({
+    create: { width: 1280, height: 853, channels: 3, background: { r: 220, g: 130, b: 60 } },
+  })
+    .jpeg({ quality: 80 })
+    .toBuffer();
+  const putProxyRes = await gwCtx.request(`/api/photo/${origSha}/device-proxy`, {
+    method: 'PUT',
+    headers: {
+      ...headers,
+      'Content-Type': 'image/jpeg',
+      'X-File-Name': 'VACATION_94_PROXY.JPG',
+    },
+    body: clientProxyJpg,
+  });
+  assert.equal(putProxyRes.status, 200);
+  const putProxyJson = await putProxyRes.json();
+  assert.equal(putProxyJson.hasDeviceProxy, true);
+  assert.equal(putProxyJson.deviceProxySize, clientProxyJpg.length);
+  assert.equal(putProxyJson.deviceProxyMime, 'image/jpeg');
+  const expectedRel = `mingchun/.device-proxies/${origSha.slice(0, 2)}/${origSha}.jpg`;
+  assert.equal(putProxyJson.deviceProxyPath, expectedRel);
+  assert.ok(!putProxyJson.deviceProxyPath.includes('localless/'));
+  assert.ok(!putProxyJson.deviceProxyPath.startsWith('mingchun/mingchun/'));
+  assert.ok(putPaths.includes(expectedRel), `Expected home_node PUT at ${expectedRel}`);
+
+  // 4. GET /api/photos exposes hasDeviceProxy, deviceProxySize, deviceProxyMime
+  const listJson = await (await gwCtx.request('/api/photos', { headers })).json();
+  assert.equal(listJson.photos.length, 1);
+  assert.equal(listJson.photos[0].hasDeviceProxy, true);
+  assert.equal(listJson.photos[0].deviceProxySize, clientProxyJpg.length);
+  assert.equal(listJson.photos[0].deviceProxyMime, 'image/jpeg');
+
+  // 5. GET /api/photo/:hash/device-proxy streams exact mirror bytes (NOT thumb-cache)
+  const getProxyRes = await gwCtx.request(`/api/photo/${origSha}/device-proxy`, { headers });
+  assert.equal(getProxyRes.status, 200);
+  assert.equal(getProxyRes.headers['cache-control'], 'private, max-age=3600');
+  assert.deepEqual(getProxyRes.buffer, clientProxyJpg);
+
+  // 6. Upload a second original WITHOUT client proxy and test ?generate=1 on-demand generation
+  const origJpg2 = await sharp({
+    create: { width: 2600, height: 1800, channels: 3, background: { r: 60, g: 160, b: 220 } },
+  })
+    .jpeg({ quality: 92 })
+    .toBuffer();
+  const origSha2 = crypto.createHash('sha256').update(origJpg2).digest('hex');
+  assert.equal(
+    (
+      await gwCtx.request('/api/upload', {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'image/jpeg', 'X-File-Name': 'GEN_94.JPG', 'X-File-Sha256': origSha2 },
+        body: origJpg2,
+      })
+    ).status,
+    200
+  );
+  const genRes = await gwCtx.request(`/api/photo/${origSha2}/device-proxy?generate=1`, { headers });
+  assert.equal(genRes.status, 200);
+  assert.equal(genRes.headers['content-type'], 'image/jpeg');
+  assert.ok(genRes.buffer.length > 0);
+  const genMeta = await sharp(genRes.buffer).metadata();
+  assert.ok(Math.max(genMeta.width, genMeta.height) <= 2048, 'Generated device proxy must be <= 2048px long edge');
+  assert.ok(putPaths.includes(`mingchun/.device-proxies/${origSha2.slice(0, 2)}/${origSha2}.jpg`));
+
+  // 7. Upload a third original and backfill it via scripts/backfill-device-proxies.js
+  const origJpg3 = await sharp({
+    create: { width: 2200, height: 1400, channels: 3, background: { r: 100, g: 200, b: 120 } },
+  })
+    .jpeg({ quality: 90 })
+    .toBuffer();
+  const origSha3 = crypto.createHash('sha256').update(origJpg3).digest('hex');
+  assert.equal(
+    (
+      await gwCtx.request('/api/upload', {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'image/jpeg', 'X-File-Name': 'BACKFILL_94.JPG', 'X-File-Sha256': origSha3 },
+        body: origJpg3,
+      })
+    ).status,
+    200
+  );
+  const dbPath = path.join(gwCtx.dataDir, 'hash-index-mingchun.sqlite');
+  const dryRun = await backfillDeviceProxiesForDb({
+    dbPath,
+    userFolder: 'mingchun',
+    homeNodeUrl: liveNodeUrl,
+    homeNodeApiKey: NODE_KEY,
+    apply: false,
+  });
+  assert.equal(dryRun.alreadyMirrored, 2);
+  assert.equal(dryRun.queued, 1);
+
+  const applyRun = await backfillDeviceProxiesForDb({
+    dbPath,
+    userFolder: 'mingchun',
+    homeNodeUrl: liveNodeUrl,
+    homeNodeApiKey: NODE_KEY,
+    apply: true,
+    concurrency: 1,
+  });
+  assert.equal(applyRun.generated, 1);
+  assert.equal(applyRun.failed, 0);
+  assert.ok(applyRun.backupPath);
+  assert.ok(putPaths.includes(`mingchun/.device-proxies/${origSha3.slice(0, 2)}/${origSha3}.jpg`));
+
+  // 8. When node1 goes offline and HYBRID_FALLBACK_TO_S3=false -> 503 HOME_NODE_OFFLINE (fail-closed)
+  nodeOnline = false;
+  resetHomeNodeHealthCache();
+  const offlinePut = await gwCtx.request(`/api/photo/${origSha}/device-proxy`, {
+    method: 'PUT',
+    headers: { ...headers, 'Content-Type': 'image/jpeg' },
+    body: clientProxyJpg,
+  });
+  assert.equal(offlinePut.status, 503);
+  assert.equal((await offlinePut.json()).code, 'HOME_NODE_OFFLINE');
+
+  const offlineGet = await gwCtx.request(`/api/photo/${origSha}/device-proxy`, { headers });
+  assert.equal(offlineGet.status, 503);
+  assert.equal((await offlineGet.json()).code, 'HOME_NODE_OFFLINE');
+
+  // Re-online node1 so permanent delete can remove original + device-proxy mirror cleanly
+  nodeOnline = true;
+  resetHomeNodeHealthCache();
+  const delRes = await gwCtx.request(`/api/photo/${origSha}`, { method: 'DELETE', headers });
+  assert.equal(delRes.status, 200);
+  assert.ok(deletedPaths.includes(expectedRel), 'Permanent delete must remove device-proxy mirror on node1');
+});
+
+test('95. Live Photo pairing (either upload order), paired_video hidden from /api/photos, and cascading trash/restore/delete', async (t) => {
+  const { resetHomeNodeHealthCache } = require('../src/services/homeNodeService');
+  resetHomeNodeHealthCache();
+
+  const NODE_KEY = 'live-photo-key-95';
+  const deletedPaths = [];
+  const nodeCtx = await startTestServer({ homeNodeApiKey: NODE_KEY, rateLimitEnabled: false });
+  const nodeServer = http.createServer((req, res) => {
+    if (req.method === 'DELETE' && req.url && req.url.startsWith('/files/')) {
+      deletedPaths.push(decodeURIComponent(req.url.slice('/files/'.length)));
+    }
+    return nodeCtx.app(req, res);
+  });
+  await new Promise((r) => nodeServer.listen(0, '127.0.0.1', r));
+  const liveNodeUrl = `http://127.0.0.1:${nodeServer.address().port}`;
+
+  const gwCtx = await startTestServer({
+    userKeys: 'mc_95:mingchun',
+    storageMode: 'hybrid',
+    homeNodeUrl: liveNodeUrl,
+    homeNodeApiKey: NODE_KEY,
+    homeNodeAllowedUsers: 'mingchun',
+    hybridPrimaryTarget: 'home_node',
+    hybridFallbackToS3: false,
+    rateLimitEnabled: false,
+  });
+
+  t.after(async () => {
+    resetHomeNodeHealthCache();
+    if (typeof nodeServer.closeAllConnections === 'function') nodeServer.closeAllConnections();
+    await new Promise((r) => nodeServer.close(r));
+    await gwCtx.cleanup();
+    await nodeCtx.cleanup();
+  });
+
+  const headers = { 'X-API-Key': 'mc_95' };
+
+  // Pair A: Upload primary still FIRST, then paired_video SECOND
+  const stillA = Buffer.from('LIVE-STILL-A-BYTES');
+  const stillASha = crypto.createHash('sha256').update(stillA).digest('hex');
+  const movA = Buffer.from('LIVE-MOV-A-BYTES');
+  const movASha = crypto.createHash('sha256').update(movA).digest('hex');
+
+  assert.equal(
+    (
+      await gwCtx.request('/api/upload', {
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Type': 'image/heic',
+          'X-File-Name': 'IMG_LIVE_A.HEIC',
+          'X-File-Sha256': stillASha,
+          'X-Live-Group-Id': 'LIVE-GROUP-A',
+          'X-Asset-Role': 'primary',
+        },
+        body: stillA,
+      })
+    ).status,
+    200
+  );
+  assert.equal(
+    (
+      await gwCtx.request('/api/upload', {
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Type': 'video/quicktime',
+          'X-File-Name': 'IMG_LIVE_A.MOV',
+          'X-File-Sha256': movASha,
+          'X-Live-Group-Id': 'LIVE-GROUP-A',
+          'X-Asset-Role': 'paired_video',
+        },
+        body: movA,
+      })
+    ).status,
+    200
+  );
+
+  // Pair B: Upload paired_video FIRST, then primary still SECOND (reverse order!)
+  const stillB = Buffer.from('LIVE-STILL-B-BYTES');
+  const stillBSha = crypto.createHash('sha256').update(stillB).digest('hex');
+  const movB = Buffer.from('LIVE-MOV-B-BYTES');
+  const movBSha = crypto.createHash('sha256').update(movB).digest('hex');
+
+  assert.equal(
+    (
+      await gwCtx.request('/api/upload', {
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Type': 'video/quicktime',
+          'X-File-Name': 'IMG_LIVE_B.MOV',
+          'X-File-Sha256': movBSha,
+          'X-Live-Group-Id': 'LIVE-GROUP-B',
+          'X-Asset-Role': 'paired_video',
+        },
+        body: movB,
+      })
+    ).status,
+    200
+  );
+  assert.equal(
+    (
+      await gwCtx.request('/api/upload', {
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Type': 'image/heic',
+          'X-File-Name': 'IMG_LIVE_B.HEIC',
+          'X-File-Sha256': stillBSha,
+          'X-Live-Group-Id': 'LIVE-GROUP-B',
+          'X-Asset-Role': 'primary',
+        },
+        body: stillB,
+      })
+    ).status,
+    200
+  );
+
+  // Upload a device proxy for Pair A so we can verify permanent delete cascades to it too
+  const proxyABytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+  assert.equal(
+    (
+      await gwCtx.request(`/api/photo/${stillASha}/device-proxy`, {
+        method: 'PUT',
+        headers: { ...headers, 'Content-Type': 'image/jpeg' },
+        body: proxyABytes,
+      })
+    ).status,
+    200
+  );
+
+  // GET /api/photos must show ONLY the 2 primary stills (paired_video hidden) and both linked as Live Photos
+  const list = await (await gwCtx.request('/api/photos', { headers })).json();
+  assert.equal(list.photos.length, 2);
+  const itemA = list.photos.find((p) => p.hash === stillASha);
+  const itemB = list.photos.find((p) => p.hash === stillBSha);
+  assert.ok(itemA && itemA.isLivePhoto === true && itemA.pairedVideoHash === movASha);
+  assert.ok(itemB && itemB.isLivePhoto === true && itemB.pairedVideoHash === movBSha);
+  assert.equal(list.photos.some((p) => p.hash === movASha || p.hash === movBSha), false);
+
+  // Trash primary A -> cascades to paired_video A
+  const trashRes = await (
+    await gwCtx.request('/api/photos/trash', {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hashes: [stillASha] }),
+    })
+  ).json();
+  assert.equal(trashRes.success, true);
+  assert.ok(trashRes.trashed.includes(stillASha));
+  assert.ok(trashRes.trashed.includes(movASha));
+
+  // Restore primary A -> cascades to paired_video A
+  const restoreRes = await (
+    await gwCtx.request('/api/photos/trash/restore', {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hashes: [stillASha] }),
+    })
+  ).json();
+  assert.equal(restoreRes.success, true);
+  assert.ok(restoreRes.restored.includes(stillASha));
+  assert.ok(restoreRes.restored.includes(movASha));
+
+  // Permanent delete primary A -> cascades to paired_video A + device-proxy mirror A
+  const delRes = await (await gwCtx.request(`/api/photo/${stillASha}`, { method: 'DELETE', headers })).json();
+  assert.equal(delRes.success, true);
+  assert.ok(delRes.deleted.includes(stillASha));
+  assert.ok(delRes.deleted.includes(movASha));
+  assert.ok(
+    deletedPaths.includes(`mingchun/.device-proxies/${stillASha.slice(0, 2)}/${stillASha}.jpg`),
+    'Permanent delete of Live Photo must also remove its device-proxy mirror'
+  );
+  // Only Pair B remains
+  const afterDelList = await (await gwCtx.request('/api/photos', { headers })).json();
+  assert.equal(afterDelList.photos.length, 1);
+  assert.equal(afterDelList.photos[0].hash, stillBSha);
+});
+
+test('96. Tier 1 Motion Handling: XMP scanner, static-only proxy guards, paired_video rejection, and MP4/XMP stripping', async (t) => {
+  const sharp = require('sharp');
+  const { resetHomeNodeHealthCache } = require('../src/services/homeNodeService');
+  const { detectMotionPhotoFromBuffer } = require('../src/services/motionPhotoService');
+  resetHomeNodeHealthCache();
+
+  // 1. Unit-test XMP scanner directly: v1, v2, and normal JPEG
+  const v1Buf = Buffer.from(
+    '\xff\xd8\xff\xe1\x00\x80http://ns.adobe.com/xap/1.0/\0<rdf:Description GCamera:MicroVideo="1" GCamera:MicroVideoOffset="12345"/>'
+  );
+  const v1Res = detectMotionPhotoFromBuffer(v1Buf);
+  assert.equal(v1Res.isMotionPhoto, true);
+  assert.equal(v1Res.motionPhotoFormat, 'gcamera_microvideo');
+
+  const v2Buf = Buffer.from(
+    '\xff\xd8\xff\xe1\x00\x90http://ns.adobe.com/xap/1.0/\0<rdf:Description Camera:MotionPhoto="1" Item:Semantic="MotionPhoto"/>'
+  );
+  const v2Res = detectMotionPhotoFromBuffer(v2Buf);
+  assert.equal(v2Res.isMotionPhoto, true);
+  assert.equal(v2Res.motionPhotoFormat, 'motion_photo_xmp');
+
+  const normalJpg = await sharp({
+    create: { width: 1200, height: 800, channels: 3, background: { r: 80, g: 140, b: 200 } },
+  })
+    .jpeg({ quality: 88 })
+    .toBuffer();
+  const normalRes = detectMotionPhotoFromBuffer(normalJpg);
+  assert.equal(normalRes.isMotionPhoto, false);
+  assert.equal(normalRes.motionPhotoFormat, null);
+
+  // Build a realistic Android Motion Photo JPEG: valid JPEG + APP1 XMP Camera:MotionPhoto="1" + trailing MP4 bytes after EOI
+  const xmpPayload = Buffer.from(
+    'http://ns.adobe.com/xap/1.0/\0<x:xmpmeta><rdf:RDF><rdf:Description Camera:MotionPhoto="1" Item:Semantic="MotionPhoto"/></rdf:RDF></x:xmpmeta>',
+    'latin1'
+  );
+  const app1Header = Buffer.alloc(4);
+  app1Header[0] = 0xff;
+  app1Header[1] = 0xe1;
+  app1Header.writeUInt16BE(xmpPayload.length + 2, 2);
+  const trailingMp4 = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32, 0x4d, 0x4f, 0x56, 0x49]);
+  const motionPhotoBytes = Buffer.concat([
+    normalJpg.subarray(0, 2),
+    app1Header,
+    xmpPayload,
+    normalJpg.subarray(2),
+    trailingMp4,
+  ]);
+  const motionSha = crypto.createHash('sha256').update(motionPhotoBytes).digest('hex');
+
+  const NODE_KEY = 'tier1-motion-key-96';
+  const nodeCtx = await startTestServer({ homeNodeApiKey: NODE_KEY, rateLimitEnabled: false });
+  const nodeServer = http.createServer(nodeCtx.app);
+  await new Promise((r) => nodeServer.listen(0, '127.0.0.1', r));
+  const liveNodeUrl = `http://127.0.0.1:${nodeServer.address().port}`;
+
+  const gwCtx = await startTestServer({
+    userKeys: 'mc_96:mingchun',
+    storageMode: 'hybrid',
+    homeNodeUrl: liveNodeUrl,
+    homeNodeApiKey: NODE_KEY,
+    homeNodeAllowedUsers: 'mingchun',
+    hybridPrimaryTarget: 'home_node',
+    hybridFallbackToS3: false,
+    rateLimitEnabled: false,
+  });
+
+  t.after(async () => {
+    resetHomeNodeHealthCache();
+    if (typeof nodeServer.closeAllConnections === 'function') nodeServer.closeAllConnections();
+    await new Promise((r) => nodeServer.close(r));
+    await gwCtx.cleanup();
+    await nodeCtx.cleanup();
+  });
+
+  const headers = { 'X-API-Key': 'mc_96' };
+
+  // 2. Upload Motion Photo without explicit client header -> backend XMP scanner auto-detects isMotionPhoto: true
+  const upMotion = await gwCtx.request('/api/upload', {
+    method: 'POST',
+    headers: {
+      ...headers,
+      'Content-Type': 'image/jpeg',
+      'X-File-Name': 'PXL_MOTION_96.MP.jpg',
+      'X-File-Sha256': motionSha,
+    },
+    body: motionPhotoBytes,
+  });
+  assert.equal(upMotion.status, 200);
+
+  // 3. Upload a Live Photo pair (primary + paired_video)
+  const liveStillSha = crypto.createHash('sha256').update(normalJpg).digest('hex');
+  const liveMovBytes = Buffer.from('LIVE-MOV-96-CONTENT');
+  const liveMovSha = crypto.createHash('sha256').update(liveMovBytes).digest('hex');
+  assert.equal(
+    (
+      await gwCtx.request('/api/upload', {
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Type': 'image/jpeg',
+          'X-File-Name': 'IMG_LIVE_96.JPG',
+          'X-File-Sha256': liveStillSha,
+          'X-Live-Group-Id': 'GROUP-96',
+          'X-Asset-Role': 'primary',
+        },
+        body: normalJpg,
+      })
+    ).status,
+    200
+  );
+  assert.equal(
+    (
+      await gwCtx.request('/api/upload', {
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Type': 'video/quicktime',
+          'X-File-Name': 'IMG_LIVE_96.MOV',
+          'X-File-Sha256': liveMovSha,
+          'X-Live-Group-Id': 'GROUP-96',
+          'X-Asset-Role': 'paired_video',
+        },
+        body: liveMovBytes,
+      })
+    ).status,
+    200
+  );
+
+  // 4. GET /api/photos exposes isMotionPhoto: true and isLivePhoto: true (and hides paired_video)
+  const listJson = await (await gwCtx.request('/api/photos', { headers })).json();
+  assert.equal(listJson.photos.length, 2);
+  const motionItem = listJson.photos.find((p) => p.hash === motionSha);
+  const liveItem = listJson.photos.find((p) => p.hash === liveStillSha);
+  assert.equal(motionItem.isMotionPhoto, true);
+  assert.equal(motionItem.motionPhotoFormat, 'motion_photo_xmp');
+  assert.equal(liveItem.isLivePhoto, true);
+  assert.equal(liveItem.pairedVideoHash, liveMovSha);
+
+  // 5. PUT /api/photo/:hash/device-proxy rejects paired_video with 400 PAIRED_VIDEO_PROXY_NOT_ALLOWED
+  const rejPaired = await gwCtx.request(`/api/photo/${liveMovSha}/device-proxy`, {
+    method: 'PUT',
+    headers: { ...headers, 'Content-Type': 'video/mp4' },
+    body: Buffer.from('fake-mp4-proxy'),
+  });
+  assert.equal(rejPaired.status, 400);
+  assert.equal((await rejPaired.json()).code, 'PAIRED_VIDEO_PROXY_NOT_ALLOWED');
+
+  // 6. PUT /api/photo/:hash/device-proxy rejects video/* MIME on isLivePhoto & isMotionPhoto records
+  const rejLiveVid = await gwCtx.request(`/api/photo/${liveStillSha}/device-proxy`, {
+    method: 'PUT',
+    headers: { ...headers, 'Content-Type': 'video/mp4' },
+    body: Buffer.from('fake-mp4-proxy'),
+  });
+  assert.equal(rejLiveVid.status, 400);
+  assert.equal((await rejLiveVid.json()).code, 'STATIC_PROXY_REQUIRED_FOR_MOTION');
+
+  const rejMotionVid = await gwCtx.request(`/api/photo/${motionSha}/device-proxy`, {
+    method: 'PUT',
+    headers: { ...headers, 'Content-Type': 'video/mp4' },
+    body: Buffer.from('fake-mp4-proxy'),
+  });
+  assert.equal(rejMotionVid.status, 400);
+  assert.equal((await rejMotionVid.json()).code, 'STATIC_PROXY_REQUIRED_FOR_MOTION');
+
+  // 7. Generate Tier 1 static device proxy from Motion Photo -> strips trailing MP4 & XMP motion tags
+  const genMotionProxy = await gwCtx.request(`/api/photo/${motionSha}/device-proxy?generate=1`, { headers });
+  assert.equal(genMotionProxy.status, 200);
+  assert.equal(genMotionProxy.headers['content-type'], 'image/jpeg');
+  assert.equal(detectMotionPhotoFromBuffer(genMotionProxy.buffer).isMotionPhoto, false, 'Generated proxy must strip XMP motion tags');
+  assert.equal(genMotionProxy.buffer.includes(Buffer.from('ftypmp42')), false, 'Generated proxy must strip trailing MP4 bytes');
+  assert.equal(genMotionProxy.buffer[genMotionProxy.buffer.length - 2], 0xff);
+  assert.equal(genMotionProxy.buffer[genMotionProxy.buffer.length - 1], 0xd9);
+
+  // 8. Original Motion Photo on node1 remains 100% untouched bit-for-bit
+  const dlOrig = await gwCtx.request(`/api/photo/${motionSha}?download=1`, { headers });
+  assert.equal(dlOrig.status, 200);
+  assert.deepEqual(dlOrig.buffer, motionPhotoBytes);
+});

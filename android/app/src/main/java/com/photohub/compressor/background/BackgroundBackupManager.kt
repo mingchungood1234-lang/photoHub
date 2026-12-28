@@ -82,7 +82,7 @@ class BackgroundBackupManager private constructor(context: Context) {
     private val cooldownUntilMs = mutableMapOf<String, Long>()
     private val mediaObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
         override fun onChange(selfChange: Boolean) {
-            if (isPausedForRestore()) return
+            if (isPausedForRestore() || LocalProxyTracker.getInstance(appContext).hasActiveRestores()) return
             scheduleDebouncedSilentCheck(2500L)
         }
     }

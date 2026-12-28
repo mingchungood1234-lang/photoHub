@@ -1,5 +1,7 @@
 import AVFoundation
+import CoreLocation
 import Foundation
+import ImageIO
 import Photos
 import UIKit
 import UniformTypeIdentifiers
@@ -22,6 +24,15 @@ enum PhotoLibraryError: LocalizedError {
 }
 
 struct ExportedMaster {
+    let fileURL: URL
+    let sha256: String
+    let sizeBytes: Int64
+    let filename: String
+    let mimeType: String
+}
+
+struct ExportedLivePairedVideo {
+    let liveGroupId: String
     let fileURL: URL
     let sha256: String
     let sizeBytes: Int64
@@ -777,18 +788,8 @@ final class PhotoLibraryService {
                 let shortId = String(localId.prefix(prefixLen))
                 let prefixLabel = asset.mediaType == .video ? "Video" : "Photo"
 
-                // 1. Tracked proxy in LocalProxyTracker (auto-detected & skipped cleanly)
-                if tracker.isKnownProxy(assetId: localId) {
-                    return
-                }
-
-                // 2. Restored original protected on this device
-                if tracker.isRestoredOriginal(assetId: localId) {
-                    return
-                }
-
-                // 2b. In Backup Only mode, originals already verified/uploaded to the server stay on device untouched
-                if skipBackedUpOriginals && tracker.isUploadedOriginal(assetId: localId) {
+                // 1. In-flight restore, tracked proxy, restored original, or (in Backup Only mode) already-backed-up original
+                if tracker.shouldSkipAutoBackup(assetId: localId, skipBackedUpOriginals: skipBackedUpOriginals) {
                     return
                 }
 
@@ -964,6 +965,123 @@ final class PhotoLibraryService {
                 continuation.resume(with: result)
             }
         }
+    }
+
+    /// Reads Apple's Live Photo `ContentIdentifier` from MakerApple key `"17"` on the image,
+    /// or `com.apple.quicktime.content.identifier` on the paired `.mov`, falling back to `asset.localIdentifier`.
+    static func extractLivePhotoContentIdentifier(
+        fromImageURL imageURL: URL?,
+        pairedVideoURL: URL? = nil,
+        fallbackAssetId: String
+    ) -> String {
+        if let imageURL,
+           let src = CGImageSourceCreateWithURL(imageURL as CFURL, nil),
+           let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+           let makerApple = props[kCGImagePropertyMakerAppleDictionary] as? [String: Any],
+           let contentId = makerApple["17"] as? String {
+            let clean = contentId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty { return clean }
+        }
+        if let pairedVideoURL {
+            let avAsset = AVURLAsset(url: pairedVideoURL)
+            for item in avAsset.metadata {
+                if let key = item.key as? String,
+                   key == "com.apple.quicktime.content.identifier",
+                   let val = item.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !val.isEmpty {
+                    return val
+                }
+                if item.identifier == .quickTimeMetadataContentIdentifier,
+                   let val = item.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !val.isEmpty {
+                    return val
+                }
+            }
+        }
+        return fallbackAssetId
+    }
+
+    /// For Apple Live Photos (`asset.mediaSubtypes.contains(.photoLive)`), exports the untouched
+    /// `.pairedVideo` `.mov` resource before any local compression happens.
+    func exportLivePhotoPairedVideoAsync(
+        for asset: PHAsset,
+        primaryImageURL: URL? = nil
+    ) async -> ExportedLivePairedVideo? {
+        guard asset.mediaSubtypes.contains(.photoLive) else { return nil }
+        let resources = PHAssetResource.assetResources(for: asset)
+        guard let pairedRes = resources.first(where: { $0.type == .pairedVideo || $0.type == .fullSizePairedVideo }) else {
+            return nil
+        }
+
+        let ext = (pairedRes.originalFilename as NSString).pathExtension
+        let safeExt = ext.isEmpty ? "mov" : ext
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("live_paired_\(UUID().uuidString).\(safeExt)")
+
+        let options = PHAssetResourceRequestOptions()
+        options.isNetworkAccessAllowed = true
+
+        return await withCheckedContinuation { continuation in
+            let lock = NSLock()
+            var completed = false
+            PHAssetResourceManager.default().writeData(for: pairedRes, toFile: tempURL, options: options) { error in
+                lock.lock()
+                if completed {
+                    lock.unlock()
+                    return
+                }
+                completed = true
+                lock.unlock()
+
+                if error != nil {
+                    try? FileManager.default.removeItem(at: tempURL)
+                    continuation.resume(returning: nil)
+                    return
+                }
+                do {
+                    let attrs = try FileManager.default.attributesOfItem(atPath: tempURL.path)
+                    let sizeBytes = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+                    guard sizeBytes > 0 else {
+                        try? FileManager.default.removeItem(at: tempURL)
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    let sha256 = try ProxyGenerator.computeFileSHA256(url: tempURL)
+                    let mimeType = UTType(pairedRes.uniformTypeIdentifier)?.preferredMIMEType ?? "video/quicktime"
+                    let liveGroupId = Self.extractLivePhotoContentIdentifier(
+                        fromImageURL: primaryImageURL,
+                        pairedVideoURL: tempURL,
+                        fallbackAssetId: asset.localIdentifier
+                    )
+                    continuation.resume(
+                        returning: ExportedLivePairedVideo(
+                            liveGroupId: liveGroupId,
+                            fileURL: tempURL,
+                            sha256: sha256,
+                            sizeBytes: sizeBytes,
+                            filename: pairedRes.originalFilename,
+                            mimeType: mimeType
+                        )
+                    )
+                } catch {
+                    try? FileManager.default.removeItem(at: tempURL)
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    /// Returns the subset of `localIdentifiers` that still exist in Apple Photos (detects wiped libraries).
+    static func existingAssetIdentifiers(in ids: [String]) -> Set<String> {
+        let unique = Array(Set(ids.filter { !$0.isEmpty }))
+        guard !unique.isEmpty else { return [] }
+        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: unique, options: nil)
+        var existing = Set<String>()
+        existing.reserveCapacity(fetched.count)
+        fetched.enumerateObjects { asset, _, _ in
+            existing.insert(asset.localIdentifier)
+        }
+        return existing
     }
 
     /// Fast narrow precheck for an already-saved proxy matching `masterHash`:
@@ -1383,6 +1501,138 @@ final class PhotoLibraryService {
 
     /// Saves a full-resolution restored original (photo or video) back into Apple Photos,
     /// preserving original filename and creation timestamp.
+    /// Validates that a downloaded device-proxy file has non-zero size and a valid image/video header.
+    static func isValidMediaFileHeader(url: URL, isVideo: Bool) -> Bool {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? fh.close() }
+        guard let head = try? fh.read(upToCount: 16), head.count >= 4 else { return false }
+        let b = [UInt8](head)
+        if isVideo {
+            // MP4 / MOV ISO Base Media container ('ftyp' at byte offset 4)
+            if b.count >= 8 && b[4] == 0x66 && b[5] == 0x74 && b[6] == 0x79 && b[7] == 0x70 { return true }
+            return false
+        }
+        // JPEG (FF D8 FF), PNG (89 50 4E 47), HEIC/HEIF ('ftyp' at offset 4), WEBP ('RIFF'...'WEBP')
+        if b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF { return true }
+        if b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47 { return true }
+        if b.count >= 8 && b[4] == 0x66 && b[5] == 0x74 && b[6] == 0x79 && b[7] == 0x70 { return true }
+        if b.count >= 12 && b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x46
+            && b[8] == 0x57 && b[9] == 0x45 && b[10] == 0x42 && b[11] == 0x50 { return true }
+        return false
+    }
+
+    /// Saves a wipe-recovered device proxy into Apple Photos with original `creationDate` and GPS `location`,
+    /// closing the `PHPhotoLibraryChangeObserver` race window by tracking the placeholder ID in-flight
+    /// and committing `(localId -> masterHash, .generatedProxy)` before releasing suppression.
+    static func saveRestoredDeviceProxyToPhotosAsync(
+        isVideo: Bool,
+        originalFilename: String,
+        creationDate: Date?,
+        gpsLat: Double?,
+        gpsLng: Double?,
+        fileURL: URL,
+        masterHash: String? = nil,
+        proxySha256: String = "",
+        masterSizeBytes: Int64? = nil,
+        localProxySizeBytes: Int64? = nil,
+        originalNameForTracker: String? = nil
+    ) async throws -> String {
+        LocalProxyTracker.shared.beginInFlightRestore()
+        return try await withCheckedThrowingContinuation { continuation in
+            var placeholderId: String?
+            PHPhotoLibrary.shared().performChanges({
+                let creationReq = PHAssetCreationRequest.forAsset()
+                let options = PHAssetResourceCreationOptions()
+                options.originalFilename = originalFilename
+                creationReq.addResource(with: isVideo ? .video : .photo, fileURL: fileURL, options: options)
+                creationReq.creationDate = creationDate
+                if let lat = gpsLat, let lng = gpsLng, lat.isFinite, lng.isFinite {
+                    creationReq.location = CLLocation(latitude: lat, longitude: lng)
+                }
+                if let id = creationReq.placeholderForCreatedAsset?.localIdentifier, !id.isEmpty {
+                    placeholderId = id
+                    LocalProxyTracker.shared.trackInFlightRestoredLocalId(id)
+                }
+            }) { success, error in
+                let createdId = placeholderId ?? ""
+                if success {
+                    if !createdId.isEmpty, let masterHash, !masterHash.isEmpty {
+                        LocalProxyTracker.shared.markAsProxy(
+                            assetId: createdId,
+                            proxySha256: proxySha256,
+                            masterHash: masterHash,
+                            originalName: originalNameForTracker ?? originalFilename,
+                            masterSizeBytes: masterSizeBytes,
+                            localProxySizeBytes: localProxySizeBytes
+                        )
+                    }
+                    LocalProxyTracker.shared.endInFlightRestore(localIdentifier: createdId)
+                    continuation.resume(returning: createdId)
+                } else {
+                    LocalProxyTracker.shared.endInFlightRestore(localIdentifier: createdId)
+                    let msg = error?.localizedDescription ?? "Unknown error"
+                    continuation.resume(throwing: PhotoLibraryError.proxyReplacementFailed(msg))
+                }
+            }
+        }
+    }
+
+    /// Recombines a full-resolution still + paired `.mov` video into a native Apple Live Photo,
+    /// closing the `PHPhotoLibraryChangeObserver` race window by persisting `(localId, masterHash, pairedVideoHash, .restoredOriginal)`
+    /// inside the completion handler before releasing in-flight suppression.
+    static func saveRestoredLivePhotoToPhotosAsync(
+        photoURL: URL,
+        photoFilename: String,
+        pairedVideoURL: URL,
+        videoFilename: String,
+        creationDate: Date?,
+        gpsLat: Double?,
+        gpsLng: Double?,
+        masterHash: String? = nil,
+        pairedVideoHash: String? = nil
+    ) async throws -> String {
+        LocalProxyTracker.shared.beginInFlightRestore()
+        return try await withCheckedThrowingContinuation { continuation in
+            var placeholderId: String?
+            PHPhotoLibrary.shared().performChanges({
+                let creationReq = PHAssetCreationRequest.forAsset()
+                let photoOpts = PHAssetResourceCreationOptions()
+                photoOpts.originalFilename = photoFilename
+                creationReq.addResource(with: .photo, fileURL: photoURL, options: photoOpts)
+
+                let videoOpts = PHAssetResourceCreationOptions()
+                videoOpts.originalFilename = videoFilename
+                creationReq.addResource(with: .pairedVideo, fileURL: pairedVideoURL, options: videoOpts)
+
+                creationReq.creationDate = creationDate
+                if let lat = gpsLat, let lng = gpsLng, lat.isFinite, lng.isFinite {
+                    creationReq.location = CLLocation(latitude: lat, longitude: lng)
+                }
+                if let id = creationReq.placeholderForCreatedAsset?.localIdentifier, !id.isEmpty {
+                    placeholderId = id
+                    LocalProxyTracker.shared.trackInFlightRestoredLocalId(id)
+                }
+            }) { success, error in
+                let createdId = placeholderId ?? ""
+                if success {
+                    if let masterHash, !masterHash.isEmpty {
+                        LocalProxyTracker.shared.markRestoredOriginal(
+                            assetId: createdId.isEmpty ? nil : createdId,
+                            masterHash: masterHash,
+                            pairedVideoHash: pairedVideoHash
+                        )
+                    }
+                    LocalProxyTracker.shared.endInFlightRestore(localIdentifier: createdId)
+                    continuation.resume(returning: createdId)
+                } else {
+                    LocalProxyTracker.shared.endInFlightRestore(localIdentifier: createdId)
+                    let msg = error?.localizedDescription ?? "Unknown error"
+                    continuation.resume(throwing: PhotoLibraryError.proxyReplacementFailed(msg))
+                }
+            }
+        }
+    }
+
     static func saveRestoredOriginalToPhotosAsync(
         photo: ServerPhoto,
         fileURL: URL
@@ -1391,7 +1641,9 @@ final class PhotoLibraryService {
             isVideo: photo.isVideo,
             originalFilename: photo.originalName,
             creationDate: photo.parsedCreationDate,
-            fileURL: fileURL
+            fileURL: fileURL,
+            masterHash: photo.hash,
+            pairedVideoHash: photo.pairedVideoHash
         )
     }
 
@@ -1399,8 +1651,11 @@ final class PhotoLibraryService {
         isVideo: Bool,
         originalFilename: String,
         creationDate: Date?,
-        fileURL: URL
+        fileURL: URL,
+        masterHash: String? = nil,
+        pairedVideoHash: String? = nil
     ) async throws -> String {
+        LocalProxyTracker.shared.beginInFlightRestore()
         return try await withCheckedThrowingContinuation { continuation in
             var placeholderId: String?
             PHPhotoLibrary.shared().performChanges({
@@ -1415,11 +1670,24 @@ final class PhotoLibraryService {
                     request = creationReq
                 }
                 request?.creationDate = creationDate
-                placeholderId = request?.placeholderForCreatedAsset?.localIdentifier
+                if let id = request?.placeholderForCreatedAsset?.localIdentifier, !id.isEmpty {
+                    placeholderId = id
+                    LocalProxyTracker.shared.trackInFlightRestoredLocalId(id)
+                }
             }) { success, error in
+                let createdId = placeholderId ?? ""
                 if success {
-                    continuation.resume(returning: placeholderId ?? "")
+                    if let masterHash, !masterHash.isEmpty {
+                        LocalProxyTracker.shared.markRestoredOriginal(
+                            assetId: createdId.isEmpty ? nil : createdId,
+                            masterHash: masterHash,
+                            pairedVideoHash: pairedVideoHash
+                        )
+                    }
+                    LocalProxyTracker.shared.endInFlightRestore(localIdentifier: createdId)
+                    continuation.resume(returning: createdId)
                 } else {
+                    LocalProxyTracker.shared.endInFlightRestore(localIdentifier: createdId)
                     let msg = error?.localizedDescription ?? "Unknown error"
                     continuation.resume(throwing: PhotoLibraryError.proxyReplacementFailed(msg))
                 }
@@ -1434,6 +1702,7 @@ final class PhotoLibraryService {
         _ items: [(photo: ServerPhoto, fileURL: URL)]
     ) async throws -> [String] {
         guard !items.isEmpty else { return [] }
+        LocalProxyTracker.shared.beginInFlightRestore()
         return try await withCheckedThrowingContinuation { continuation in
             var placeholderIds: [String] = []
             placeholderIds.reserveCapacity(items.count)
@@ -1450,12 +1719,32 @@ final class PhotoLibraryService {
                         request = creationReq
                     }
                     request?.creationDate = item.photo.parsedCreationDate
-                    placeholderIds.append(request?.placeholderForCreatedAsset?.localIdentifier ?? "")
+                    let id = request?.placeholderForCreatedAsset?.localIdentifier ?? ""
+                    if !id.isEmpty {
+                        LocalProxyTracker.shared.trackInFlightRestoredLocalId(id)
+                    }
+                    placeholderIds.append(id)
                 }
             }) { success, error in
                 if success {
+                    for (idx, item) in items.enumerated() where idx < placeholderIds.count {
+                        let createdId = placeholderIds[idx]
+                        LocalProxyTracker.shared.markRestoredOriginal(
+                            assetId: createdId.isEmpty ? nil : createdId,
+                            masterHash: item.photo.hash,
+                            pairedVideoHash: item.photo.pairedVideoHash
+                        )
+                    }
+                    for id in placeholderIds where !id.isEmpty {
+                        LocalProxyTracker.shared.endInFlightRestore(localIdentifier: id)
+                    }
+                    LocalProxyTracker.shared.endInFlightRestore()
                     continuation.resume(returning: placeholderIds)
                 } else {
+                    for id in placeholderIds where !id.isEmpty {
+                        LocalProxyTracker.shared.endInFlightRestore(localIdentifier: id)
+                    }
+                    LocalProxyTracker.shared.endInFlightRestore()
                     let msg = error?.localizedDescription ?? "Unknown error"
                     continuation.resume(throwing: PhotoLibraryError.proxyReplacementFailed(msg))
                 }

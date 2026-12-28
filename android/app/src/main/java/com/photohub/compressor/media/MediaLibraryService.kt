@@ -831,10 +831,7 @@ class MediaLibraryService(private val context: Context) {
                     id
                 )
                 val assetId = contentUri.toString()
-                if (tracker.isRestoredOriginal(assetId)) {
-                    continue
-                }
-                if (skipBackedUpOriginals && tracker.isUploadedOriginal(assetId)) {
+                if (tracker.shouldSkipAutoBackup(assetId, skipBackedUpOriginals = skipBackedUpOriginals)) {
                     continue
                 }
 
@@ -1108,20 +1105,160 @@ class MediaLibraryService(private val context: Context) {
         file: File,
         isVideo: Boolean,
         originalFilename: String,
-        creationDateMs: Long?
+        creationDateMs: Long?,
+        beforePublishPending: ((insertedUri: String) -> Unit)? = null
     ): String = saveFileToGallery(
         file = file,
         isVideo = isVideo,
         displayName = originalFilename,
-        creationDateMs = creationDateMs
+        creationDateMs = creationDateMs,
+        beforePublishPending = beforePublishPending
     )
+
+    fun isMediaUriLive(uriString: String): Boolean {
+        if (uriString.isBlank()) return false
+        return try {
+            val uri = Uri.parse(uriString)
+            context.contentResolver.query(
+                uri,
+                arrayOf(MediaStore.MediaColumns._ID),
+                null,
+                null,
+                null
+            )?.use { cursor -> cursor.moveToFirst() } ?: false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun isValidMediaFileHeader(file: File, isVideo: Boolean): Boolean {
+        if (!file.exists() || file.length() < 4L) return false
+        val head = ByteArray(16)
+        val read = runCatching { file.inputStream().use { it.read(head) } }.getOrDefault(0)
+        if (read < 4) return false
+        val b = head.map { it.toInt() and 0xFF }
+        if (isVideo) {
+            return read >= 8 && b[4] == 0x66 && b[5] == 0x74 && b[6] == 0x79 && b[7] == 0x70
+        }
+        if (b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) return true
+        if (b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) return true
+        if (read >= 8 && b[4] == 0x66 && b[5] == 0x74 && b[6] == 0x79 && b[7] == 0x70) return true
+        if (read >= 12 && b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x46 &&
+            b[8] == 0x57 && b[9] == 0x45 && b[10] == 0x42 && b[11] == 0x50
+        ) return true
+        return false
+    }
+
+    suspend fun saveRestoredDeviceProxyToGallery(
+        file: File,
+        isVideo: Boolean,
+        displayName: String,
+        creationDateMs: Long?,
+        mimeType: String? = null,
+        beforePublishPending: ((insertedUri: String) -> Unit)? = null
+    ): String = withContext(Dispatchers.IO) {
+        val tracker = LocalProxyTracker.getInstance(context)
+        val resolver = context.contentResolver
+        val inferred = mimeType?.takeIf { it.isNotBlank() } ?: ShareUtils.inferMimeType(file, fallbackName = displayName)
+        val mime = if (isVideo) {
+            if (inferred.startsWith("video/")) inferred else "video/mp4"
+        } else {
+            if (inferred.startsWith("image/")) inferred else "image/jpeg"
+        }
+        val collection = if (isVideo) {
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        } else {
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        }
+        val orientationDegrees: Int? = if (!isVideo) {
+            runCatching {
+                when (androidx.exifinterface.media.ExifInterface(file).getAttributeInt(
+                    androidx.exifinterface.media.ExifInterface.TAG_ORIENTATION,
+                    androidx.exifinterface.media.ExifInterface.ORIENTATION_NORMAL
+                )) {
+                    androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                    androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                    androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                    else -> 0
+                }
+            }.getOrNull()
+        } else null
+
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+            put(MediaStore.MediaColumns.MIME_TYPE, mime)
+            if (creationDateMs != null && creationDateMs > 0L) {
+                put(MediaStore.MediaColumns.DATE_TAKEN, creationDateMs)
+            }
+            if (!isVideo && orientationDegrees != null) {
+                put(MediaStore.Images.ImageColumns.ORIENTATION, orientationDegrees)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val relDir = if (isVideo) {
+                    "${Environment.DIRECTORY_MOVIES}/PhotoHub"
+                } else {
+                    "${Environment.DIRECTORY_PICTURES}/PhotoHub"
+                }
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relDir)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+        }
+
+        tracker.beginInFlightRestore()
+        val insertedUri = try {
+            resolver.insert(collection, values)
+                ?: throw IOException("Could not create MediaStore entry in Gallery.")
+        } catch (err: Exception) {
+            tracker.endInFlightRestore()
+            throw err
+        }
+
+        val uriStr = insertedUri.toString()
+        tracker.suppressInFlightAsset(uriStr)
+
+        try {
+            val out = resolver.openOutputStream(insertedUri)
+                ?: throw IOException("Could not open MediaStore output stream.")
+            out.use { output ->
+                file.inputStream().use { input ->
+                    input.copyTo(output, bufferSize = 256 * 1024)
+                }
+            }
+            // Persist tracker record BEFORE flipping IS_PENDING = 0 so observers/workers never see an untracked asset
+            beforePublishPending?.invoke(uriStr)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val doneValues = ContentValues().apply {
+                    put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    if (creationDateMs != null && creationDateMs > 0L) {
+                        put(MediaStore.MediaColumns.DATE_TAKEN, creationDateMs)
+                        put(MediaStore.MediaColumns.DATE_MODIFIED, creationDateMs / 1000L)
+                    }
+                }
+                val combinedOk = runCatching {
+                    resolver.update(insertedUri, doneValues, null, null)
+                    true
+                }.getOrDefault(false)
+                if (!combinedOk) {
+                    resolver.update(insertedUri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+                }
+            }
+            uriStr
+        } catch (err: Exception) {
+            runCatching { resolver.delete(insertedUri, null, null) }
+            throw err
+        } finally {
+            tracker.endInFlightRestore(uriStr)
+        }
+    }
 
     private suspend fun saveFileToGallery(
         file: File,
         isVideo: Boolean,
         displayName: String,
-        creationDateMs: Long?
+        creationDateMs: Long?,
+        beforePublishPending: ((insertedUri: String) -> Unit)? = null
     ): String = withContext(Dispatchers.IO) {
+        val tracker = LocalProxyTracker.getInstance(context)
         val resolver = context.contentResolver
         val inferred = ShareUtils.inferMimeType(file, fallbackName = displayName)
         val mime = if (isVideo) {
@@ -1152,8 +1289,17 @@ class MediaLibraryService(private val context: Context) {
             }
         }
 
-        val insertedUri = resolver.insert(collection, values)
-            ?: throw IOException("Could not create MediaStore entry in Gallery.")
+        tracker.beginInFlightRestore()
+        val insertedUri = try {
+            resolver.insert(collection, values)
+                ?: throw IOException("Could not create MediaStore entry in Gallery.")
+        } catch (err: Exception) {
+            tracker.endInFlightRestore()
+            throw err
+        }
+
+        val uriStr = insertedUri.toString()
+        tracker.suppressInFlightAsset(uriStr)
 
         try {
             val out = resolver.openOutputStream(insertedUri)
@@ -1163,6 +1309,8 @@ class MediaLibraryService(private val context: Context) {
                     input.copyTo(output, bufferSize = 256 * 1024)
                 }
             }
+            // Persist tracker record BEFORE flipping IS_PENDING = 0 so ContentObserver & WorkManager never race
+            beforePublishPending?.invoke(uriStr)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 // Combine IS_PENDING=0 + capture timestamps in ONE MediaStore Binder IPC for faster batch restores.
                 val doneValues = ContentValues().apply {
@@ -1198,10 +1346,12 @@ class MediaLibraryService(private val context: Context) {
                     resolver.update(insertedUri, tsValues, null, null)
                 }
             }
-            insertedUri.toString()
+            uriStr
         } catch (err: Exception) {
             runCatching { resolver.delete(insertedUri, null, null) }
             throw err
+        } finally {
+            tracker.endInFlightRestore(uriStr)
         }
     }
 

@@ -38,8 +38,14 @@ enum SpaceSavedCalculator {
     }
 }
 
+enum TrackedAssetOrigin: String, Codable, Sendable {
+    case restoredOriginal = "restored_original"
+    case backedUpOriginal = "backed_up_original"
+    case generatedProxy = "generated_proxy"
+}
+
 /// Persists locally compressed proxy identifiers, SHA-256 hashes, and master-hash mappings
-/// so proxies are never re-uploaded and can be resolved back to their original master on the server.
+/// so proxies and restored originals are never re-uploaded and can be resolved back to their server master.
 final class LocalProxyTracker {
     static let shared = LocalProxyTracker()
 
@@ -61,6 +67,8 @@ final class LocalProxyTracker {
     private let proxySizeBytesKey = "photohub_proxy_local_size_bytes"
     private let reconciledSavedBytesKey = "photohub_reconciled_space_saved_bytes"
     private let syncedAppleFavoriteKey = "photohub_synced_apple_favorites"
+    private let assetOriginByIdKey = "photohub_asset_origin_by_id"
+    private let pairedVideoHashByMasterKey = "photohub_paired_video_hash_by_master"
 
     private var assetIds: Set<String>
     private var proxyHashes: Set<String>
@@ -80,6 +88,12 @@ final class LocalProxyTracker {
     private var proxySizeBytesByAsset: [String: Int64]
     private var cachedReconciledSpaceSavedBytes: Int64
     private var syncedAppleFavoriteByMasterHash: [String: Bool]
+    private var assetOriginById: [String: String]
+    private var pairedVideoHashByMaster: [String: String]
+
+    // In-memory race-window suppression while PHPhotoLibrary.performChanges is committing a restore
+    private var inFlightRestoredLocalIDs = Set<String>()
+    private var activeRestoreOperationsCount: Int = 0
 
     var reconciledSpaceSavedBytes: Int64 {
         lock.lock()
@@ -113,6 +127,82 @@ final class LocalProxyTracker {
         self.proxySizeBytesByAsset = Self.loadInt64Map(defaults: defaults, key: proxySizeBytesKey)
         self.cachedReconciledSpaceSavedBytes = Int64(defaults.object(forKey: reconciledSavedBytesKey) as? NSNumber ?? 0)
         self.syncedAppleFavoriteByMasterHash = defaults.dictionary(forKey: syncedAppleFavoriteKey) as? [String: Bool] ?? [:]
+        self.assetOriginById = defaults.dictionary(forKey: assetOriginByIdKey) as? [String: String] ?? [:]
+        self.pairedVideoHashByMaster = defaults.dictionary(forKey: pairedVideoHashByMasterKey) as? [String: String] ?? [:]
+    }
+
+    var hasActiveRestores: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeRestoreOperationsCount > 0 || !inFlightRestoredLocalIDs.isEmpty
+    }
+
+    func beginInFlightRestore() {
+        lock.lock()
+        activeRestoreOperationsCount += 1
+        lock.unlock()
+    }
+
+    func trackInFlightRestoredLocalId(_ localId: String) {
+        let clean = localId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        lock.lock()
+        inFlightRestoredLocalIDs.insert(clean)
+        lock.unlock()
+    }
+
+    func endInFlightRestore(localIdentifier: String? = nil) {
+        lock.lock()
+        activeRestoreOperationsCount = max(0, activeRestoreOperationsCount - 1)
+        if let id = localIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+            inFlightRestoredLocalIDs.remove(id)
+        }
+        lock.unlock()
+    }
+
+    func isInFlightRestored(assetId: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return inFlightRestoredLocalIDs.contains(assetId)
+    }
+
+    func assetOrigin(forAssetId assetId: String) -> TrackedAssetOrigin? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let raw = assetOriginById[assetId], let parsed = TrackedAssetOrigin(rawValue: raw) {
+            return parsed
+        }
+        if restoredAssetIds.contains(assetId) { return .restoredOriginal }
+        if assetIds.contains(assetId) { return .generatedProxy }
+        if uploadedOriginalAssetIds.contains(assetId) { return .backedUpOriginal }
+        return nil
+    }
+
+    func shouldSkipAutoBackup(assetId: String, skipBackedUpOriginals: Bool = false) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if inFlightRestoredLocalIDs.contains(assetId) { return true }
+        if restoredAssetIds.contains(assetId) || assetIds.contains(assetId) { return true }
+        if let raw = assetOriginById[assetId], let origin = TrackedAssetOrigin(rawValue: raw) {
+            switch origin {
+            case .restoredOriginal, .generatedProxy:
+                return true
+            case .backedUpOriginal:
+                return skipBackedUpOriginals
+            }
+        }
+        return skipBackedUpOriginals && uploadedOriginalAssetIds.contains(assetId)
+    }
+
+    func isKnownSyncedServerHash(_ hash: String) -> Bool {
+        let norm = hash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !norm.isEmpty else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        return restoredMasterHashes.contains(norm)
+            || masterToAssetId[norm] != nil
+            || uploadedOriginalMasterToAsset[norm] != nil
+            || pairedVideoHashByMaster.values.contains(norm)
     }
 
     private static func loadInt64Map(defaults: UserDefaults, key: String) -> [String: Int64] {
@@ -196,6 +286,27 @@ final class LocalProxyTracker {
         lock.unlock()
     }
 
+    /// Returns all known local `PHAsset.localIdentifier` values grouped by lowercased `masterHash`
+    /// (covering proxies, restored originals, and uploaded originals) for fast wipe-recovery diffing.
+    func allTrackedLocalAssetIdsByMaster() -> [String: [String]] {
+        lock.lock()
+        defer { lock.unlock() }
+        var map: [String: [String]] = [:]
+        for (master, assetId) in masterToAssetId where !master.isEmpty && !assetId.isEmpty {
+            map[master.lowercased(), default: []].append(assetId)
+        }
+        for (master, ids) in restoredMasterToAssetIds where !master.isEmpty {
+            let valid = ids.filter { !$0.isEmpty }
+            if !valid.isEmpty {
+                map[master.lowercased(), default: []].append(contentsOf: valid)
+            }
+        }
+        for (master, assetId) in uploadedOriginalMasterToAsset where !master.isEmpty && !assetId.isEmpty {
+            map[master.lowercased(), default: []].append(assetId)
+        }
+        return map
+    }
+
     /// Returns the local `PHAsset.localIdentifier` if a proxy for `masterHash` still physically exists in Apple Photos.
     func liveProxyAssetId(forMasterHash masterHash: String) -> String? {
         lock.lock()
@@ -219,6 +330,8 @@ final class LocalProxyTracker {
         let normProxy = proxySha256.lowercased()
         assetIds.insert(assetId)
         defaults.set(Array(assetIds), forKey: assetIdsKey)
+        assetOriginById[assetId] = TrackedAssetOrigin.generatedProxy.rawValue
+        defaults.set(assetOriginById, forKey: assetOriginByIdKey)
 
         if !normProxy.isEmpty {
             proxyHashes.insert(normProxy)
@@ -331,12 +444,15 @@ final class LocalProxyTracker {
         return fetched.firstObject?.localIdentifier
     }
 
-    func markRestoredOriginal(assetId: String?, masterHash: String) {
+    func markRestoredOriginal(assetId: String?, masterHash: String, pairedVideoHash: String? = nil) {
         let normMaster = masterHash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normPaired = pairedVideoHash?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         lock.lock()
         if let assetId, !assetId.isEmpty {
             restoredAssetIds.insert(assetId)
             defaults.set(Array(restoredAssetIds), forKey: restoredAssetIdsKey)
+            assetOriginById[assetId] = TrackedAssetOrigin.restoredOriginal.rawValue
+            defaults.set(assetOriginById, forKey: assetOriginByIdKey)
             if !normMaster.isEmpty {
                 restoredAssetToMaster[assetId] = normMaster
                 var list = restoredMasterToAssetIds[normMaster] ?? []
@@ -349,6 +465,11 @@ final class LocalProxyTracker {
         }
         if !normMaster.isEmpty {
             restoredMasterHashes.insert(normMaster)
+            if !normPaired.isEmpty {
+                pairedVideoHashByMaster[normMaster] = normPaired
+                defaults.set(pairedVideoHashByMaster, forKey: pairedVideoHashByMasterKey)
+                restoredMasterHashes.insert(normPaired)
+            }
             defaults.set(Array(restoredMasterHashes), forKey: restoredMastersKey)
         }
         recomputeCachedSpaceSavedLocked()
@@ -547,6 +668,10 @@ final class LocalProxyTracker {
         guard !normMaster.isEmpty, !cleanId.isEmpty else { return }
         lock.lock()
         uploadedOriginalAssetIds.insert(cleanId)
+        if assetOriginById[cleanId] == nil {
+            assetOriginById[cleanId] = TrackedAssetOrigin.backedUpOriginal.rawValue
+            defaults.set(assetOriginById, forKey: assetOriginByIdKey)
+        }
         if uploadedOriginalMasterToAsset[normMaster] != cleanId {
             uploadedOriginalMasterToAsset[normMaster] = cleanId
             defaults.set(uploadedOriginalMasterToAsset, forKey: uploadedOriginalMasterToAssetKey)

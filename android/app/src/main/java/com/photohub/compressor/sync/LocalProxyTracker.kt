@@ -60,9 +60,21 @@ object SpaceSavedCalculator {
     }
 }
 
+enum class TrackedAssetOrigin(val rawValue: String) {
+    RESTORED_ORIGINAL("RESTORED_ORIGINAL"),
+    GENERATED_PROXY("GENERATED_PROXY"),
+    BACKED_UP_ORIGINAL("BACKED_UP_ORIGINAL");
+
+    companion object {
+        fun fromRaw(raw: String?): TrackedAssetOrigin? =
+            entries.firstOrNull { it.rawValue.equals(raw?.trim(), ignoreCase = true) }
+    }
+}
+
 /**
  * Persists locally compressed proxy URIs, SHA-256 hashes, master-hash mappings,
- * and restored-original protection so proxies are never re-uploaded and Share Original always works.
+ * asset origin (`RESTORED_ORIGINAL` / `GENERATED_PROXY` / `BACKED_UP_ORIGINAL`),
+ * and in-flight restore suppression so restored assets and proxies are never re-uploaded.
  */
 class LocalProxyTracker private constructor(context: Context) {
     private val appContext = context.applicationContext
@@ -95,12 +107,90 @@ class LocalProxyTracker private constructor(context: Context) {
     private val keepOriginalAlwaysIds = loadSet(KEY_KEEP_ORIGINAL_ALWAYS_IDS)
     private val masterSizeBytesByHash = loadLongMap(KEY_MASTER_SIZE_BYTES)
     private val proxySizeBytesByAsset = loadLongMap(KEY_PROXY_SIZE_BYTES)
+    private val assetOriginById = loadMap(KEY_ASSET_ORIGIN_BY_ID)
     private val _reconciledSpaceSavedBytes = MutableStateFlow(prefs.getLong(KEY_RECONCILED_SAVED_BYTES, 0L))
     val reconciledSpaceSavedFlow: StateFlow<Long> = _reconciledSpaceSavedBytes.asStateFlow()
 
     // Lock-free hot-path caches for smooth Cloud grid scrolling (zero Binder IPC per tile).
     private val resolvedLiveUriCache = ConcurrentHashMap<String, Uri>()
     private val missingLiveUriHashes: MutableSet<String> = Collections.synchronizedSet(HashSet())
+
+    // In-memory race-window suppression while MediaStore IS_PENDING=1 -> persist -> IS_PENDING=0 runs
+    private val inFlightSuppressedKeys: MutableSet<String> = Collections.synchronizedSet(HashSet())
+    private val activeRestoreOps = java.util.concurrent.atomic.AtomicInteger(0)
+
+    private fun extractTrailingMediaId(uriOrId: String): String? {
+        val clean = uriOrId.trim()
+        if (clean.isEmpty()) return null
+        if (clean.all { it.isDigit() }) return clean
+        val lastSeg = clean.substringAfterLast('/')
+        return lastSeg.takeIf { it.isNotEmpty() && it.all { ch -> ch.isDigit() } }
+    }
+
+    fun hasActiveRestores(): Boolean = activeRestoreOps.get() > 0 || inFlightSuppressedKeys.isNotEmpty()
+
+    fun beginInFlightRestore() {
+        activeRestoreOps.incrementAndGet()
+    }
+
+    fun suppressInFlightAsset(uriOrId: String) {
+        val clean = uriOrId.trim()
+        if (clean.isEmpty()) return
+        inFlightSuppressedKeys.add(clean)
+        extractTrailingMediaId(clean)?.let { inFlightSuppressedKeys.add(it) }
+    }
+
+    fun endInFlightRestore(uriOrId: String? = null) {
+        if (!uriOrId.isNullOrBlank()) {
+            val clean = uriOrId.trim()
+            inFlightSuppressedKeys.remove(clean)
+            extractTrailingMediaId(clean)?.let { inFlightSuppressedKeys.remove(it) }
+        }
+        activeRestoreOps.updateAndGet { (it - 1).coerceAtLeast(0) }
+    }
+
+    fun isInFlightSuppressed(uriOrId: String): Boolean {
+        val clean = uriOrId.trim()
+        if (clean.isEmpty()) return false
+        if (inFlightSuppressedKeys.contains(clean)) return true
+        val mediaId = extractTrailingMediaId(clean)
+        return mediaId != null && inFlightSuppressedKeys.contains(mediaId)
+    }
+
+    fun assetOrigin(assetId: String): TrackedAssetOrigin? = synchronized(lock) {
+        val clean = assetId.trim()
+        TrackedAssetOrigin.fromRaw(assetOriginById[clean])
+            ?: when {
+                restoredAssetIds.contains(clean) -> TrackedAssetOrigin.RESTORED_ORIGINAL
+                assetIds.contains(clean) -> TrackedAssetOrigin.GENERATED_PROXY
+                uploadedOriginalAssetIds.contains(clean) -> TrackedAssetOrigin.BACKED_UP_ORIGINAL
+                else -> null
+            }
+    }
+
+    fun shouldSkipAutoBackup(assetId: String, skipBackedUpOriginals: Boolean = false): Boolean {
+        if (isInFlightSuppressed(assetId)) return true
+        return synchronized(lock) {
+            val clean = assetId.trim()
+            if (restoredAssetIds.contains(clean) || assetIds.contains(clean)) return@synchronized true
+            when (TrackedAssetOrigin.fromRaw(assetOriginById[clean])) {
+                TrackedAssetOrigin.RESTORED_ORIGINAL,
+                TrackedAssetOrigin.GENERATED_PROXY -> true
+                TrackedAssetOrigin.BACKED_UP_ORIGINAL -> skipBackedUpOriginals
+                null -> skipBackedUpOriginals && uploadedOriginalAssetIds.contains(clean)
+            }
+        }
+    }
+
+    fun isKnownSyncedServerHash(hash: String): Boolean {
+        val norm = hash.trim().lowercase()
+        if (norm.isEmpty()) return false
+        return synchronized(lock) {
+            restoredMasterHashes.contains(norm) ||
+                masterToAssetId.containsKey(norm) ||
+                uploadedOriginalMasterToAsset.containsKey(norm)
+        }
+    }
 
     fun isKnownProxy(assetId: String): Boolean = synchronized(lock) {
         assetIds.contains(assetId)
@@ -143,6 +233,27 @@ class LocalProxyTracker private constructor(context: Context) {
 
     fun allTrackedProxyAssetToMaster(): Map<String, String> = synchronized(lock) {
         HashMap(assetToMaster)
+    }
+
+    fun allTrackedLocalAssetIdsByMaster(): Map<String, List<String>> = synchronized(lock) {
+        val map = HashMap<String, MutableList<String>>()
+        for ((master, assetId) in masterToAssetId) {
+            if (master.isNotBlank() && assetId.isNotBlank()) {
+                map.getOrPut(master.lowercase()) { mutableListOf() }.add(assetId)
+            }
+        }
+        for ((master, ids) in restoredMasterToAssetIds) {
+            val valid = ids.filter { it.isNotBlank() }
+            if (master.isNotBlank() && valid.isNotEmpty()) {
+                map.getOrPut(master.lowercase()) { mutableListOf() }.addAll(valid)
+            }
+        }
+        for ((master, assetId) in uploadedOriginalMasterToAsset) {
+            if (master.isNotBlank() && assetId.isNotBlank()) {
+                map.getOrPut(master.lowercase()) { mutableListOf() }.add(assetId)
+            }
+        }
+        map
     }
 
     fun isKnownProxySha256(sha256: String): Boolean = synchronized(lock) {
@@ -206,7 +317,8 @@ class LocalProxyTracker private constructor(context: Context) {
         originalName: String? = null,
         additionalProxyHashes: List<String> = emptyList(),
         masterSizeBytes: Long? = null,
-        localProxySizeBytes: Long? = null
+        localProxySizeBytes: Long? = null,
+        isGeneratedProxy: Boolean = true
     ) {
         synchronized(lock) {
             val allProxyHashes = (listOf(proxySha256) + additionalProxyHashes)
@@ -216,6 +328,8 @@ class LocalProxyTracker private constructor(context: Context) {
 
             assetIds.add(assetId)
             saveSet(KEY_ASSET_IDS, assetIds)
+            assetOriginById[assetId] = TrackedAssetOrigin.GENERATED_PROXY.rawValue
+            saveMap(KEY_ASSET_ORIGIN_BY_ID, assetOriginById)
 
             if (allProxyHashes.isNotEmpty()) {
                 proxyHashes.addAll(allProxyHashes)
@@ -338,12 +452,18 @@ class LocalProxyTracker private constructor(context: Context) {
         return null
     }
 
-    fun markRestoredOriginal(assetId: String?, masterHash: String) {
+    fun markRestoredOriginal(
+        assetId: String?,
+        masterHash: String,
+        alreadyBackedUp: Boolean = true
+    ) {
         val normMaster = masterHash.trim().lowercase()
         synchronized(lock) {
             if (!assetId.isNullOrBlank()) {
                 restoredAssetIds.add(assetId)
                 saveSet(KEY_RESTORED_IDS, restoredAssetIds)
+                assetOriginById[assetId] = TrackedAssetOrigin.RESTORED_ORIGINAL.rawValue
+                saveMap(KEY_ASSET_ORIGIN_BY_ID, assetOriginById)
                 if (normMaster.isNotEmpty()) {
                     restoredAssetToMaster[assetId] = normMaster
                     restoredMasterToAssetIds.getOrPut(normMaster) { linkedSetOf() }.add(assetId)
@@ -366,6 +486,10 @@ class LocalProxyTracker private constructor(context: Context) {
         if (normMaster.isEmpty() || cleanId.isEmpty()) return
         synchronized(lock) {
             uploadedOriginalAssetIds.add(cleanId)
+            if (!assetOriginById.containsKey(cleanId)) {
+                assetOriginById[cleanId] = TrackedAssetOrigin.BACKED_UP_ORIGINAL.rawValue
+                saveMap(KEY_ASSET_ORIGIN_BY_ID, assetOriginById)
+            }
             missingLiveUriHashes.remove(normMaster)
             runCatching { Uri.parse(cleanId) }.getOrNull()?.let { resolvedLiveUriCache.putIfAbsent(normMaster, it) }
             if (uploadedOriginalMasterToAsset[normMaster] != cleanId) {
@@ -960,6 +1084,7 @@ class LocalProxyTracker private constructor(context: Context) {
         private const val KEY_MASTER_SIZE_BYTES = "photohub_proxy_master_size_bytes"
         private const val KEY_PROXY_SIZE_BYTES = "photohub_proxy_local_size_bytes"
         private const val KEY_RECONCILED_SAVED_BYTES = "photohub_reconciled_space_saved_bytes"
+        private const val KEY_ASSET_ORIGIN_BY_ID = "photohub_asset_origin_by_id"
 
         @Volatile
         private var instance: LocalProxyTracker? = null

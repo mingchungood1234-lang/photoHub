@@ -698,7 +698,10 @@ object BatchRestoreExecutor {
                     file = originalFile,
                     isVideo = photo.isVideo,
                     originalFilename = photo.originalName,
-                    creationDateMs = photo.parsedCreationDateMs
+                    creationDateMs = photo.parsedCreationDateMs,
+                    beforePublishPending = { pendingUri ->
+                        tracker.markRestoredOriginal(pendingUri, photo.hash)
+                    }
                 )
                 tracker.markRestoredOriginal(id, photo.hash)
             } catch (err: Exception) {
@@ -935,7 +938,10 @@ object BatchRestoreExecutor {
                                             file = slot.file,
                                             isVideo = item.isVideo,
                                             originalFilename = item.originalName,
-                                            creationDateMs = item.parsedCreationDateMs
+                                            creationDateMs = item.parsedCreationDateMs,
+                                            beforePublishPending = { pendingUri ->
+                                                tracker.markRestoredOriginal(pendingUri, item.hash)
+                                            }
                                         )
                                         tracker.markRestoredOriginal(savedId, item.hash)
                                         succeeded.incrementAndGet()
@@ -1442,16 +1448,22 @@ class ServerGalleryViewModel(application: Application) : AndroidViewModel(applic
                 }
                 val ok = runCatching {
                     val tempFile = api.downloadMasterToTempFile(photo.hash, photo.originalName)
+                    val bgManager = BackgroundBackupManager.getInstance(context)
+                    bgManager.beginRestorePause()
                     try {
                         val savedId = mediaService.saveRestoredOriginalToGallery(
                             file = tempFile,
                             isVideo = photo.isVideo,
                             originalFilename = photo.originalName,
-                            creationDateMs = photo.parsedCreationDateMs
+                            creationDateMs = photo.parsedCreationDateMs,
+                            beforePublishPending = { pendingUri ->
+                                tracker.markRestoredOriginal(pendingUri, photo.hash)
+                            }
                         )
                         tracker.markRestoredOriginal(savedId, photo.hash)
                         restoredHashes.add(photo.hash)
                     } finally {
+                        bgManager.endRestorePause()
                         tempFile.delete()
                     }
                 }

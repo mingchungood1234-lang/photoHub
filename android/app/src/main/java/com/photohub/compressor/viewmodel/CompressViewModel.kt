@@ -1420,12 +1420,21 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
                     preferredFilename = preferredName,
                     expectedSizeBytes = resolved?.size
                 )
-                val savedId = mediaService.saveRestoredOriginalToGallery(
-                    file = file,
-                    isVideo = resolved?.isVideo ?: isVideo,
-                    originalFilename = preferredName,
-                    creationDateMs = resolved?.parsedCreationDateMs
-                )
+                val bgManager = BackgroundBackupManager.getInstance(context)
+                bgManager.beginRestorePause()
+                val savedId = try {
+                    mediaService.saveRestoredOriginalToGallery(
+                        file = file,
+                        isVideo = resolved?.isVideo ?: isVideo,
+                        originalFilename = preferredName,
+                        creationDateMs = resolved?.parsedCreationDateMs,
+                        beforePublishPending = { pendingUri ->
+                            tracker.markRestoredOriginal(pendingUri, fullHash)
+                        }
+                    )
+                } finally {
+                    bgManager.endRestorePause()
+                }
                 tracker.markRestoredOriginal(savedId, fullHash)
                 runCatching { client.setOriginalProtected(fullHash, true) }
                 val sz = Formatter.formatFileSize(context, file.length())

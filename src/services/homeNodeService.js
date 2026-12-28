@@ -102,6 +102,23 @@ function buildHomeNodeCandidatePaths(userFolder, { nodePath = '', relativePath =
   return candidates;
 }
 
+function buildDeviceProxyPath(userFolder, hash, ext = '.jpg') {
+  const cleanHash = String(hash || '').trim().toLowerCase().replace(/[^a-f0-9]/g, '');
+  if (!cleanHash || cleanHash.length < 4) return '';
+  let cleanExt = String(ext || '.jpg').trim().toLowerCase();
+  if (!cleanExt.startsWith('.')) cleanExt = `.${cleanExt}`;
+  cleanExt = cleanExt.replace(/[^.a-z0-9]/g, '') || '.jpg';
+  const rel = `.device-proxies/${cleanHash.slice(0, 2)}/${cleanHash}${cleanExt}`;
+  return normalizeHomeNodePath(userFolder, rel);
+}
+
+function createHomeNodeOfflineError(message = 'Home storage node is offline and S3 fallback is disabled.') {
+  const err = new Error(message);
+  err.statusCode = 503;
+  err.code = 'HOME_NODE_OFFLINE';
+  return err;
+}
+
 function buildHomeNodeFileUrl(baseUrl, nodePath, userFolder = '') {
   const cleanBase = normalizeBaseUrl(baseUrl);
   const canonical = userFolder ? normalizeHomeNodePath(userFolder, nodePath) : String(nodePath || '');
@@ -461,6 +478,7 @@ async function streamFromHomeNode({
   res,
   contentType = 'application/octet-stream',
   contentDisposition = null,
+  cacheControl = 'private, max-age=31536000, immutable',
   masterHash = null,
   connectTimeoutMs = 3_000,
 }) {
@@ -539,6 +557,7 @@ async function streamFromHomeNode({
             if (!res.headersSent) {
               res.status(503).json({
                 success: false,
+                code: 'HOME_NODE_OFFLINE',
                 error: `Home storage node returned HTTP ${upRes.statusCode}.`,
               });
             }
@@ -552,7 +571,7 @@ async function streamFromHomeNode({
           const forwardHeaders = {
             'Content-Type': upRes.headers['content-type'] || contentType || 'application/octet-stream',
             'Accept-Ranges': 'bytes',
-            'Cache-Control': 'private, max-age=31536000, immutable',
+            'Cache-Control': cacheControl || 'private, max-age=31536000, immutable',
             'X-Accel-Buffering': 'no',
           };
           if (upRes.headers['content-length']) forwardHeaders['Content-Length'] = upRes.headers['content-length'];
@@ -596,6 +615,7 @@ async function streamFromHomeNode({
         if (!res.headersSent) {
           res.status(503).json({
             success: false,
+            code: 'HOME_NODE_OFFLINE',
             error: `Home storage node unreachable: ${err.message}`,
           });
           return finish();
@@ -840,6 +860,8 @@ module.exports = {
   isHomeNodeConfigured,
   resetHomeNodeHealthCache,
   normalizeHomeNodePath,
+  buildDeviceProxyPath,
+  createHomeNodeOfflineError,
   buildHomeNodeCandidatePaths,
   buildHomeNodeFileUrl,
   probeHomeNodeFile,

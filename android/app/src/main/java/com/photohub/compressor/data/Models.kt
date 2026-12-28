@@ -216,8 +216,21 @@ data class ServerPhoto(
     val albumIds: List<String> = emptyList(),
     val hasOriginal: Boolean? = null,
     val isProxiedOnDevice: Boolean? = null,
-    val createdAt: String? = null
+    val createdAt: String? = null,
+    val hasDeviceProxy: Boolean? = null,
+    val deviceProxySize: Long? = null,
+    val deviceProxyMime: String? = null,
+    val isLivePhoto: Boolean? = null,
+    val pairedVideoHash: String? = null,
+    val isMotionPhoto: Boolean? = null,
+    val motionPhotoFormat: String? = null
 ) {
+    val isLivePhotoAsset: Boolean
+        get() = isLivePhoto == true && !pairedVideoHash.isNullOrBlank()
+
+    val isMotionPhotoAsset: Boolean
+        get() = isMotionPhoto == true
+
     val isProtectedOriginal: Boolean
         get() = keepOriginalOnDevice == true
 
@@ -266,6 +279,13 @@ data class ServerPhoto(
         if (gpsLat != null) put("gpsLat", gpsLat)
         if (gpsLng != null) put("gpsLng", gpsLng)
         if (locationLabel != null) put("locationLabel", locationLabel)
+        if (hasDeviceProxy != null) put("hasDeviceProxy", hasDeviceProxy)
+        if (deviceProxySize != null) put("deviceProxySize", deviceProxySize)
+        if (deviceProxyMime != null) put("deviceProxyMime", deviceProxyMime)
+        if (isLivePhoto != null) put("isLivePhoto", isLivePhoto)
+        if (pairedVideoHash != null) put("pairedVideoHash", pairedVideoHash)
+        if (isMotionPhoto != null) put("isMotionPhoto", isMotionPhoto)
+        if (motionPhotoFormat != null) put("motionPhotoFormat", motionPhotoFormat)
     }
 
     companion object {
@@ -293,7 +313,14 @@ data class ServerPhoto(
             cameraModel = obj.optString("cameraModel", "").takeIf { it.isNotBlank() && !obj.isNull("cameraModel") },
             gpsLat = if (obj.has("gpsLat") && !obj.isNull("gpsLat")) obj.optDouble("gpsLat").takeIf { it.isFinite() } else null,
             gpsLng = if (obj.has("gpsLng") && !obj.isNull("gpsLng")) obj.optDouble("gpsLng").takeIf { it.isFinite() } else null,
-            locationLabel = obj.optString("locationLabel", "").takeIf { it.isNotBlank() && !obj.isNull("locationLabel") }
+            locationLabel = obj.optString("locationLabel", "").takeIf { it.isNotBlank() && !obj.isNull("locationLabel") },
+            hasDeviceProxy = if (obj.has("hasDeviceProxy") && !obj.isNull("hasDeviceProxy")) obj.optBoolean("hasDeviceProxy") else null,
+            deviceProxySize = if (obj.has("deviceProxySize") && !obj.isNull("deviceProxySize")) obj.optLong("deviceProxySize") else null,
+            deviceProxyMime = obj.optString("deviceProxyMime", "").takeIf { it.isNotBlank() && !obj.isNull("deviceProxyMime") },
+            isLivePhoto = if (obj.has("isLivePhoto") && !obj.isNull("isLivePhoto")) obj.optBoolean("isLivePhoto") else null,
+            pairedVideoHash = obj.optString("pairedVideoHash", "").takeIf { it.isNotBlank() && !obj.isNull("pairedVideoHash") },
+            isMotionPhoto = if (obj.has("isMotionPhoto") && !obj.isNull("isMotionPhoto")) obj.optBoolean("isMotionPhoto") else null,
+            motionPhotoFormat = obj.optString("motionPhotoFormat", "").takeIf { it.isNotBlank() && !obj.isNull("motionPhotoFormat") }
         )
 
         fun listFromJsonArray(arr: JSONArray?): List<ServerPhoto> {

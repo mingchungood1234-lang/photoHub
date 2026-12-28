@@ -155,7 +155,7 @@ enum PhotoBackupPipeline {
             await releaseCommitTurnIfNeeded()
             return .skippedExistingProxy(masterHash: nil)
         }
-        if tracker.isRestoredOriginal(assetId: candidate.id) {
+        if tracker.isInFlightRestored(assetId: candidate.id) || tracker.isRestoredOriginal(assetId: candidate.id) {
             await releaseCommitTurnIfNeeded()
             return .skippedProtectedOriginal(masterHash: nil)
         }
@@ -185,10 +185,10 @@ enum PhotoBackupPipeline {
             return .skippedExistingProxy(masterHash: embeddedMasterHash)
         }
 
-        // Fast path: if batch pre-check already confirmed this hash exists on server and no local proxy is required,
-        // skip both /api/check and uploading immediately.
+        // Fast path: if batch pre-check or local synced-hash store already confirms this hash exists on server
+        // and no local proxy is required, silently record as `.backedUpOriginal` and skip uploading immediately.
         let normalizedMasterSha = master.sha256.lowercased()
-        if !keepLocalProxy && knownExistingHashes.contains(normalizedMasterSha) {
+        if !keepLocalProxy && (knownExistingHashes.contains(normalizedMasterSha) || tracker.isKnownSyncedServerHash(normalizedMasterSha)) {
             tracker.markUploadedOriginal(assetId: candidate.id, masterHash: master.sha256)
             tracker.markMasterHandledForPhotos(master.sha256)
             await releaseCommitTurnIfNeeded()
@@ -268,6 +268,18 @@ enum PhotoBackupPipeline {
             )
         }
 
+        // For Apple Live Photos, export the untouched paired `.mov` BEFORE any local compression happens
+        let livePairedVideo: ExportedLivePairedVideo? = candidate.asset.mediaSubtypes.contains(.photoLive)
+            ? await photoService.exportLivePhotoPairedVideoAsync(for: candidate.asset, primaryImageURL: master.fileURL)
+            : nil
+        defer {
+            if let pairedURL = livePairedVideo?.fileURL {
+                try? FileManager.default.removeItem(at: pairedURL)
+            }
+        }
+        let primaryLiveGroupId = livePairedVideo?.liveGroupId
+        let primaryAssetRole: String? = primaryLiveGroupId != nil ? "primary" : nil
+
         if needsUpload {
             let isLargeUpload = master.sizeBytes > Self.largeFileThresholdBytes
             if isLargeUpload, let largeUploadSemaphore {
@@ -291,6 +303,8 @@ enum PhotoBackupPipeline {
                         isFavorite: candidate.isFavorite,
                         gpsLat: candidate.gpsLat,
                         gpsLng: candidate.gpsLng,
+                        liveGroupId: primaryLiveGroupId,
+                        assetRole: primaryAssetRole,
                         onProgress: progressHandler
                     )
                 case .s3Presigned:
@@ -305,6 +319,8 @@ enum PhotoBackupPipeline {
                                 isFavorite: candidate.isFavorite,
                                 gpsLat: candidate.gpsLat,
                                 gpsLng: candidate.gpsLng,
+                                liveGroupId: primaryLiveGroupId,
+                                assetRole: primaryAssetRole,
                                 onProgress: progressHandler
                             )
                         } catch let apiErr as APIClientError {
@@ -320,6 +336,8 @@ enum PhotoBackupPipeline {
                                         isFavorite: candidate.isFavorite,
                                         gpsLat: candidate.gpsLat,
                                         gpsLng: candidate.gpsLng,
+                                        liveGroupId: primaryLiveGroupId,
+                                        assetRole: primaryAssetRole,
                                         onProgress: progressHandler
                                     )
                                 } else {
@@ -333,6 +351,8 @@ enum PhotoBackupPipeline {
                                         isFavorite: candidate.isFavorite,
                                         gpsLat: candidate.gpsLat,
                                         gpsLng: candidate.gpsLng,
+                                        liveGroupId: primaryLiveGroupId,
+                                        assetRole: primaryAssetRole,
                                         onProgress: progressHandler
                                     )
                                 }
@@ -351,6 +371,8 @@ enum PhotoBackupPipeline {
                                 isFavorite: candidate.isFavorite,
                                 gpsLat: candidate.gpsLat,
                                 gpsLng: candidate.gpsLng,
+                                liveGroupId: primaryLiveGroupId,
+                                assetRole: primaryAssetRole,
                                 onProgress: progressHandler
                             )
                         } catch APIClientError.httpError(501, _) {
@@ -364,9 +386,50 @@ enum PhotoBackupPipeline {
                                 isFavorite: candidate.isFavorite,
                                 gpsLat: candidate.gpsLat,
                                 gpsLng: candidate.gpsLng,
+                                liveGroupId: primaryLiveGroupId,
+                                assetRole: primaryAssetRole,
                                 onProgress: progressHandler
                             )
                         }
+                    }
+                }
+                if let paired = livePairedVideo {
+                    // Upload untouched Live Photo companion `.mov` before any local compression
+                    let uploadPairedDirect = {
+                        _ = try await apiClient.uploadMasterDirect(
+                            fileURL: paired.fileURL,
+                            filename: paired.filename,
+                            mimeType: paired.mimeType,
+                            createdAt: candidate.creationDate,
+                            expectedSha256: paired.sha256,
+                            isFavorite: candidate.isFavorite,
+                            gpsLat: candidate.gpsLat,
+                            gpsLng: candidate.gpsLng,
+                            liveGroupId: paired.liveGroupId,
+                            assetRole: "paired_video",
+                            onProgress: { _ in }
+                        )
+                    }
+                    if uploadMode == .s3Presigned {
+                        do {
+                            _ = try await apiClient.uploadMasterPresigned(
+                                fileURL: paired.fileURL,
+                                filename: paired.filename,
+                                mimeType: paired.mimeType,
+                                createdAt: candidate.creationDate,
+                                expectedSha256: paired.sha256,
+                                isFavorite: candidate.isFavorite,
+                                gpsLat: candidate.gpsLat,
+                                gpsLng: candidate.gpsLng,
+                                liveGroupId: paired.liveGroupId,
+                                assetRole: "paired_video",
+                                onProgress: { _ in }
+                            )
+                        } catch APIClientError.httpError(501, _) {
+                            try await uploadPairedDirect()
+                        }
+                    } else {
+                        try await uploadPairedDirect()
                     }
                 }
                 if isLargeUpload, let largeUploadSemaphore {
@@ -442,6 +505,24 @@ enum PhotoBackupPipeline {
             deviceProxySize: keepLocalProxy ? proxy.sizeBytes : nil
         )
 
+        // Step 4b: Best-effort upload of the local compressed proxy to the pre-generated Device-Proxy Mirror
+        // (`PUT /api/photo/<masterHash>/device-proxy`) so wipe-recovery restores quickly without double-encoding.
+        // Never fails the original backup if offline or 503 HOME_NODE_OFFLINE.
+        let deviceProxyMime: String = {
+            if candidate.mediaType == .video { return "video/mp4" }
+            let ext = proxy.fileURL.pathExtension.lowercased()
+            if ext == "heic" { return "image/heic" }
+            if ext == "heif" { return "image/heif" }
+            if ext == "png" { return "image/png" }
+            return "image/jpeg"
+        }()
+        let didUploadDeviceProxy: Bool = (try? await apiClient.uploadDeviceProxy(
+            masterHash: master.sha256,
+            fileURL: proxy.fileURL,
+            mimeType: deviceProxyMime,
+            filename: proxy.fileURL.lastPathComponent
+        )) != nil
+
         let tzIso = ISO8601DateFormatter()
         tzIso.timeZone = TimeZone.current
         tzIso.formatOptions = [.withInternetDateTime, .withTimeZone]
@@ -478,7 +559,12 @@ enum PhotoBackupPipeline {
                 keepOriginalOnDevice: false,
                 isFavorite: candidate.isFavorite,
                 gpsLat: candidate.gpsLat,
-                gpsLng: candidate.gpsLng
+                gpsLng: candidate.gpsLng,
+                hasDeviceProxy: didUploadDeviceProxy,
+                deviceProxySize: didUploadDeviceProxy ? proxy.sizeBytes : nil,
+                deviceProxyMime: didUploadDeviceProxy ? deviceProxyMime : nil,
+                isLivePhoto: livePairedVideo != nil,
+                pairedVideoHash: livePairedVideo?.sha256
             ),
             baseURL: normalizedBaseURL,
             apiKey: cacheScopeKey

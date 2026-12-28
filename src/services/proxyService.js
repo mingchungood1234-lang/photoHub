@@ -20,6 +20,7 @@ const {
   isDngSource,
   extractDngEmbeddedJpeg,
 } = require('./dngPreviewService');
+const { sanitizeStaticJpegProxyBuffer } = require('./motionPhotoService');
 
 let sharpModule = null;
 try {
@@ -1149,7 +1150,160 @@ async function generateBrowserSafePreview({
   return task;
 }
 
+const DEVICE_PROXY_MAX_IMAGE_EDGE = 2048;
+const DEVICE_PROXY_JPEG_QUALITY = 84;
+const DEVICE_PROXY_VIDEO_HEIGHT = 1080;
+
+/**
+ * Generates a gallery-ready device proxy (max 2048px JPEG preserving EXIF orientation/date/GPS,
+ * or H.264 MP4 up to 1080p preserving metadata) into an isolated temp directory.
+ * Caller MUST invoke `result.cleanup()` in a `finally` block.
+ */
+async function generateDeviceProxyToTempFile({
+  sourcePath,
+  originalName = '',
+  masterHash = '',
+  isVideo = null,
+  maxLongEdge = DEVICE_PROXY_MAX_IMAGE_EDGE,
+  jpegQuality = DEVICE_PROXY_JPEG_QUALITY,
+  videoHeight = DEVICE_PROXY_VIDEO_HEIGHT,
+}) {
+  if (!sourcePath || typeof sourcePath !== 'string') {
+    throw new Error('sourcePath is required for device-proxy generation.');
+  }
+  const effectiveIsVideo =
+    typeof isVideo === 'boolean' ? isVideo : isVideoFilename(originalName || sourcePath);
+  const workDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'photohub-devproxy-'));
+  const cleanup = async () => {
+    await fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
+  };
+
+  try {
+    if (effectiveIsVideo) {
+      if (!(await hasFfmpeg())) {
+        const err = new Error('ffmpeg is required to generate video device proxies.');
+        err.statusCode = 501;
+        throw err;
+      }
+      const outPath = path.join(workDir, 'proxy.mp4');
+      const normMaster = String(masterHash || '').trim().toLowerCase() || 'unknown';
+      const useNvenc = await hasNvenc();
+      const hdrInfo = await probeVideoHdr(sourcePath).catch(() => ({ isHdr: false, transfer: '' }));
+      const canTonemap = hdrInfo && hdrInfo.isHdr ? await hasZscaleTonemap() : false;
+      const args = buildVideoEncodeArgs({
+        sourcePath,
+        videoTmp: outPath,
+        targetHeight: Math.min(1080, Math.max(480, Number(videoHeight) || DEVICE_PROXY_VIDEO_HEIGHT)),
+        qualityNum: 0.85,
+        normMaster,
+        useNvenc,
+        nvencPreset: transcodeSettings.nvencPreset,
+        hdrInfo,
+        canTonemap,
+      });
+      await ffmpegGate(() => runFfmpeg(args, 10 * 60 * 1000));
+      const stat = await fsp.stat(outPath);
+      if (!stat || stat.size <= 0) {
+        throw new Error('Generated video device proxy was empty.');
+      }
+      return {
+        filePath: outPath,
+        mimeType: 'video/mp4',
+        ext: '.mp4',
+        size: stat.size,
+        cleanup,
+      };
+    }
+
+    // Image device proxy: max 2048px long edge, EXIF orientation/date/GPS preserved
+    const outPath = path.join(workDir, 'proxy.jpg');
+    const quality = Math.min(95, Math.max(60, Math.round(Number(jpegQuality) || DEVICE_PROXY_JPEG_QUALITY)));
+    const edge = Math.min(4096, Math.max(720, Math.round(Number(maxLongEdge) || DEVICE_PROXY_MAX_IMAGE_EDGE)));
+    const isDng = isDngSource(sourcePath, originalName);
+    const isHeic = isHeicFilename(originalName || sourcePath);
+
+    let input = sourcePath;
+    if (isDng) {
+      const embedded = await extractDngEmbeddedJpeg(sourcePath).catch(() => null);
+      if (embedded && embedded.length > 0) {
+        input = embedded;
+      }
+    } else if (isHeic) {
+      const converted = await convertHeicFileToJpegBuffer(sourcePath, 92).catch(() => null);
+      if (converted && converted.length > 0) {
+        input = converted;
+      }
+    }
+
+    let written = false;
+    if (sharpModule) {
+      try {
+        const rawBuf = await sharpGate(() =>
+          sharpModule(input, { failOn: 'none' })
+            .rotate()
+            .resize({ width: edge, height: edge, fit: 'inside', withoutEnlargement: true })
+            .withMetadata()
+            .jpeg({ quality, mozjpeg: true })
+            .toBuffer()
+        );
+        if (rawBuf && rawBuf.length > 0) {
+          const cleanBuf = sanitizeStaticJpegProxyBuffer(rawBuf);
+          await fsp.writeFile(outPath, cleanBuf);
+          written = true;
+        }
+      } catch {
+        written = false;
+      }
+    }
+
+    if (!written && (await hasFfmpeg())) {
+      await ffmpegGate(() =>
+        runFfmpeg(
+          [
+            '-y',
+            '-i', sourcePath,
+            '-frames:v', '1',
+            '-map_metadata', '0',
+            '-vf', `scale='min(${edge},iw)':'min(${edge},ih)':force_original_aspect_ratio=decrease`,
+            '-q:v', '3',
+            outPath,
+          ],
+          45000
+        )
+      );
+      if (fs.existsSync(outPath)) {
+        const rawFf = await fsp.readFile(outPath).catch(() => null);
+        if (rawFf && rawFf.length > 0) {
+          await fsp.writeFile(outPath, sanitizeStaticJpegProxyBuffer(rawFf));
+          written = true;
+        }
+      }
+    }
+
+    if (!written) {
+      const err = new Error('Unable to generate image device proxy from source file.');
+      err.statusCode = 500;
+      throw err;
+    }
+
+    const stat = await fsp.stat(outPath);
+    return {
+      filePath: outPath,
+      mimeType: 'image/jpeg',
+      ext: '.jpg',
+      size: stat.size,
+      cleanup,
+    };
+  } catch (err) {
+    await cleanup();
+    throw err;
+  }
+}
+
 module.exports = {
+  DEVICE_PROXY_MAX_IMAGE_EDGE,
+  DEVICE_PROXY_JPEG_QUALITY,
+  DEVICE_PROXY_VIDEO_HEIGHT,
   isVideoFilename,
   isHeicFilename,
   isDngFilename,
@@ -1171,4 +1325,5 @@ module.exports = {
   generateServerSideProxy,
   generateGridThumbnail,
   generateBrowserSafePreview,
+  generateDeviceProxyToTempFile,
 };

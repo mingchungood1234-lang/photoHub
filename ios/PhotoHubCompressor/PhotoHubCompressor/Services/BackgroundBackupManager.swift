@@ -230,8 +230,9 @@ final class BackgroundBackupManager: NSObject, ObservableObject, UNUserNotificat
     // MARK: - PHPhotoLibraryChangeObserver (Google Photos-style silent detection of new photos)
 
     nonisolated func photoLibraryDidChange(_ changeInstance: PHChange) {
+        if LocalProxyTracker.shared.hasActiveRestores { return }
         Task { @MainActor [weak self] in
-            guard let self, !self.isPausedForRestore else { return }
+            guard let self, !self.isPausedForRestore, !LocalProxyTracker.shared.hasActiveRestores else { return }
             self.scheduleDebouncedSilentCheck(delayNanoseconds: 5_500_000_000)
             self.scheduleDebouncedFavoriteSync(delayNanoseconds: 2_000_000_000)
         }

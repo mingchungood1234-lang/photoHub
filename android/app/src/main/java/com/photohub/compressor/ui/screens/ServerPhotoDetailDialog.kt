@@ -54,6 +54,8 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.ui.PlayerView
+import com.photohub.compressor.data.AppSettings
+import com.photohub.compressor.media.MediaLibraryService
 import com.photohub.compressor.network.PhotoHubApiClient
 import com.photohub.compressor.data.ServerPhoto
 import com.photohub.compressor.ui.components.GradientPrimaryButton
@@ -63,6 +65,7 @@ import com.photohub.compressor.ui.theme.PhotoHubAmber
 import com.photohub.compressor.ui.theme.PhotoHubMint
 import com.photohub.compressor.ui.theme.PhotoHubOrange
 import com.photohub.compressor.ui.theme.PhotoHubRed
+import kotlinx.coroutines.launch
 import com.photohub.compressor.viewmodel.PhotoDetailUiState
 import java.io.File
 import java.text.DateFormat
@@ -576,6 +579,10 @@ fun ServerPhotoDetailDialog(
                             ) {
                                 if (photo.isVideo) {
                                     LightboxBadgePill(text = "Video", color = PhotoHubOrange)
+                                } else if (photo.isMotionPhotoAsset) {
+                                    LightboxBadgePill(text = "MOTION", color = PhotoHubOrange, icon = Icons.Rounded.MotionPhotosOn)
+                                } else if (photo.isLivePhotoAsset) {
+                                    LightboxBadgePill(text = "LIVE", color = PhotoHubOrange, icon = Icons.Rounded.MotionPhotosOn)
                                 }
                                 if (photo.isFavorited && !isTrashed) {
                                     LightboxBadgePill(text = "Favorite", color = PhotoHubRed, icon = Icons.Rounded.Favorite)
@@ -654,6 +661,104 @@ fun ServerPhotoDetailDialog(
                                                 fontWeight = FontWeight.Bold,
                                                 color = PhotoHubOrange
                                             )
+                                        }
+                                    }
+                                }
+
+                                if (photo.isMotionPhotoAsset) {
+                                    Surface(
+                                        onClick = onRestoreOriginal,
+                                        enabled = !detail.isBusy,
+                                        shape = CircleShape,
+                                        color = PhotoHubOrange.copy(alpha = 0.16f),
+                                        border = BorderStroke(1.dp, PhotoHubOrange.copy(alpha = 0.45f)),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(vertical = 10.dp),
+                                            horizontalArrangement = Arrangement.Center,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Icon(Icons.Rounded.MotionPhotosOn, null, tint = PhotoHubOrange, modifier = Modifier.size(17.dp))
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                "Restore Full Motion Original",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.Bold,
+                                                color = PhotoHubOrange
+                                            )
+                                        }
+                                    }
+                                } else if (photo.isLivePhotoAsset) {
+                                    var savingClip by remember(photo.hash) { mutableStateOf(false) }
+                                    var clipMessage by remember(photo.hash) { mutableStateOf<String?>(null) }
+                                    val clipScope = rememberCoroutineScope()
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(PhotoHubOrange.copy(alpha = 0.12f))
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            "iOS Live Photo — native Live Photo pairing is iOS-only. Restore saves the full still; you can also save the paired .MOV clip separately.",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = LightboxMuted
+                                        )
+                                        clipMessage?.let { msg ->
+                                            Text(msg, style = MaterialTheme.typography.labelSmall, color = PhotoHubMint, fontWeight = FontWeight.Bold)
+                                        }
+                                        val pairedHash = photo.pairedVideoHash
+                                        if (!pairedHash.isNullOrBlank()) {
+                                            TextButton(
+                                                enabled = !savingClip && !detail.isBusy,
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                                onClick = {
+                                                    savingClip = true
+                                                    clipMessage = null
+                                                    clipScope.launch {
+                                                        var tmpFile: java.io.File? = null
+                                                        val bgManager = com.photohub.compressor.background.BackgroundBackupManager.getInstance(context)
+                                                        val tracker = com.photohub.compressor.sync.LocalProxyTracker.getInstance(context)
+                                                        bgManager.beginRestorePause()
+                                                        try {
+                                                            val api = PhotoHubApiClient(context, AppSettings.getInstance(context))
+                                                            val baseName = photo.originalName.substringBeforeLast('.', "LIVE")
+                                                            val clipName = "$baseName.MOV"
+                                                            tmpFile = api.downloadMasterToTempFile(
+                                                                hash = pairedHash,
+                                                                preferredFilename = clipName,
+                                                                isVideo = true
+                                                            )
+                                                            val savedUri = MediaLibraryService(context).saveRestoredOriginalToGallery(
+                                                                file = tmpFile,
+                                                                isVideo = true,
+                                                                originalFilename = clipName,
+                                                                creationDateMs = photo.parsedCreationDateMs,
+                                                                beforePublishPending = { pendingUri ->
+                                                                    tracker.markRestoredOriginal(pendingUri, pairedHash)
+                                                                }
+                                                            )
+                                                            tracker.markRestoredOriginal(savedUri, pairedHash)
+                                                            clipMessage = "Saved paired .MOV clip to Gallery."
+                                                        } catch (err: Exception) {
+                                                            clipMessage = "Failed: ${err.localizedMessage ?: "error"}"
+                                                        } finally {
+                                                            bgManager.endRestorePause()
+                                                            tmpFile?.parentFile?.deleteRecursively()
+                                                            savingClip = false
+                                                        }
+                                                    }
+                                                }
+                                            ) {
+                                                Text(
+                                                    if (savingClip) "Saving paired .MOV…" else "Save Paired Clip (.MOV)",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = PhotoHubOrange
+                                                )
+                                            }
                                         }
                                     }
                                 }

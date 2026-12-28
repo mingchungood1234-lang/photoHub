@@ -544,6 +544,20 @@ function getConfig(overrides = {}) {
           process.env.HYBRID_FALLBACK_TO_S3 ??
           'true'
       ).toLowerCase() !== 'false',
+    // Device-proxy mirror storage target: 'same_as_original' (default) or 'home_node'
+    deviceProxyTarget: (() => {
+      const raw = String(overrides.deviceProxyTarget ?? process.env.DEVICE_PROXY_TARGET ?? 'same_as_original')
+        .trim()
+        .toLowerCase();
+      return raw === 'home_node' ? 'home_node' : 'same_as_original';
+    })(),
+    deviceProxyMaxBytes:
+      Math.max(
+        1,
+        Number(overrides.deviceProxyMaxMb ?? process.env.DEVICE_PROXY_MAX_MB ?? 50) || 50
+      ) *
+      1024 *
+      1024,
     // Optional S3 / MEGA S4 / MinIO / R2 configuration (leave STORAGE_BACKEND=disk to store directly on server)
     s3: {
       endpoint: (overrides.s3Endpoint ?? process.env.S3_ENDPOINT ?? '').trim(),

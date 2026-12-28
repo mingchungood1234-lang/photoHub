@@ -1,0 +1,309 @@
+package com.photohub.compressor
+
+import com.photohub.compressor.data.ServerPhoto
+import com.photohub.compressor.network.ApiHttpException
+import com.photohub.compressor.network.DeviceProxyDownloadResult
+import com.photohub.compressor.sync.MotionPhotoDetector
+import com.photohub.compressor.sync.RestoreSuppressionRegistry
+import com.photohub.compressor.sync.RestoredOriginalRecord
+import com.photohub.compressor.sync.RestoredProxyRecord
+import com.photohub.compressor.sync.TrackedAssetOrigin
+import com.photohub.compressor.sync.WipeRecoveryPlanner
+import com.photohub.compressor.sync.WipeRecoveryRunner
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.*
+import org.junit.Test
+import java.io.File
+
+class WipeRecoveryTest {
+
+    private fun samplePhoto(
+        hash: String,
+        name: String,
+        date: String = "2026-12-20",
+        size: Long = 5_000_000L,
+        deviceProxySize: Long? = 320_000L,
+        deletedAt: String? = null
+    ) = ServerPhoto(
+        hash = hash,
+        originalName = name,
+        size = size,
+        photoDate = date,
+        takenAt = "${date}T10:00:00Z",
+        uploadedAt = "${date}T10:05:00Z",
+        savedPath = "mingchun/2026/$date/$name",
+        hasProxy = true,
+        hasPreview = true,
+        proxyHash = null,
+        proxySize = 250_000L,
+        hasVideoProxy = false,
+        videoProxySize = null,
+        keepOriginalOnDevice = false,
+        deletedAt = deletedAt,
+        hasDeviceProxy = deviceProxySize != null,
+        deviceProxySize = deviceProxySize,
+        deviceProxyMime = if (name.endsWith(".mp4", true)) "video/mp4" else "image/jpeg"
+    )
+
+    @Test
+    fun diffDetectsMissingAndWipedMediaStoreUrisWhileSkippingLiveItems() {
+        val pLive = samplePhoto("aaaa1111", "LIVE.JPG", date = "2026-12-01")
+        val pWiped = samplePhoto("bbbb2222", "WIPED.JPG", date = "2026-12-02")
+        val pUntracked = samplePhoto("cccc3333", "UNTRACKED.MP4", date = "2026-12-03", deviceProxySize = 2_400_000L)
+        val pTrashed = samplePhoto("dddd4444", "TRASHED.JPG", date = "2026-12-04", deletedAt = "2026-12-20T00:00:00Z")
+
+        val tracked = mapOf(
+            "aaaa1111" to listOf("content://media/external/images/media/101"),
+            "bbbb2222" to listOf("content://media/external/images/media/202") // deleted/wiped on phone
+        )
+        val liveUris = setOf("content://media/external/images/media/101")
+
+        val diff = WipeRecoveryPlanner.computeMissingItems(
+            serverPhotos = listOf(pUntracked, pLive, pWiped, pTrashed),
+            trackedByMaster = tracked,
+            isUriLive = { uri -> uri in liveUris }
+        )
+
+        assertEquals(1, diff.alreadyOnPhoneCount)
+        assertEquals(listOf("bbbb2222", "cccc3333"), diff.missingItems.map { it.hash })
+
+        // Video toggle excludes videos cleanly
+        val photosOnly = WipeRecoveryPlanner.filterTargets(diff.missingItems, includeVideos = false, completedHashes = emptySet())
+        assertEquals(listOf("bbbb2222"), photosOnly.map { it.hash })
+        assertEquals(320_000L, WipeRecoveryPlanner.estimateDownloadBytes(photosOnly))
+        assertEquals(2_720_000L, WipeRecoveryPlanner.estimateDownloadBytes(diff.missingItems))
+    }
+
+    @Test
+    fun restoreLoopTagsGeneratedProxyCleansTempFilesAndHandles202Polling() = runBlocking {
+        val p1 = samplePhoto("1111aaaa", "ONE.JPG", date = "2026-12-01")
+        val p2 = samplePhoto("2222bbbb", "TWO.JPG", date = "2026-12-02")
+
+        val createdTempFiles = mutableListOf<File>()
+        val taggedRecords = mutableListOf<RestoredProxyRecord>()
+        var p2Polls = 0
+
+        val summary = WipeRecoveryRunner.run(
+            items = listOf(p1, p2),
+            alreadyOnPhoneCount = 3,
+            pollDelayMs = { _, _ -> 0L },
+            downloadDeviceProxy = { photo ->
+                if (photo.hash == "2222bbbb" && p2Polls == 0) {
+                    p2Polls += 1
+                    DeviceProxyDownloadResult.Generating(retryAfterSeconds = 1)
+                } else {
+                    val tmp = File.createTempFile("wipe-test-", ".jpg")
+                    tmp.writeBytes(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte()))
+                    createdTempFiles.add(tmp)
+                    DeviceProxyDownloadResult.Downloaded(tmp, "image/jpeg")
+                }
+            },
+            validateFile = { f, _ -> f.exists() && f.length() > 0L },
+            computeSha256 = { "deadbeef1234" },
+            saveToMediaStore = { photo, _, _ -> "content://media/external/images/media/restored_${photo.hash}" },
+            markRestoredAsGeneratedProxy = { rec -> taggedRecords.add(rec) }
+        )
+
+        assertFalse(summary.pausedOffline)
+        assertEquals(2, summary.restoredCount)
+        assertEquals(3, summary.alreadyOnPhoneCount)
+        assertEquals(0, summary.failedCount)
+        assertEquals(1, p2Polls)
+
+        // Every restored item must be tagged as generated proxy to prevent re-upload loops
+        assertEquals(2, taggedRecords.size)
+        assertTrue(taggedRecords.all { it.isGeneratedProxy })
+        assertEquals("content://media/external/images/media/restored_1111aaaa", taggedRecords[0].mediaStoreUri)
+        assertEquals("content://media/external/images/media/restored_2222bbbb", taggedRecords[1].mediaStoreUri)
+
+        // Every temp file must be cleaned up immediately after saving
+        assertTrue(createdTempFiles.all { !it.exists() })
+    }
+
+    @Test
+    fun restoreLoopPausesCleanlyOn503HomeNodeOfflineWithSavedProgress() = runBlocking {
+        val p1 = samplePhoto("aaaa0001", "FIRST.JPG", date = "2026-12-01")
+        val p2 = samplePhoto("bbbb0002", "SECOND.JPG", date = "2026-12-02")
+        val p3 = samplePhoto("cccc0003", "THIRD.JPG", date = "2026-12-03")
+        val tagged = mutableListOf<RestoredProxyRecord>()
+
+        val firstRun = WipeRecoveryRunner.run(
+            items = listOf(p1, p2, p3),
+            alreadyOnPhoneCount = 0,
+            pollDelayMs = { _, _ -> 0L },
+            downloadDeviceProxy = { photo ->
+                if (photo.hash == "bbbb0002") {
+                    throw ApiHttpException(503, "Home storage node is offline.", "HOME_NODE_OFFLINE")
+                }
+                val tmp = File.createTempFile("wipe-offline-", ".jpg")
+                tmp.writeBytes(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte()))
+                DeviceProxyDownloadResult.Downloaded(tmp, "image/jpeg")
+            },
+            validateFile = { f, _ -> f.exists() && f.length() > 0L },
+            computeSha256 = { "cafebabe" },
+            saveToMediaStore = { photo, _, _ -> "content://media/external/images/media/${photo.hash}" },
+            markRestoredAsGeneratedProxy = { tagged.add(it) }
+        )
+
+        assertTrue(firstRun.pausedOffline)
+        assertEquals(1, firstRun.restoredCount)
+        assertEquals(0, firstRun.failedCount)
+        assertTrue(firstRun.completedHashes.contains("aaaa0001"))
+        assertFalse(firstRun.completedHashes.contains("bbbb0002"))
+
+        // Resume skips p1 and restores p2 + p3 cleanly
+        val remaining = WipeRecoveryPlanner.filterTargets(listOf(p1, p2, p3), includeVideos = true, completedHashes = firstRun.completedHashes)
+        assertEquals(listOf("bbbb0002", "cccc0003"), remaining.map { it.hash })
+    }
+
+    @Test
+    fun motionPhotoDetectorRecognizesV1AndV2AndIgnoresNormalJpeg() {
+        val v1Bytes = ("\u00FF\u00D8\u00FF\u00E1http://ns.adobe.com/xap/1.0/\u0000" +
+            "<rdf:Description GCamera:MicroVideo=\"1\" GCamera:MicroVideoOffset=\"54321\"/>").toByteArray(Charsets.ISO_8859_1)
+        val v1 = MotionPhotoDetector.detectFromBytes(v1Bytes)
+        assertTrue(v1.isMotionPhoto)
+        assertEquals("gcamera_microvideo", v1.motionPhotoFormat)
+
+        val v2Bytes = ("\u00FF\u00D8\u00FF\u00E1http://ns.adobe.com/xap/1.0/\u0000" +
+            "<rdf:Description Camera:MotionPhoto=\"1\" Item:Semantic=\"MotionPhoto\"/>").toByteArray(Charsets.ISO_8859_1)
+        val v2 = MotionPhotoDetector.detectFromBytes(v2Bytes)
+        assertTrue(v2.isMotionPhoto)
+        assertEquals("motion_photo_xmp", v2.motionPhotoFormat)
+
+        val normalBytes = ("\u00FF\u00D8\u00FF\u00E0JFIF normal jpeg header without motion photo tags 1234567890").toByteArray(Charsets.ISO_8859_1)
+        val normal = MotionPhotoDetector.detectFromBytes(normalBytes)
+        assertFalse(normal.isMotionPhoto)
+        assertNull(normal.motionPhotoFormat)
+
+        // File-based scan also works cleanly
+        val tmp = File.createTempFile("motion-v2-", ".jpg")
+        try {
+            tmp.writeBytes(v2Bytes)
+            val fromFile = MotionPhotoDetector.detectFromFile(tmp)
+            assertTrue(fromFile.isMotionPhoto)
+            assertEquals("motion_photo_xmp", fromFile.motionPhotoFormat)
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    @Test
+    fun staticProxyTaggingIsDistinctFromFullRestoredOriginalTagging() {
+        val proxyRec = RestoredProxyRecord(
+            serverHash = "abc123",
+            mediaStoreUri = "content://media/external/images/media/10",
+            proxySha256 = "def456",
+            isGeneratedProxy = true
+        )
+        val fullOrigRec = RestoredOriginalRecord(
+            serverHash = "abc123",
+            mediaStoreUri = "content://media/external/images/media/11",
+            alreadyBackedUp = true,
+            isGeneratedProxy = false
+        )
+        assertTrue(proxyRec.isGeneratedProxy)
+        assertTrue(fullOrigRec.alreadyBackedUp)
+        assertFalse(fullOrigRec.isGeneratedProxy)
+    }
+
+    @Test
+    fun restoredOriginalPersistedBeforeIsPendingZeroAndSkippedByScanner() = runBlocking {
+        val registry = RestoreSuppressionRegistry()
+        val events = mutableListOf<String>()
+        var originAtPublishMoment: TrackedAssetOrigin? = null
+        var skippedAtPublishMoment = false
+
+        val uri1 = registry.executeMediaStoreRestore(
+            serverHash = "abcdef0123456789",
+            origin = TrackedAssetOrigin.RESTORED_ORIGINAL,
+            insertPending = {
+                events.add("insert_is_pending_1")
+                "content://media/external/images/media/9001"
+            },
+            writeBytes = { uri ->
+                events.add("write_bytes")
+                // During write, observer sees in-flight suppression by both full URI and numeric ID
+                assertTrue(registry.isSuppressed(uri))
+                assertTrue(registry.isSuppressed("9001"))
+                assertTrue(registry.shouldSkipUploadOrAutoCompress(uri))
+            },
+            publishPending = { uri ->
+                events.add("publish_is_pending_0")
+                originAtPublishMoment = registry.originOf(uri)
+                skippedAtPublishMoment = registry.shouldSkipUploadOrAutoCompress(uri)
+            }
+        )
+
+        assertEquals(listOf("insert_is_pending_1", "write_bytes", "publish_is_pending_0"), events)
+        assertEquals(TrackedAssetOrigin.RESTORED_ORIGINAL, originAtPublishMoment)
+        assertTrue(skippedAtPublishMoment)
+        // After publish completes, in-flight suppression is released, while persistent RESTORED_ORIGINAL keeps skipping it
+        assertFalse(registry.isSuppressed(uri1))
+        assertTrue(registry.shouldSkipUploadOrAutoCompress(uri1, skipBackedUpOriginals = false))
+
+        // Restoring the same original a second time keeps BOTH local URIs excluded
+        val uri2 = registry.executeMediaStoreRestore(
+            serverHash = "abcdef0123456789",
+            origin = TrackedAssetOrigin.RESTORED_ORIGINAL,
+            insertPending = { "content://media/external/images/media/9002" },
+            writeBytes = {},
+            publishPending = {}
+        )
+        assertEquals(setOf(uri1, uri2), registry.trackedAssetIdsForHash("abcdef0123456789"))
+        assertTrue(registry.shouldSkipUploadOrAutoCompress(uri1))
+        assertTrue(registry.shouldSkipUploadOrAutoCompress(uri2))
+    }
+
+    @Test
+    fun inFlightSuppressionBlocksObserverAndCleansUpOnWriteFailure() = runBlocking {
+        val registry = RestoreSuppressionRegistry()
+        var deletedIncompleteUri: String? = null
+        var observerQueuedDuringWrite = false
+
+        try {
+            registry.executeMediaStoreRestore(
+                serverHash = "deadbeef9999",
+                origin = TrackedAssetOrigin.RESTORED_ORIGINAL,
+                insertPending = { "content://media/external/images/media/7777" },
+                writeBytes = { uri ->
+                    // Simulate ContentObserver firing mid-write
+                    if (!registry.shouldSkipUploadOrAutoCompress(uri)) {
+                        observerQueuedDuringWrite = true
+                    }
+                    throw java.io.IOException("Disk full during write")
+                },
+                publishPending = { fail("publishPending must not run on write failure") },
+                deleteIncomplete = { uri -> deletedIncompleteUri = uri }
+            )
+            fail("Expected IOException")
+        } catch (_: java.io.IOException) {
+            // expected
+        }
+
+        assertFalse("Observer must NOT queue an in-flight restore", observerQueuedDuringWrite)
+        assertEquals("content://media/external/images/media/7777", deletedIncompleteUri)
+        assertFalse("Suppression set must be cleaned up on failure", registry.isSuppressed("content://media/external/images/media/7777"))
+        assertNull("No stale tracker record should remain after failed restore", registry.originOf("content://media/external/images/media/7777"))
+    }
+
+    @Test
+    fun fallbackSha256GuardMarksUntrackedDuplicateAsBackedUpOriginalWithoutUploading() = runBlocking {
+        val registry = RestoreSuppressionRegistry()
+        var uploadCallCount = 0
+
+        val didUpload = registry.evaluateCandidateBeforeUpload(
+            uriOrId = "content://media/external/images/media/8888",
+            computeSha256 = { "1122334455667788" },
+            existsOnServer = { sha -> sha == "1122334455667788" },
+            performUpload = { uploadCallCount += 1 }
+        )
+
+        assertFalse("Untracked duplicate already on server must NOT be uploaded", didUpload)
+        assertEquals(0, uploadCallCount)
+        assertEquals(
+            TrackedAssetOrigin.BACKED_UP_ORIGINAL,
+            registry.originOf("content://media/external/images/media/8888")
+        )
+        assertTrue(registry.shouldSkipUploadOrAutoCompress("content://media/external/images/media/8888", skipBackedUpOriginals = true))
+    }
+}

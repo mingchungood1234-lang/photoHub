@@ -509,7 +509,7 @@ async function createApp(configOverrides = {}) {
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Authorization,Content-Type,Accept,Range,Cache-Control,X-API-Key,If-None-Match,X-File-Name,X-File-Sha256,X-File-Hash,X-Created-At,X-Photo-Date,X-Photo-Created-At,X-Photo-Favorite,X-Verify-Checksum,X-Share-Passcode,X-Upload-Source,X-Skip-Auto-Proxy,X-Chunk-Sha256,X-Gps-Lat,X-Gps-Lng,X-Location-Label'
+        'Authorization,Content-Type,Accept,Range,Cache-Control,X-API-Key,If-None-Match,X-File-Name,X-File-Sha256,X-File-Hash,X-Created-At,X-Photo-Date,X-Photo-Created-At,X-Photo-Favorite,X-Verify-Checksum,X-Share-Passcode,X-Upload-Source,X-Skip-Auto-Proxy,X-Chunk-Sha256,X-Gps-Lat,X-Gps-Lng,X-Location-Label,X-Live-Group-Id,X-Asset-Role,X-Is-Motion-Photo,X-Motion-Photo-Format'
       );
       res.setHeader(
         'Access-Control-Expose-Headers',

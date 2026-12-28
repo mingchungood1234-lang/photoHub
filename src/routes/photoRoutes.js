@@ -40,6 +40,8 @@ function createPhotoRoutes({ photoController, shareController, albumController, 
 
   router.get('/photo/:hash/preview', photoController.streamPreview);
   router.get('/photo/:hash/video-proxy', photoController.streamVideoProxy);
+  router.put('/photo/:hash/device-proxy', photoController.uploadDeviceProxy);
+  router.get('/photo/:hash/device-proxy', photoController.downloadDeviceProxy);
   router.post('/photo/:hash/protect-original', photoController.setProtectOriginal);
   router.post('/photo/:hash/favorite', photoController.setFavorite);
   router.patch('/photo/:hash/metadata', photoController.updatePhotoMetadata);

@@ -164,6 +164,7 @@ struct ServerGalleryView: View {
     @State private var isRestoringBeforeEmptyTrash: Bool = false
     @State private var restoreBeforeEmptyProgress: String = ""
     @State private var showCleanupSheet: Bool = false
+    @State private var showRestoreMissingProxiesSheet: Bool = false
     @State private var sortOldestFirst: Bool = false
 
     private let columns = [
@@ -660,6 +661,13 @@ struct ServerGalleryView: View {
                             Divider()
 
                             Button {
+                                showRestoreMissingProxiesSheet = true
+                            } label: {
+                                Label("Restore Missing as Proxies", systemImage: "icloud.and.arrow.down")
+                            }
+                            .disabled(isBatchRestoring || isBatchProxying || isBatchDeleting)
+
+                            Button {
                                 showCleanupSheet = true
                             } label: {
                                 Label("Smart Cleanup", systemImage: "sparkles")
@@ -804,6 +812,17 @@ struct ServerGalleryView: View {
                         showAlbumsSheet = false
                         exitSelectionMode()
                         deleteBannerMessage = "Added \(addedCount) item(s) to \"\(albumName)\"."
+                    }
+                )
+            }
+            .sheet(isPresented: $showRestoreMissingProxiesSheet) {
+                RestoreMissingProxiesSheetView(
+                    settings: settings,
+                    onFinished: { restoredCount in
+                        if restoredCount > 0 {
+                            deleteBannerMessage = "Restored \(restoredCount) missing item(s) as lightweight proxies."
+                            nativeAssetGeneration &+= 1
+                        }
                     }
                 )
             }
@@ -2837,6 +2856,30 @@ private struct ServerThumbnailCell: View {
                     .padding(.vertical, 3.5)
                     .background(Color(red: 0.08, green: 0.06, blue: 0.05).opacity(0.72), in: Capsule())
                     .padding(6)
+                } else if photo.isLivePhotoAsset {
+                    HStack(spacing: 3) {
+                        Image(systemName: "livephoto")
+                            .font(.system(size: 8.5, weight: .bold))
+                        Text("LIVE")
+                            .font(.system(size: 9, weight: .heavy))
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(Color(red: 0.08, green: 0.06, blue: 0.05).opacity(0.72), in: Capsule())
+                    .padding(6)
+                } else if photo.isMotionPhotoAsset {
+                    HStack(spacing: 3) {
+                        Image(systemName: "sparkles.tv")
+                            .font(.system(size: 8.5, weight: .bold))
+                        Text("MOTION")
+                            .font(.system(size: 8.5, weight: .heavy))
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(Color(red: 0.08, green: 0.06, blue: 0.05).opacity(0.72), in: Capsule())
+                    .padding(6)
                 }
             }
             .overlay(alignment: .bottomTrailing) {
@@ -3321,6 +3364,30 @@ private struct ServerPhotoDetailView: View {
                                             .background(PhotoHubPalette.orange.opacity(0.18), in: Capsule())
                                     }
 
+                                    if currentPhoto.isLivePhotoAsset {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "livephoto")
+                                                .font(.caption2)
+                                            Text("LIVE")
+                                                .font(.caption2.weight(.heavy))
+                                        }
+                                        .foregroundColor(PhotoHubPalette.orange)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 4)
+                                        .background(PhotoHubPalette.orange.opacity(0.18), in: Capsule())
+                                    } else if currentPhoto.isMotionPhotoAsset {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "sparkles.tv")
+                                                .font(.caption2)
+                                            Text("MOTION")
+                                                .font(.caption2.weight(.heavy))
+                                        }
+                                        .foregroundColor(PhotoHubPalette.orange)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 4)
+                                        .background(PhotoHubPalette.orange.opacity(0.18), in: Capsule())
+                                    }
+
                                     if currentPhoto.isFavorited {
                                         Text("♥ Favorite")
                                             .font(.caption2.weight(.bold))
@@ -3418,6 +3485,38 @@ private struct ServerPhotoDetailView: View {
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 8)
                                     .background(PhotoHubPalette.mint.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                }
+
+                                if currentPhoto.isLivePhotoAsset {
+                                    Button {
+                                        Task { await restoreFullLivePhotoToPhotos() }
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: "livephoto")
+                                            Text("Restore Full Live Original")
+                                        }
+                                        .font(.caption.weight(.bold))
+                                        .foregroundColor(PhotoHubPalette.orange)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 10)
+                                        .background(PhotoHubPalette.orange.opacity(0.14), in: Capsule())
+                                        .overlay(Capsule().stroke(PhotoHubPalette.orange.opacity(0.38), lineWidth: 1))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(isBusy)
+                                } else if currentPhoto.isMotionPhotoAsset {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "info.circle")
+                                            .font(.caption)
+                                            .foregroundColor(PhotoHubPalette.orange)
+                                        Text("Android Motion Photo — native motion playback is Android-only; Restore saves the original still on iOS.")
+                                            .font(.caption2)
+                                            .foregroundColor(lightboxMuted)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 8)
+                                    .background(PhotoHubPalette.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 }
 
                                 if needsProxyAction {
@@ -3962,6 +4061,120 @@ private struct ServerPhotoDetailView: View {
             saveMessage = "Saved compressed proxy (\(sizeStr)) to Photos."
         } catch {
             saveMessage = "Failed: \(error.localizedDescription)"
+        }
+    }
+
+    private func restoreFullLivePhotoToPhotos() async {
+        guard let pairedVideoHash = currentPhoto.pairedVideoHash, !pairedVideoHash.isEmpty else {
+            await restoreFullMasterToPhotos()
+            return
+        }
+        isBusy = true
+        busyLabel = "Downloading full Live Photo still..."
+        saveMessage = nil
+        defer {
+            isBusy = false
+            busyLabel = ""
+        }
+
+        let authorized = await PhotoLibraryService.requestWriteAuthorizationAsync()
+        guard authorized else {
+            saveMessage = "Photos permission is required to restore Live Photos."
+            return
+        }
+
+        var photoURL: URL?
+        var videoURL: URL?
+        defer {
+            if let p = photoURL { cleanupTempShareURL(p) }
+            if let v = videoURL { cleanupTempShareURL(v) }
+        }
+
+        do {
+            let client = PhotoHubAPIClient(settings: settings)
+            let downloadedPhoto = try await client.downloadMasterToTempFile(
+                hash: currentPhoto.hash,
+                preferredFilename: currentPhoto.originalName,
+                expectedSizeBytes: currentPhoto.size,
+                isVideo: false
+            )
+            photoURL = downloadedPhoto
+
+            busyLabel = "Downloading Live Photo motion clip..."
+            let baseName = (currentPhoto.originalName as NSString).deletingPathExtension
+            let videoName = "\(baseName.isEmpty ? "LIVE" : baseName).MOV"
+            let downloadedVideo = try await client.downloadMasterToTempFile(
+                hash: pairedVideoHash,
+                preferredFilename: videoName,
+                expectedSizeBytes: nil,
+                isVideo: true
+            )
+            videoURL = downloadedVideo
+
+            busyLabel = "Saving Live Photo to Apple Photos..."
+            await MainActor.run { BackgroundBackupManager.shared.beginRestorePause() }
+            let newId: String
+            do {
+                newId = try await PhotoLibraryService.saveRestoredLivePhotoToPhotosAsync(
+                    photoURL: downloadedPhoto,
+                    photoFilename: currentPhoto.originalName,
+                    pairedVideoURL: downloadedVideo,
+                    videoFilename: videoName,
+                    creationDate: currentPhoto.parsedCreationDate,
+                    gpsLat: currentPhoto.gpsLat,
+                    gpsLng: currentPhoto.gpsLng,
+                    masterHash: currentPhoto.hash,
+                    pairedVideoHash: pairedVideoHash
+                )
+                await MainActor.run { BackgroundBackupManager.shared.endRestorePause() }
+            } catch {
+                await MainActor.run { BackgroundBackupManager.shared.endRestorePause() }
+                throw error
+            }
+            if !newId.isEmpty {
+                LocalProxyTracker.shared.markRestoredOriginal(
+                    assetId: newId,
+                    masterHash: currentPhoto.hash,
+                    pairedVideoHash: pairedVideoHash
+                )
+            }
+            _ = try? await client.setOriginalProtected(masterHash: currentPhoto.hash, protected: true)
+            let updated = ServerPhoto(
+                hash: currentPhoto.hash,
+                originalName: currentPhoto.originalName,
+                size: currentPhoto.size,
+                photoDate: currentPhoto.photoDate,
+                takenAt: currentPhoto.takenAt,
+                uploadedAt: currentPhoto.uploadedAt,
+                savedPath: currentPhoto.savedPath,
+                hasProxy: currentPhoto.hasProxy,
+                hasPreview: currentPhoto.hasPreview,
+                proxyHash: currentPhoto.proxyHash,
+                proxySize: currentPhoto.proxySize,
+                hasVideoProxy: currentPhoto.hasVideoProxy,
+                videoProxySize: currentPhoto.videoProxySize,
+                keepOriginalOnDevice: true,
+                isFavorite: currentPhoto.isFavorite,
+                deletedAt: currentPhoto.deletedAt,
+                daysRemaining: currentPhoto.daysRemaining,
+                cameraModel: currentPhoto.cameraModel,
+                gpsLat: currentPhoto.gpsLat,
+                gpsLng: currentPhoto.gpsLng,
+                locationLabel: currentPhoto.locationLabel,
+                albumIds: currentPhoto.albumIds,
+                hasOriginal: currentPhoto.hasOriginal,
+                isProxiedOnDevice: false,
+                createdAt: currentPhoto.createdAt,
+                hasDeviceProxy: currentPhoto.hasDeviceProxy,
+                deviceProxySize: currentPhoto.deviceProxySize,
+                deviceProxyMime: currentPhoto.deviceProxyMime,
+                isLivePhoto: currentPhoto.isLivePhoto,
+                pairedVideoHash: currentPhoto.pairedVideoHash
+            )
+            onPhotoUpdated(updated)
+            saveMessage = "Restored full Live Photo to Apple Photos."
+        } catch {
+            saveMessage = "Live Photo restore failed: \(error.localizedDescription)"
         }
     }
 
@@ -4587,6 +4800,450 @@ private struct SmartCleanupSheetView: View {
             onTrashCompleted(hashes.count)
         } catch {
             errorText = error.localizedDescription
+        }
+    }
+}
+
+// MARK: - Wipe Recovery ("Restore Missing as Proxies")
+
+private struct RestoreMissingProxiesSheetView: View {
+    @ObservedObject var settings: AppSettings
+    let onFinished: (Int) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var isScanning: Bool = true
+    @State private var scanError: String?
+    @State private var allMissingItems: [ServerPhoto] = []
+    @State private var alreadyOnPhoneCount: Int = 0
+    @State private var includeVideos: Bool = true
+
+    @State private var isRestoring: Bool = false
+    @State private var isPausedOffline: Bool = false
+    @State private var statusPhase: String = ""
+    @State private var processedCount: Int = 0
+    @State private var restoredCount: Int = 0
+    @State private var skippedPendingCount: Int = 0
+    @State private var failedCount: Int = 0
+    @State private var completedHashes: Set<String> = []
+    @State private var isDone: Bool = false
+    @State private var restoreTask: Task<Void, Never>?
+
+    private var targetItems: [ServerPhoto] {
+        allMissingItems.filter { item in
+            if !includeVideos && item.isVideo { return false }
+            return !completedHashes.contains(item.hash.lowercased())
+        }
+    }
+
+    private var totalPlannedCount: Int {
+        allMissingItems.filter { includeVideos || !$0.isVideo }.count
+    }
+
+    private var estimatedDownloadBytes: Int64 {
+        targetItems.reduce(Int64(0)) { acc, item in
+            if let dps = item.deviceProxySize, dps > 0 { return acc + dps }
+            if item.isVideo, let vps = item.videoProxySize, vps > 0 { return acc + vps }
+            if let ps = item.proxySize, ps > 0 { return acc + ps }
+            return acc + (item.isVideo ? 8_000_000 : 350_000)
+        }
+    }
+
+    private var liveOrMotionMissingCount: Int {
+        targetItems.filter { $0.isLivePhotoAsset || $0.isMotionPhotoAsset }.count
+    }
+
+    var body: some View {
+        AdaptiveNavigationStack {
+            ZStack {
+                PhotoHubPalette.canvas.ignoresSafeArea()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        if isScanning {
+                            VStack(spacing: 12) {
+                                ProgressView().tint(PhotoHubPalette.orange)
+                                Text("Checking which Cloud photos are missing from Apple Photos…")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(PhotoHubPalette.ink)
+                                    .multilineTextAlignment(.center)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 40)
+                        } else if let err = scanError {
+                            VStack(spacing: 12) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.title2)
+                                    .foregroundColor(PhotoHubPalette.rose)
+                                Text(err)
+                                    .font(.subheadline)
+                                    .foregroundColor(PhotoHubPalette.ink)
+                                    .multilineTextAlignment(.center)
+                                Button("Retry Scan") {
+                                    Task { await runPreflightScan() }
+                                }
+                                .buttonStyle(PhotoHubSoftButtonStyle())
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 24)
+                        } else if isRestoring || isPausedOffline || isDone {
+                            restoreProgressCard
+                        } else {
+                            preflightSummaryCard
+                        }
+                    }
+                    .padding(16)
+                }
+            }
+            .navigationTitle("Restore Missing as Proxies")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(isRestoring ? "Cancel" : "Close") {
+                        restoreTask?.cancel()
+                        UIApplication.shared.isIdleTimerDisabled = false
+                        onFinished(restoredCount)
+                        dismiss()
+                    }
+                }
+            }
+            .task {
+                await runPreflightScan()
+            }
+            .onDisappear {
+                restoreTask?.cancel()
+                UIApplication.shared.isIdleTimerDisabled = false
+            }
+        }
+    }
+
+    private var preflightSummaryCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "icloud.and.arrow.down.fill")
+                    .font(.title2)
+                    .foregroundColor(PhotoHubPalette.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(targetItems.isEmpty ? "All Cloud Items Present" : "\(targetItems.count) Missing Item(s)")
+                        .font(.headline.weight(.bold))
+                        .foregroundColor(PhotoHubPalette.ink)
+                    Text("\(alreadyOnPhoneCount) already on this iPhone")
+                        .font(.caption)
+                        .foregroundColor(PhotoHubPalette.muted)
+                }
+                Spacer()
+            }
+
+            if !targetItems.isEmpty {
+                let estStr = ByteCountFormatter.string(fromByteCount: estimatedDownloadBytes, countStyle: .file)
+                HStack {
+                    Text("Estimated download")
+                        .font(.subheadline)
+                        .foregroundColor(PhotoHubPalette.muted)
+                    Spacer()
+                    Text("~\(estStr)")
+                        .font(.subheadline.weight(.bold).monospacedDigit())
+                        .foregroundColor(PhotoHubPalette.ink)
+                }
+
+                Toggle("Include Videos", isOn: $includeVideos)
+                    .tint(PhotoHubPalette.orange)
+                    .font(.subheadline.weight(.semibold))
+
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "livephoto")
+                        .foregroundColor(PhotoHubPalette.orange)
+                        .padding(.top, 2)
+                    Text(
+                        liveOrMotionMissingCount > 0
+                            ? "\(liveOrMotionMissingCount) Live/Motion Photo(s) will restore as static proxies to save space. Full motion originals remain safe on your Home Server."
+                            : "Restored items keep their original dates & GPS and are tagged as proxies so photoHub never re-uploads them. Live/Motion Photos restore as static proxies with full originals safe on your Home Server."
+                    )
+                    .font(.caption)
+                    .foregroundColor(PhotoHubPalette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(10)
+                .background(PhotoHubPalette.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                Button {
+                    startRestoreLoop()
+                } label: {
+                    Text("Restore \(targetItems.count) Missing Proxy(s)")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(PhotoHubPrimaryButtonStyle())
+            } else {
+                Text("Every backed-up Cloud photo is already present in Apple Photos.")
+                    .font(.subheadline)
+                    .foregroundColor(PhotoHubPalette.muted)
+            }
+        }
+        .padding(16)
+        .background(PhotoHubPalette.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(PhotoHubPalette.cardBorder, lineWidth: 1))
+    }
+
+    private var restoreProgressCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text(
+                    isPausedOffline
+                        ? "Paused — Home Storage Offline"
+                        : (isDone ? "Restore Complete" : "Restoring Proxies…")
+                )
+                .font(.headline.weight(.bold))
+                .foregroundColor(isPausedOffline ? PhotoHubPalette.rose : PhotoHubPalette.ink)
+                Spacer()
+                Text("\(processedCount) / \(max(1, totalPlannedCount))")
+                    .font(.subheadline.weight(.bold).monospacedDigit())
+                    .foregroundColor(PhotoHubPalette.orange)
+            }
+
+            ProgressView(value: Double(processedCount), total: Double(max(1, totalPlannedCount)))
+                .tint(isPausedOffline ? PhotoHubPalette.rose : PhotoHubPalette.orange)
+
+            if !statusPhase.isEmpty {
+                Text(statusPhase)
+                    .font(.caption)
+                    .foregroundColor(PhotoHubPalette.muted)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                summaryRow("Restored", count: restoredCount, color: PhotoHubPalette.mint)
+                summaryRow("Already on Phone", count: alreadyOnPhoneCount, color: PhotoHubPalette.muted)
+                summaryRow("Pending Proxy / Skipped", count: skippedPendingCount, color: PhotoHubPalette.warmAmber)
+                summaryRow("Failed", count: failedCount, color: PhotoHubPalette.rose)
+            }
+            .padding(12)
+            .background(PhotoHubPalette.canvas, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+            if isRestoring {
+                Button("Cancel Restore") {
+                    restoreTask?.cancel()
+                    isRestoring = false
+                    statusPhase = "Cancelled by user."
+                    UIApplication.shared.isIdleTimerDisabled = false
+                }
+                .buttonStyle(PhotoHubSoftButtonStyle())
+                .frame(maxWidth: .infinity)
+            } else if isPausedOffline && !targetItems.isEmpty {
+                Button("Resume Restore (\(targetItems.count) remaining)") {
+                    startRestoreLoop()
+                }
+                .buttonStyle(PhotoHubPrimaryButtonStyle())
+                .frame(maxWidth: .infinity)
+            } else {
+                Button("Done") {
+                    onFinished(restoredCount)
+                    dismiss()
+                }
+                .buttonStyle(PhotoHubPrimaryButtonStyle())
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .padding(16)
+        .background(PhotoHubPalette.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(PhotoHubPalette.cardBorder, lineWidth: 1))
+    }
+
+    private func summaryRow(_ label: String, count: Int, color: Color) -> some View {
+        HStack {
+            Text(label)
+                .font(.caption.weight(.semibold))
+                .foregroundColor(PhotoHubPalette.ink)
+            Spacer()
+            Text("\(count)")
+                .font(.caption.weight(.bold).monospacedDigit())
+                .foregroundColor(color)
+        }
+    }
+
+    @MainActor
+    private func runPreflightScan() async {
+        isScanning = true
+        scanError = nil
+        defer { isScanning = false }
+
+        let authorized = await PhotoLibraryService.requestWriteAuthorizationAsync()
+        guard authorized else {
+            scanError = "Photos read/write permission is required to check and restore missing items."
+            return
+        }
+
+        do {
+            let client = PhotoHubAPIClient(settings: settings)
+            let serverPhotos = try await client.fetchAllServerPhotos(sync: true, bypassETag: true)
+            let activeServer = serverPhotos.filter { !$0.isTrashed }
+
+            let trackedByMaster = LocalProxyTracker.shared.allTrackedLocalAssetIdsByMaster()
+            let allTrackedIds = trackedByMaster.values.flatMap { $0 }
+            let existingLiveIds = await Task.detached(priority: .userInitiated) {
+                PhotoLibraryService.existingAssetIdentifiers(in: allTrackedIds)
+            }.value
+
+            var missing: [ServerPhoto] = []
+            var presentCount = 0
+            for photo in activeServer {
+                let norm = photo.hash.lowercased()
+                let ids = trackedByMaster[norm] ?? []
+                if ids.contains(where: { existingLiveIds.contains($0) }) {
+                    presentCount += 1
+                } else {
+                    missing.append(photo)
+                }
+            }
+            allMissingItems = AsyncBatchHelpers.sortServerPhotosOldestFirst(missing)
+            alreadyOnPhoneCount = presentCount
+        } catch {
+            scanError = error.localizedDescription
+        }
+    }
+
+    private func startRestoreLoop() {
+        let queue = targetItems
+        guard !queue.isEmpty else {
+            isDone = true
+            return
+        }
+        isRestoring = true
+        isPausedOffline = false
+        isDone = false
+        UIApplication.shared.isIdleTimerDisabled = true
+
+        restoreTask?.cancel()
+        restoreTask = Task {
+            await MainActor.run { BackgroundBackupManager.shared.beginRestorePause() }
+            defer {
+                Task { @MainActor in
+                    BackgroundBackupManager.shared.endRestorePause()
+                    UIApplication.shared.isIdleTimerDisabled = false
+                    isRestoring = false
+                }
+            }
+
+            let client = PhotoHubAPIClient(settings: settings)
+            for item in queue {
+                if Task.isCancelled { break }
+                let normHash = item.hash.lowercased()
+                await MainActor.run {
+                    statusPhase = "Downloading proxy: \(item.originalName)"
+                }
+
+                var tempFileURL: URL?
+                defer {
+                    if let tmp = tempFileURL {
+                        try? FileManager.default.removeItem(at: tmp)
+                    }
+                }
+
+                do {
+                    var downloadedURL: URL?
+                    for attempt in 0..<6 {
+                        if Task.isCancelled { break }
+                        let result = try await client.downloadDeviceProxy(hash: item.hash, generate: true)
+                        switch result {
+                        case .downloaded(let fileURL, _):
+                            downloadedURL = fileURL
+                        case .generating(let retrySec):
+                            await MainActor.run {
+                                statusPhase = "Generating server proxy for \(item.originalName) (retry \(attempt + 1)/6)…"
+                            }
+                            let backoffNs = UInt64(max(1, min(10, retrySec + attempt))) * 1_000_000_000
+                            try? await Task.sleep(nanoseconds: backoffNs)
+                        }
+                        if downloadedURL != nil { break }
+                    }
+
+                    if Task.isCancelled { break }
+                    guard let fileURL = downloadedURL else {
+                        await MainActor.run {
+                            skippedPendingCount += 1
+                            processedCount += 1
+                            completedHashes.insert(normHash)
+                        }
+                        continue
+                    }
+                    tempFileURL = fileURL
+
+                    let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
+                    let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+                    guard fileSize > 0, PhotoLibraryService.isValidMediaFileHeader(url: fileURL, isVideo: item.isVideo) else {
+                        await MainActor.run {
+                            failedCount += 1
+                            processedCount += 1
+                        }
+                        continue
+                    }
+
+                    let proxySha = (try? ProxyGenerator.computeFileSHA256(url: fileURL)) ?? ""
+                    await MainActor.run {
+                        statusPhase = "Saving to Apple Photos: \(item.originalName)"
+                    }
+
+                    let prefixTag = ProxyGenerator.proxyPrefixTag(forMasterHash: item.hash)
+                    let baseName = (item.originalName as NSString).deletingPathExtension
+                    let safeBase = baseName.isEmpty ? "MEDIA" : baseName
+                    let ext = fileURL.pathExtension.isEmpty ? (item.isVideo ? "mp4" : "jpg") : fileURL.pathExtension
+                    let proxyFilename = prefixTag.isEmpty
+                        ? "\(safeBase).\(ext)"
+                        : "\(ProxyGenerator.proxyFilenamePrefix)\(prefixTag)_\(safeBase).\(ext)"
+
+                    let newAssetId = try await PhotoLibraryService.saveRestoredDeviceProxyToPhotosAsync(
+                        isVideo: item.isVideo,
+                        originalFilename: proxyFilename,
+                        creationDate: item.parsedCreationDate,
+                        gpsLat: item.gpsLat,
+                        gpsLng: item.gpsLng,
+                        fileURL: fileURL,
+                        masterHash: item.hash,
+                        proxySha256: proxySha,
+                        masterSizeBytes: item.size,
+                        localProxySizeBytes: fileSize,
+                        originalNameForTracker: item.originalName
+                    )
+
+                    if !newAssetId.isEmpty {
+                        LocalProxyTracker.shared.markAsProxy(
+                            assetId: newAssetId,
+                            proxySha256: proxySha,
+                            masterHash: item.hash,
+                            originalName: item.originalName,
+                            masterSizeBytes: item.size,
+                            localProxySizeBytes: fileSize
+                        )
+                    }
+
+                    await MainActor.run {
+                        restoredCount += 1
+                        processedCount += 1
+                        completedHashes.insert(normHash)
+                    }
+                } catch let apiErr as APIClientError {
+                    if case .homeNodeOffline(let msg) = apiErr {
+                        await MainActor.run {
+                            isPausedOffline = true
+                            statusPhase = msg.isEmpty ? "Home Storage Node is offline. Progress saved — tap Resume when back online." : msg
+                        }
+                        return
+                    }
+                    await MainActor.run {
+                        failedCount += 1
+                        processedCount += 1
+                    }
+                } catch {
+                    await MainActor.run {
+                        failedCount += 1
+                        processedCount += 1
+                    }
+                }
+            }
+
+            await MainActor.run {
+                if !isPausedOffline {
+                    isDone = true
+                    statusPhase = "Finished restoring missing proxies."
+                }
+            }
         }
     }
 }

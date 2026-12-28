@@ -1148,7 +1148,7 @@ class HashIndex {
   }
 
   getCategoryCounts() {
-    const unique = this._getUniqueMasterRecords({ includeTrashed: true });
+    const unique = this._getUniqueMasterRecords({ includeTrashed: true, includePairedVideos: false });
     let totalActive = 0;
     let protectedCount = 0;
     let favoriteCount = 0;
@@ -1199,6 +1199,7 @@ class HashIndex {
 
   /**
    * Soft-deletes photos into the 30-day Trash bin by setting `deletedAt` across canonical & alias keys.
+   * Cascades automatically to paired Live Photo companion videos (`pairedVideoHash`).
    */
   async moveToTrash(rawHashes) {
     const nowIso = new Date().toISOString();
@@ -1207,12 +1208,13 @@ class HashIndex {
     const seenCanonical = new Set();
     let changed = false;
 
-    for (const raw of rawHashes || []) {
-      const norm = String(raw || '').trim().toLowerCase();
+    const queue = Array.from(rawHashes || []);
+    for (let i = 0; i < queue.length; i += 1) {
+      const norm = String(queue[i] || '').trim().toLowerCase();
       if (!norm) continue;
       const found = this.findMasterRecordKeys(norm);
       if (!found || !found.record || found.record.deletedAt) {
-        missing.push(norm);
+        if (i < (rawHashes || []).length) missing.push(norm);
         continue;
       }
       if (seenCanonical.has(found.canonicalHash)) continue;
@@ -1226,6 +1228,12 @@ class HashIndex {
         }
       }
       trashed.push(found.canonicalHash);
+
+      // Cascade Live Photo companion video (or primary photo)
+      const pairedHash = found.record.pairedVideoHash || found.record.primaryPhotoHash;
+      if (pairedHash && !seenCanonical.has(String(pairedHash).toLowerCase())) {
+        queue.push(pairedHash);
+      }
     }
 
     if (changed) {
@@ -1237,6 +1245,7 @@ class HashIndex {
 
   /**
    * Restores soft-deleted photos from Trash back into the active gallery.
+   * Cascades automatically to paired Live Photo companion videos (`pairedVideoHash`).
    */
   async restoreFromTrash(rawHashes) {
     const restored = [];
@@ -1244,12 +1253,13 @@ class HashIndex {
     const seenCanonical = new Set();
     let changed = false;
 
-    for (const raw of rawHashes || []) {
-      const norm = String(raw || '').trim().toLowerCase();
+    const queue = Array.from(rawHashes || []);
+    for (let i = 0; i < queue.length; i += 1) {
+      const norm = String(queue[i] || '').trim().toLowerCase();
       if (!norm) continue;
       const found = this.findMasterRecordKeys(norm);
       if (!found || !found.record || !found.record.deletedAt) {
-        missing.push(norm);
+        if (i < (rawHashes || []).length) missing.push(norm);
         continue;
       }
       if (seenCanonical.has(found.canonicalHash)) continue;
@@ -1263,6 +1273,12 @@ class HashIndex {
         }
       }
       restored.push(found.canonicalHash);
+
+      // Cascade Live Photo companion video (or primary photo)
+      const pairedHash = found.record.pairedVideoHash || found.record.primaryPhotoHash;
+      if (pairedHash && !seenCanonical.has(String(pairedHash).toLowerCase())) {
+        queue.push(pairedHash);
+      }
     }
 
     if (changed) {
@@ -1304,15 +1320,118 @@ class HashIndex {
     return items;
   }
 
+  /**
+   * Cross-links a primary Live Photo still and its paired `.mov` video sharing `liveGroupId`
+   * regardless of which part arrived first.
+   */
+  _linkLivePhotoPairInMemory(canonicalHash) {
+    const entry = this.records.get(canonicalHash);
+    if (!entry || !entry.liveGroupId) return false;
+    const groupId = String(entry.liveGroupId).trim();
+    if (!groupId) return false;
+    const role = entry.assetRole === 'paired_video' ? 'paired_video' : 'primary';
+    const wantRole = role === 'primary' ? 'paired_video' : 'primary';
+
+    for (const [otherKey, other] of this.records.entries()) {
+      if (!other || otherKey === canonicalHash) continue;
+      const otherCanonical = (other.diskHash || other.hash || otherKey).toLowerCase();
+      if (otherCanonical === canonicalHash) continue;
+      if (String(other.liveGroupId || '').trim() !== groupId) continue;
+      const otherRole = other.assetRole === 'paired_video' ? 'paired_video' : 'primary';
+      if (otherRole !== wantRole) continue;
+
+      const primaryKey = role === 'primary' ? canonicalHash : otherCanonical;
+      const videoKey = role === 'paired_video' ? canonicalHash : otherCanonical;
+      const primaryFound = this.findMasterRecordKeys(primaryKey);
+      const videoFound = this.findMasterRecordKeys(videoKey);
+      if (primaryFound) {
+        for (const k of primaryFound.keys) {
+          const rec = this.records.get(k);
+          if (rec) {
+            rec.isLivePhoto = true;
+            rec.pairedVideoHash = videoKey;
+            rec.assetRole = 'primary';
+          }
+        }
+      }
+      if (videoFound) {
+        for (const k of videoFound.keys) {
+          const rec = this.records.get(k);
+          if (rec) {
+            rec.isLivePhoto = true;
+            rec.primaryPhotoHash = primaryKey;
+            rec.assetRole = 'paired_video';
+          }
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+
+  async setDeviceProxy(
+    rawHash,
+    { deviceProxyPath, deviceProxySize, deviceProxyMime, deviceProxyBackend } = {}
+  ) {
+    const found = this.findMasterRecordKeys(rawHash);
+    if (!found || !found.record) return null;
+    const updatedAt = new Date().toISOString();
+    for (const k of found.keys) {
+      const entry = this.records.get(k);
+      if (!entry) continue;
+      entry.deviceProxyPath = deviceProxyPath || null;
+      entry.deviceProxySize = Number.isFinite(Number(deviceProxySize)) ? Number(deviceProxySize) : null;
+      entry.deviceProxyMime = deviceProxyMime || null;
+      entry.deviceProxyBackend = deviceProxyBackend || null;
+      entry.deviceProxyUpdatedAt = updatedAt;
+    }
+    this._markDirty();
+    await this.persist();
+    return this.records.get(found.canonicalHash) || found.record;
+  }
+
   async set(hash, record) {
     const normalized = hash.trim().toLowerCase();
-    this.records.set(normalized, {
+    const existing = this.records.get(normalized);
+    const merged = {
+      ...(existing && existing.deviceProxyPath
+        ? {
+            deviceProxyPath: existing.deviceProxyPath,
+            deviceProxySize: existing.deviceProxySize ?? null,
+            deviceProxyMime: existing.deviceProxyMime ?? null,
+            deviceProxyBackend: existing.deviceProxyBackend ?? null,
+            deviceProxyUpdatedAt: existing.deviceProxyUpdatedAt ?? null,
+          }
+        : {}),
+      ...(existing && existing.liveGroupId
+        ? {
+            liveGroupId: existing.liveGroupId,
+            assetRole: existing.assetRole || 'primary',
+            isLivePhoto: Boolean(existing.isLivePhoto),
+            pairedVideoHash: existing.pairedVideoHash || null,
+            primaryPhotoHash: existing.primaryPhotoHash || null,
+          }
+        : {}),
+      ...(existing && existing.isMotionPhoto
+        ? {
+            isMotionPhoto: true,
+            motionPhotoFormat: existing.motionPhotoFormat || null,
+          }
+        : {}),
       ...record,
       deletedAt: null,
       // Keep the real on-disk hash so alias keys (e.g. pre-transcode HEIC hash) still verify
       diskHash: record.diskHash || record.hash || normalized,
       hash: normalized,
-    });
+    };
+    if (merged.liveGroupId) {
+      merged.liveGroupId = String(merged.liveGroupId).trim();
+      merged.assetRole = merged.assetRole === 'paired_video' ? 'paired_video' : 'primary';
+    }
+    this.records.set(normalized, merged);
+    if (merged.liveGroupId) {
+      this._linkLivePhotoPairInMemory(normalized);
+    }
     this._markDirty();
     await this.persist();
     return this.records.get(normalized);
@@ -1373,12 +1492,22 @@ class HashIndex {
         entry.storageBackend ||
         (entry.storageType === 'home_node' ? 'home_node' : entry.storageType === 's3' ? 's3' : 'local'),
       ...(entry.nodePath ? { nodePath: entry.nodePath } : {}),
-      hasProxy: Boolean(entry.proxyHash || entry.proxyRelativePath),
+      hasProxy: Boolean(entry.proxyHash || entry.proxyRelativePath || entry.deviceProxyPath),
       hasPreview: Boolean(entry.proxyRelativePath),
       proxyHash: entry.proxyHash || null,
       proxySize: entry.proxySize || null,
       hasVideoProxy: Boolean(entry.videoProxyRelativePath),
       videoProxySize: entry.videoProxySize || null,
+      hasDeviceProxy: Boolean(entry.deviceProxyPath),
+      deviceProxySize:
+        typeof entry.deviceProxySize === 'number' && Number.isFinite(entry.deviceProxySize)
+          ? entry.deviceProxySize
+          : null,
+      deviceProxyMime: entry.deviceProxyMime || null,
+      isLivePhoto: Boolean(entry.isLivePhoto && entry.pairedVideoHash),
+      pairedVideoHash: entry.pairedVideoHash || null,
+      isMotionPhoto: Boolean(entry.isMotionPhoto),
+      motionPhotoFormat: entry.motionPhotoFormat || null,
       keepOriginalOnDevice: Boolean(entry.keepOriginalOnDevice),
       hasOriginal: true,
       isProxiedOnDevice: !Boolean(entry.keepOriginalOnDevice),
@@ -1395,11 +1524,12 @@ class HashIndex {
     };
   }
 
-  _getUniqueMasterRecords({ includeTrashed = false, onlyTrashed = false } = {}) {
+  _getUniqueMasterRecords({ includeTrashed = false, onlyTrashed = false, includePairedVideos = false } = {}) {
     const seenPaths = new Set();
     const list = [];
     for (const [key, entry] of this.records.entries()) {
       if (!entry || !entry.relativePath) continue;
+      if (!includePairedVideos && entry.assetRole === 'paired_video') continue;
       const isTrashed = Boolean(entry.deletedAt);
       if (onlyTrashed && !isTrashed) continue;
       if (!includeTrashed && !onlyTrashed && isTrashed) continue;
@@ -1426,7 +1556,7 @@ class HashIndex {
     let proxiedOriginalsBytes = 0;
     let proxiedBytes = 0;
     let estimatedSpaceSavedBytes = 0;
-    const unique = this._getUniqueMasterRecords({ includeTrashed: true });
+    const unique = this._getUniqueMasterRecords({ includeTrashed: true, includePairedVideos: true });
     for (const { entry } of unique) {
       const m = Number(entry.size) || 0;
       const p = (Number(entry.proxySize) || 0) + (Number(entry.videoProxySize) || 0);
