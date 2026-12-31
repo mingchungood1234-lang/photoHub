@@ -613,7 +613,125 @@ function getConfig(overrides = {}) {
         ) *
         1024 *
         1024,
+      maxSockets: Math.max(
+        4,
+        Math.floor(Number(overrides.s3MaxSockets ?? process.env.S3_MAX_SOCKETS ?? 128) || 128)
+      ),
+      checksumMode: (() => {
+        const raw = String(
+          overrides.s3ChecksumMode ?? process.env.S3_CHECKSUM_MODE ?? 'WHEN_REQUIRED'
+        )
+          .trim()
+          .toUpperCase();
+        return raw === 'WHEN_SUPPORTED' ? 'WHEN_SUPPORTED' : 'WHEN_REQUIRED';
+      })(),
     },
+    // Plain SSD Staging Write-Back Buffer + LRU Read Cache in front of S3 / Garage S3
+    ssdBuffer: (() => {
+      const enabled =
+        String(overrides.s3SsdBufferEnabled ?? process.env.S3_SSD_BUFFER_ENABLED ?? 'false')
+          .trim()
+          .toLowerCase() === 'true';
+      const rawStagingDir = overrides.vpsStagingDir ?? process.env.VPS_STAGING_DIR ?? '';
+      const rawCacheDir = overrides.vpsCacheDir ?? process.env.VPS_CACHE_DIR ?? '';
+      const stagingDir = rawStagingDir
+        ? resolvePath(rootDir, rawStagingDir)
+        : path.join(dataDir, 'staging');
+      const cacheDir = rawCacheDir
+        ? resolvePath(rootDir, rawCacheDir)
+        : path.join(dataDir, 'cache');
+
+      const GIB = 1024 * 1024 * 1024;
+      const MIB = 1024 * 1024;
+      const stagingMaxBytes =
+        overrides.vpsStagingMaxBytes !== undefined
+          ? Math.max(1024, Math.floor(Number(overrides.vpsStagingMaxBytes) || 0))
+          : Math.max(
+              1024,
+              Math.round((Number(overrides.vpsStagingMaxGb ?? process.env.VPS_STAGING_MAX_GB ?? 20) || 20) * GIB)
+            );
+      const cacheMaxBytes =
+        overrides.vpsCacheMaxBytes !== undefined
+          ? Math.max(0, Math.floor(Number(overrides.vpsCacheMaxBytes) || 0))
+          : Math.max(
+              0,
+              Math.round((Number(overrides.vpsCacheMaxGb ?? process.env.VPS_CACHE_MAX_GB ?? 30) || 30) * GIB)
+            );
+      const minFreeBytes =
+        overrides.vpsMinFreeBytes !== undefined
+          ? Math.max(0, Math.floor(Number(overrides.vpsMinFreeBytes) || 0))
+          : Math.max(
+              0,
+              Math.round((Number(overrides.vpsMinFreeGb ?? process.env.VPS_MIN_FREE_GB ?? 10) || 10) * GIB)
+            );
+      const cachePinDeviceProxies =
+        String(overrides.cachePinDeviceProxies ?? process.env.CACHE_PIN_DEVICE_PROXIES ?? 'true')
+          .trim()
+          .toLowerCase() !== 'false';
+      const drainConcurrency = Math.max(
+        1,
+        Math.floor(Number(overrides.stagingDrainConcurrency ?? process.env.STAGING_DRAIN_CONCURRENCY ?? 2) || 2)
+      );
+      const drainLargeThresholdBytes =
+        overrides.stagingDrainLargeThresholdBytes !== undefined
+          ? Math.max(1024, Math.floor(Number(overrides.stagingDrainLargeThresholdBytes) || 0))
+          : Math.max(
+              1,
+              Number(overrides.stagingDrainLargeThresholdMb ?? process.env.STAGING_DRAIN_LARGE_THRESHOLD_MB ?? 50) || 50
+            ) * MIB;
+      const drainLargeConcurrency = Math.max(
+        1,
+        Math.floor(
+          Number(overrides.stagingDrainLargeConcurrency ?? process.env.STAGING_DRAIN_LARGE_CONCURRENCY ?? 1) || 1
+        )
+      );
+      const drainPollMs = Math.max(
+        50,
+        Math.floor(Number(overrides.stagingDrainPollMs ?? process.env.STAGING_DRAIN_POLL_MS ?? 5000) || 5000)
+      );
+      const drainMaxRetries = Math.max(
+        1,
+        Math.floor(Number(overrides.stagingDrainMaxRetries ?? process.env.STAGING_DRAIN_MAX_RETRIES ?? 12) || 12)
+      );
+      const multipartPartSizeBytes =
+        overrides.stagingMultipartPartSizeBytes !== undefined
+          ? Math.max(5 * MIB, Math.floor(Number(overrides.stagingMultipartPartSizeBytes) || 5 * MIB))
+          : Math.max(
+              5,
+              Number(overrides.stagingMultipartPartSizeMb ?? process.env.STAGING_MULTIPART_PART_SIZE_MB ?? 8) || 8
+            ) * MIB;
+      const multipartQueueSize = Math.max(
+        1,
+        Math.min(
+          16,
+          Math.floor(Number(overrides.stagingMultipartQueueSize ?? process.env.STAGING_MULTIPART_QUEUE_SIZE ?? 4) || 4)
+        )
+      );
+
+      return {
+        enabled,
+        stagingDir,
+        cacheDir,
+        stagingMaxBytes,
+        cacheMaxBytes,
+        minFreeBytes,
+        cachePinDeviceProxies,
+        drainConcurrency,
+        drainLargeThresholdBytes,
+        drainLargeConcurrency,
+        drainPollMs,
+        drainMaxRetries,
+        multipartPartSizeBytes,
+        multipartQueueSize,
+        // Test-only hooks (undefined in production)
+        statfsFn: typeof overrides.ssdBufferStatfsFn === 'function' ? overrides.ssdBufferStatfsFn : null,
+        backoffScheduleMs: Array.isArray(overrides.stagingDrainBackoffMs) ? overrides.stagingDrainBackoffMs : null,
+        tmpMaxAgeMs:
+          overrides.ssdBufferTmpMaxAgeMs !== undefined
+            ? Math.max(0, Number(overrides.ssdBufferTmpMaxAgeMs) || 0)
+            : 60 * 60 * 1000,
+      };
+    })(),
     billing: (() => {
       const stripeSecretKey = String(overrides.stripeSecretKey ?? process.env.STRIPE_SECRET_KEY ?? '').trim();
       const rawProvider = String(overrides.billingProvider ?? process.env.BILLING_PROVIDER ?? '')

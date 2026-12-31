@@ -10,7 +10,7 @@
  * and Live/Motion Photo pairing state (`isLivePhoto`, `pairedVideoHash`, `isMotionPhoto`, `isTrashed`).
  */
 
-function formatCheckPayload(lookupResult, reqHash, folderName, { trashedLookup = null } = {}) {
+function formatCheckPayload(lookupResult, reqHash, folderName, { trashedLookup = null, hashIndex = null } = {}) {
   const activeRecord = lookupResult && lookupResult.record;
   const trashedRecord = !activeRecord && trashedLookup && trashedLookup.record ? trashedLookup.record : null;
   const record = activeRecord || trashedRecord;
@@ -29,6 +29,15 @@ function formatCheckPayload(lookupResult, reqHash, folderName, { trashedLookup =
   const liveGroupId = (record && record.liveGroupId) || null;
   const contentIdentifier = (record && record.contentIdentifier) || null;
   const originalName = record ? (record.originalName || null) : null;
+  const storageState = activeRecord ? (activeRecord.storageState || 'synced') : null;
+  const safeToDeleteLocal = Boolean(
+    activeRecord &&
+      isMaster &&
+      !keepOriginalOnDevice &&
+      (hashIndex && typeof hashIndex.computeSafeToDeleteLocal === 'function'
+        ? hashIndex.computeSafeToDeleteLocal(activeRecord)
+        : storageState === 'synced')
+  );
 
   return {
     exists,
@@ -38,8 +47,11 @@ function formatCheckPayload(lookupResult, reqHash, folderName, { trashedLookup =
     proxySize,
     isProtectedOriginal: keepOriginalOnDevice,
     keepOriginalOnDevice,
-    canDelete: isMaster && !keepOriginalOnDevice,
-    canReplaceWithProxy: isMaster && !keepOriginalOnDevice,
+    canDelete: isMaster && !keepOriginalOnDevice && safeToDeleteLocal,
+    canReplaceWithProxy: isMaster && !keepOriginalOnDevice && safeToDeleteLocal,
+    storageState,
+    safeToDeleteLocal,
+    syncedAt: (activeRecord && activeRecord.syncedAt) || null,
     masterHash: (lookupResult && lookupResult.masterHash) || (trashedLookup && trashedLookup.masterHash) || null,
     ...(folderName !== undefined ? { userFolder: folderName } : {}),
     ...(reqHash !== undefined ? { hash: reqHash } : {}),
@@ -80,7 +92,7 @@ function createCheckController() {
       const { lookupResult, trashedLookup } = await lookupWithTrashFallback(hashIndex, normalized);
       return res.json({
         success: true,
-        ...formatCheckPayload(lookupResult, normalized, folderName, { trashedLookup }),
+        ...formatCheckPayload(lookupResult, normalized, folderName, { trashedLookup, hashIndex }),
       });
     } catch (err) {
       return res.status(500).json({
@@ -134,7 +146,7 @@ function createCheckController() {
           if (typeof rawHash !== 'string' || !rawHash.trim()) continue;
           const normalized = rawHash.trim().toLowerCase();
           const { lookupResult, trashedLookup } = await lookupWithTrashFallback(hashIndex, normalized);
-          results[normalized] = formatCheckPayload(lookupResult, undefined, undefined, { trashedLookup });
+          results[normalized] = formatCheckPayload(lookupResult, undefined, undefined, { trashedLookup, hashIndex });
         }
 
         return res.json({

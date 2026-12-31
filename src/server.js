@@ -92,6 +92,9 @@ if (require.main === module) {
         Promise.all(servers.map((s) => new Promise((resolve) => s.close(resolve))))
           .catch(() => {})
           .then(async () => {
+            if (app.locals && typeof app.locals.stopBackgroundWorkers === 'function') {
+              await app.locals.stopBackgroundWorkers(5000).catch(() => {});
+            }
             if (app.locals && app.locals.proxyQueue && typeof app.locals.proxyQueue.waitForIdle === 'function') {
               await app.locals.proxyQueue.waitForIdle(5000).catch(() => {});
             }

@@ -13,11 +13,53 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const fsp = require('fs/promises');
+const http = require('http');
+const https = require('https');
 const path = require('path');
 const { Readable } = require('stream');
 
 const DEFAULT_MULTIPART_THRESHOLD = 64 * 1024 * 1024; // 64 MB
 const DEFAULT_MULTIPART_PART_SIZE = 16 * 1024 * 1024; // 16 MB
+
+// Global reused Keep-Alive agent pool (keyed by maxSockets) for Garage S3 / S3
+let cachedS3HttpAgent = null;
+let cachedS3HttpsAgent = null;
+let cachedS3MaxSockets = 0;
+
+function getS3HttpAgents(maxSockets = 128) {
+  const target = Math.max(4, Math.floor(Number(maxSockets) || 128));
+  if (cachedS3HttpAgent && cachedS3HttpsAgent && cachedS3MaxSockets === target) {
+    return { httpAgent: cachedS3HttpAgent, httpsAgent: cachedS3HttpsAgent };
+  }
+  if (cachedS3HttpAgent) cachedS3HttpAgent.destroy();
+  if (cachedS3HttpsAgent) cachedS3HttpsAgent.destroy();
+  cachedS3MaxSockets = target;
+  cachedS3HttpAgent = new http.Agent({
+    keepAlive: true,
+    keepAliveMsecs: 30_000,
+    maxSockets: target,
+    maxFreeSockets: Math.min(32, target),
+  });
+  cachedS3HttpsAgent = new https.Agent({
+    keepAlive: true,
+    keepAliveMsecs: 30_000,
+    maxSockets: target,
+    maxFreeSockets: Math.min(32, target),
+  });
+  return { httpAgent: cachedS3HttpAgent, httpsAgent: cachedS3HttpsAgent };
+}
+
+function destroyS3HttpAgents() {
+  if (cachedS3HttpAgent) {
+    cachedS3HttpAgent.destroy();
+    cachedS3HttpAgent = null;
+  }
+  if (cachedS3HttpsAgent) {
+    cachedS3HttpsAgent.destroy();
+    cachedS3HttpsAgent = null;
+  }
+  cachedS3MaxSockets = 0;
+}
 
 function sha256Hex(data) {
   return crypto.createHash('sha256').update(data).digest('hex');
@@ -387,6 +429,8 @@ async function uploadFileToS3({
   contentType = 'application/octet-stream',
   multipartThresholdBytes = null,
   partSizeBytes = null,
+  queueSize = 4,
+  metadata = null,
 }) {
   const stat = await fsp.stat(filePath);
   const totalSize = stat.size;
@@ -398,6 +442,17 @@ async function uploadFileToS3({
     Number(partSizeBytes || (s3Config && s3Config.multipartPartSizeBytes)) ||
       DEFAULT_MULTIPART_PART_SIZE
   );
+  const metaHeaders = {};
+  if (metadata && typeof metadata === 'object') {
+    for (const [k, v] of Object.entries(metadata)) {
+      const cleanK = String(k || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+      if (cleanK && v !== undefined && v !== null && String(v).trim() !== '') {
+        metaHeaders[`x-amz-meta-${cleanK}`] = String(v).trim();
+      }
+    }
+  }
+  // Keep global Keep-Alive agents warmed to configured S3_MAX_SOCKETS
+  getS3HttpAgents(s3Config && s3Config.maxSockets);
 
   // Single streaming PUT for normal photos & medium videos (<= threshold)
   if (totalSize <= threshold) {
@@ -409,6 +464,7 @@ async function uploadFileToS3({
       headers: {
         'Content-Type': contentType,
         'Content-Length': String(totalSize),
+        ...metaHeaders,
       },
       body: Readable.toWeb(rs),
       payloadHash: 'UNSIGNED-PAYLOAD',
@@ -430,13 +486,13 @@ async function uploadFileToS3({
     };
   }
 
-  // S3 Multipart Upload for large 4K videos (> threshold)
+  // S3 Multipart Upload for large files (> threshold) with bounded concurrent part queue
   const initRes = await signedS3Fetch({
     s3Config,
     method: 'POST',
     objectKey,
     query: { uploads: '' },
-    headers: { 'Content-Type': contentType },
+    headers: { 'Content-Type': contentType, ...metaHeaders },
   });
   if (!initRes.ok) {
     const errText = await initRes.text().catch(() => '');
@@ -454,37 +510,44 @@ async function uploadFileToS3({
     throw err;
   }
   const uploadId = uploadIdMatch[1].trim();
-  const completedParts = [];
+  const partSpecs = [];
+  for (let offset = 0, partNumber = 1; offset < totalSize; offset += partSize, partNumber += 1) {
+    partSpecs.push({ partNumber, offset, length: Math.min(partSize, totalSize - offset) });
+  }
+  const completedParts = new Array(partSpecs.length);
+  const concurrency = Math.max(1, Math.min(16, Math.floor(Number(queueSize) || 4), partSpecs.length));
   let fh = null;
 
   try {
     fh = await fsp.open(filePath, 'r');
-    let offset = 0;
-    let partNumber = 1;
-    while (offset < totalSize) {
-      const chunkLen = Math.min(partSize, totalSize - offset);
-      const partBuf = await readExactSlice(fh, offset, chunkLen);
-      const partRes = await signedS3Fetch({
-        s3Config,
-        method: 'PUT',
-        objectKey,
-        query: { partNumber: String(partNumber), uploadId },
-        headers: { 'Content-Length': String(partBuf.length) },
-        body: partBuf,
-      });
-      if (!partRes.ok) {
-        const errText = await partRes.text().catch(() => '');
-        const err = new Error(
-          `S3 UploadPart ${partNumber} failed (HTTP ${partRes.status})${errText ? `: ${errText.slice(0, 180)}` : ''}`
-        );
-        err.statusCode = 502;
-        throw err;
+    let nextIdx = 0;
+    const worker = async () => {
+      while (nextIdx < partSpecs.length) {
+        const idx = nextIdx;
+        nextIdx += 1;
+        const spec = partSpecs[idx];
+        const partBuf = await readExactSlice(fh, spec.offset, spec.length);
+        const partRes = await signedS3Fetch({
+          s3Config,
+          method: 'PUT',
+          objectKey,
+          query: { partNumber: String(spec.partNumber), uploadId },
+          headers: { 'Content-Length': String(partBuf.length) },
+          body: partBuf,
+        });
+        if (!partRes.ok) {
+          const errText = await partRes.text().catch(() => '');
+          const err = new Error(
+            `S3 UploadPart ${spec.partNumber} failed (HTTP ${partRes.status})${errText ? `: ${errText.slice(0, 180)}` : ''}`
+          );
+          err.statusCode = 502;
+          throw err;
+        }
+        const etag = partRes.headers.get('etag') || `"${sha256Hex(partBuf).slice(0, 32)}"`;
+        completedParts[idx] = { partNumber: spec.partNumber, etag };
       }
-      const etag = partRes.headers.get('etag') || `"${sha256Hex(partBuf).slice(0, 32)}"`;
-      completedParts.push({ partNumber, etag });
-      offset += partBuf.length;
-      partNumber += 1;
-    }
+    };
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
 
     const completeXml =
       `<CompleteMultipartUpload>` +
@@ -553,12 +616,22 @@ async function headS3Object({ s3Config, objectKey }) {
     if (!response.ok) {
       return { exists: false, size: 0, etag: null, contentType: null, status: response.status };
     }
+    const metadata = {};
+    if (response.headers && typeof response.headers.forEach === 'function') {
+      response.headers.forEach((val, key) => {
+        const lower = String(key || '').toLowerCase();
+        if (lower.startsWith('x-amz-meta-')) {
+          metadata[lower.slice('x-amz-meta-'.length)] = val;
+        }
+      });
+    }
     return {
       exists: true,
       size: Number(response.headers.get('content-length')) || 0,
       etag: response.headers.get('etag') || null,
       contentType: response.headers.get('content-type') || null,
       checksumSha256: response.headers.get('x-amz-checksum-sha256') || null,
+      metadata,
     };
   } catch {
     return { exists: false, size: 0, etag: null, contentType: null };
@@ -650,8 +723,12 @@ async function streamS3ObjectToResponse({
   contentType = null,
   contentDisposition = null,
   cacheControl = 'private, max-age=31536000, immutable',
+  ssdBufferService = null,
+  isDeviceProxy = false,
+  storageState = null,
 }) {
   const isHead = req.method === 'HEAD';
+  const hasRangeHeader = Boolean(req.headers && req.headers.range);
   const signedUrl = createPresignedUrl({
     s3Config,
     method: isHead ? 'HEAD' : 'GET',
@@ -660,10 +737,10 @@ async function streamS3ObjectToResponse({
   });
 
   const upstreamHeaders = {};
-  if (req.headers && req.headers.range) {
+  if (hasRangeHeader) {
     upstreamHeaders.Range = String(req.headers.range);
   }
-  if (req.headers && req.headers['if-none-match'] && !req.headers.range) {
+  if (req.headers && req.headers['if-none-match'] && !hasRangeHeader) {
     upstreamHeaders['If-None-Match'] = String(req.headers['if-none-match']);
   }
 
@@ -673,6 +750,7 @@ async function streamS3ObjectToResponse({
   };
   res.on('close', onClientClose);
 
+  let cacheTee = null;
   try {
     const upstreamRes = await fetch(signedUrl, {
       method: isHead ? 'HEAD' : 'GET',
@@ -717,35 +795,75 @@ async function streamS3ObjectToResponse({
     if (variant) res.setHeader('X-Photo-Variant', variant);
     if (masterHash) res.setHeader('X-Master-Sha256', masterHash);
     if (contentDisposition) res.setHeader('Content-Disposition', contentDisposition);
+    if (ssdBufferService && ssdBufferService.enabled) {
+      res.setHeader('X-Cache', 'MISS');
+      res.setHeader('X-Storage-State', storageState || 'synced');
+    }
 
     if (isHead || upstreamRes.status === 416 || !upstreamRes.body) {
       res.off('close', onClientClose);
       return res.end();
     }
 
+    // Only populate LRU SSD cache on full 200 OK GET responses — NEVER on 206 Range requests
+    const shouldPopulateCache = Boolean(
+      ssdBufferService &&
+        ssdBufferService.enabled &&
+        !isHead &&
+        !hasRangeHeader &&
+        upstreamRes.status === 200
+    );
+    const expectedLenRaw = upstreamRes.headers.get('content-length');
+    const expectedLen = expectedLenRaw !== null ? Number(expectedLenRaw) : null;
+    if (shouldPopulateCache) {
+      cacheTee = await ssdBufferService.beginCacheTeeWrite(objectKey, { isDeviceProxy }).catch(() => null);
+    }
+
     return await new Promise((resolve) => {
       const nodeStream = Readable.fromWeb(upstreamRes.body);
       let finished = false;
-      const done = () => {
+      let streamCompletedCleanly = false;
+      const done = async (aborted = false) => {
         if (finished) return;
         finished = true;
         res.off('close', onClientClose);
+        if (cacheTee) {
+          const tee = cacheTee;
+          cacheTee = null;
+          if (streamCompletedCleanly && !aborted) {
+            await tee.commit(Number.isFinite(expectedLen) && expectedLen > 0 ? expectedLen : null).catch(() => {});
+          } else {
+            await tee.abort().catch(() => {});
+          }
+        }
         resolve();
       };
+      if (cacheTee) {
+        nodeStream.on('data', (chunk) => {
+          if (cacheTee) cacheTee.write(chunk);
+        });
+      }
+      nodeStream.on('end', () => {
+        streamCompletedCleanly = true;
+      });
       nodeStream.on('error', () => {
         if (!res.headersSent) {
           res.status(502).end();
         } else if (!res.writableEnded) {
           res.end();
         }
-        done();
+        done(true);
       });
-      res.on('finish', done);
-      res.on('close', done);
+      res.on('finish', () => done(false));
+      res.on('close', () => done(!res.writableEnded));
       nodeStream.pipe(res);
     });
   } catch (err) {
     res.off('close', onClientClose);
+    if (cacheTee) {
+      await cacheTee.abort().catch(() => {});
+      cacheTee = null;
+    }
     if (abortController.signal.aborted) return undefined;
     if (!res.headersSent) {
       return res.status(502).json({
@@ -1208,6 +1326,8 @@ async function testS3Connection(s3Config, { timeoutMs = 10000 } = {}) {
 module.exports = {
   isS3Configured,
   isPrimaryS3Backend,
+  getS3HttpAgents,
+  destroyS3HttpAgents,
   resetS3RuntimeState,
   testS3Connection,
   stripNonBmpChars,

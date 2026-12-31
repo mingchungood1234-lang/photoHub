@@ -30,10 +30,12 @@ const MAX_TOTAL_ACTIVE_SESSIONS = 100;
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
 class ChunkedUploadService {
-  constructor({ quotaReservationService = null } = {}) {
+  constructor({ quotaReservationService = null, ssdBufferService = null, stagingDrainWorker = null } = {}) {
     this.sessions = new Map(); // uploadId -> sessionRecord
     this.completingIds = new Set(); // guards concurrent double-complete races
     this.quotaReservationService = quotaReservationService;
+    this.ssdBufferService = ssdBufferService;
+    this.stagingDrainWorker = stagingDrainWorker;
   }
 
   _sessionDir(storageDir, uploadId) {
@@ -557,6 +559,8 @@ class ChunkedUploadService {
         folderName,
         quotaReservationService: this.quotaReservationService,
         reservationId: session.uploadId,
+        ssdBufferService: this.ssdBufferService,
+        stagingDrainWorker: this.stagingDrainWorker,
       });
 
       await this.abortSession({ uploadId: session.uploadId, storageDir, folderName, silent: true });

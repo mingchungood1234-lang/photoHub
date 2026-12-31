@@ -51,6 +51,7 @@ function errorMiddleware(err, req, res, _next) {
 
   return res.status(status).json({
     success: false,
+    ...(err.code ? { code: err.code } : {}),
     canDelete: false,
     error: safeMessage,
   });

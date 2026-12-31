@@ -32,6 +32,7 @@ async function startTestServer(extraOverrides = {}) {
     gatewayUrl: '',
     storageNodes: '',
     userNodeMap: '',
+    s3SsdBufferEnabled: false,
     ...extraOverrides,
   });
 
@@ -97,6 +98,9 @@ async function startTestServer(extraOverrides = {}) {
     storageDir,
     dataDir,
     async cleanup() {
+      if (typeof app.locals.stopBackgroundWorkers === 'function') {
+        await app.locals.stopBackgroundWorkers(3000);
+      }
       if (app.locals.proxyQueue) {
         await app.locals.proxyQueue.waitForIdle(3000);
       }
@@ -11957,4 +11961,560 @@ test('97. End-to-end Live Photo pairing/healing, strict Motion Photo verificatio
   });
   assert.equal(offlineRes.status, 503);
   assert.equal((await offlineRes.json()).code, 'HOME_NODE_OFFLINE');
+});
+
+test('98. S3 SSD Staging Buffer + Drain Worker: offline staging, Range/filename reads, HeadObject verify, crash recovery, retry-failed & 507 watermarks', async (t) => {
+  const s3Objects = new Map(); // key -> { buffer, contentType, metadata }
+  let s3FailWrites = true;
+  let headCalls = 0;
+
+  const mockS3 = http.createServer((req, res) => {
+    const parsed = new URL(req.url, 'http://127.0.0.1');
+    const parts = parsed.pathname.replace(/^\/+/, '').split('/');
+    const key = decodeURIComponent(parts.slice(1).join('/'));
+
+    if (req.method === 'PUT') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        if (s3FailWrites) {
+          res.statusCode = 503;
+          res.end('Garage S3 temporarily offline');
+          return;
+        }
+        const buf = Buffer.concat(chunks);
+        const metadata = {};
+        for (const [hk, hv] of Object.entries(req.headers)) {
+          if (hk.toLowerCase().startsWith('x-amz-meta-')) {
+            metadata[hk.toLowerCase().slice('x-amz-meta-'.length)] = String(hv);
+          }
+        }
+        s3Objects.set(key, {
+          buffer: buf,
+          contentType: req.headers['content-type'] || 'application/octet-stream',
+          metadata,
+        });
+        res.setHeader('ETag', `"${crypto.createHash('md5').update(buf).digest('hex')}"`);
+        res.statusCode = 200;
+        res.end();
+      });
+      return;
+    }
+
+    if (req.method === 'HEAD') {
+      headCalls += 1;
+      const obj = s3Objects.get(key);
+      if (!obj) {
+        res.statusCode = 404;
+        res.end();
+        return;
+      }
+      res.setHeader('Content-Length', String(obj.buffer.length));
+      res.setHeader('Content-Type', obj.contentType);
+      for (const [mk, mv] of Object.entries(obj.metadata || {})) {
+        res.setHeader(`x-amz-meta-${mk}`, mv);
+      }
+      res.statusCode = 200;
+      res.end();
+      return;
+    }
+
+    if (req.method === 'GET') {
+      const obj = s3Objects.get(key);
+      if (!obj) {
+        res.statusCode = 404;
+        res.end();
+        return;
+      }
+      const rangeHeader = req.headers.range;
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Type', obj.contentType);
+      if (rangeHeader) {
+        const m = /^bytes=(\d+)-(\d*)$/.exec(String(rangeHeader));
+        const start = m ? Number(m[1]) : 0;
+        const end = m && m[2] !== '' ? Math.min(obj.buffer.length - 1, Number(m[2])) : obj.buffer.length - 1;
+        const slice = obj.buffer.subarray(start, end + 1);
+        res.statusCode = 206;
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${obj.buffer.length}`);
+        res.setHeader('Content-Length', String(slice.length));
+        res.end(slice);
+        return;
+      }
+      res.statusCode = 200;
+      res.setHeader('Content-Length', String(obj.buffer.length));
+      res.end(obj.buffer);
+      return;
+    }
+
+    if (req.method === 'DELETE') {
+      s3Objects.delete(key);
+      res.statusCode = 204;
+      res.end();
+      return;
+    }
+
+    res.statusCode = 405;
+    res.end();
+  });
+
+  await new Promise((r) => mockS3.listen(0, '127.0.0.1', r));
+  const s3Endpoint = `http://127.0.0.1:${mockS3.address().port}`;
+  let mockFreeDiskBytes = 500 * 1024 * 1024;
+
+  const ctx = await startTestServer({
+    userKeys: 'buf_98:alice',
+    storageBackend: 's3',
+    storageMode: 's3',
+    s3Endpoint,
+    s3Bucket: 'garage-photohub',
+    s3Region: 'garage',
+    s3AccessKeyId: 'GK_TEST',
+    s3SecretAccessKey: 'SECRET_TEST',
+    s3ForcePathStyle: true,
+    s3SsdBufferEnabled: true,
+    vpsStagingMaxBytes: 50 * 1024, // 50 KB cap for fast 507 testing
+    vpsCacheMaxBytes: 50 * 1024,
+    vpsMinFreeBytes: 10 * 1024 * 1024, // 10 MB reserve
+    stagingDrainPollMs: 60,
+    stagingDrainMaxRetries: 2,
+    stagingDrainBackoffMs: [20, 20],
+    ssdBufferStatfsFn: async () => ({ freeBytes: mockFreeDiskBytes }),
+    rateLimitEnabled: false,
+  });
+
+  t.after(async () => {
+    await ctx.cleanup();
+    if (typeof mockS3.closeAllConnections === 'function') mockS3.closeAllConnections();
+    await new Promise((r) => mockS3.close(r));
+  });
+
+  const headers = { 'X-API-Key': 'buf_98' };
+  const waitFor = async (predicate, timeoutMs = 4000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (await predicate()) return true;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    return false;
+  };
+
+  // 1. Upload succeeds fast into staging/ even while Garage S3 returns 503
+  const photoBytes = Buffer.from('\xff\xd8\xff\xe0JFIF-STAGED-MOTION-98-BYTES-0123456789\xff\xd9', 'latin1');
+  const photoSha = crypto.createHash('sha256').update(photoBytes).digest('hex');
+  const upRes = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: {
+      ...headers,
+      'Content-Type': 'image/jpeg',
+      'X-File-Name': 'PXL_20261231_101010.MP.jpg',
+      'X-File-Sha256': photoSha,
+    },
+    body: photoBytes,
+  });
+  assert.equal(upRes.status, 200);
+  const upJson = await upRes.json();
+  assert.equal(upJson.storageState, 'staged');
+  assert.equal(upJson.safeToDeleteLocal, false);
+
+  // /api/check reflects staged/syncing & safeToDeleteLocal: false
+  const chkStaged = await (await ctx.request(`/api/check/${photoSha}`, { headers })).json();
+  assert.equal(chkStaged.exists, true);
+  assert.ok(['staged', 'syncing'].includes(chkStaged.storageState), `Expected staged or syncing, got ${chkStaged.storageState}`);
+  assert.equal(chkStaged.safeToDeleteLocal, false);
+
+  // 2. Immediate read serves exact bytes + HTTP 206 Range + originalFilename from staging/ (X-Cache: STAGING)
+  const stagedFull = await ctx.request(`/api/photo/${photoSha}?download=1`, { headers });
+  assert.equal(stagedFull.status, 200);
+  assert.equal(stagedFull.headers['x-cache'], 'STAGING');
+  assert.match(String(stagedFull.headers['content-disposition'] || ''), /PXL_20261231_101010\.MP\.jpg/);
+  assert.deepEqual(stagedFull.buffer, photoBytes);
+
+  const stagedRange = await ctx.request(`/api/photo/${photoSha}`, {
+    headers: { ...headers, Range: 'bytes=0-15' },
+  });
+  assert.equal(stagedRange.status, 206);
+  assert.equal(stagedRange.headers['x-cache'], 'STAGING');
+  assert.equal(stagedRange.headers['accept-ranges'], 'bytes');
+  assert.equal(stagedRange.headers['content-range'], `bytes 0-15/${photoBytes.length}`);
+  assert.deepEqual(stagedRange.buffer, photoBytes.subarray(0, 16));
+
+  // 3. Exhausted retries mark record as "failed" WITHOUT deleting staged file
+  const reachedFailed = await waitFor(async () => {
+    const status = await (await ctx.request('/api/storage/buffer-status', { headers })).json();
+    return status.failedCount >= 1;
+  });
+  assert.equal(reachedFailed, true, 'Staged upload should transition to failed after exhausting retries');
+  const bufStatusFailed = await (await ctx.request('/api/storage/buffer-status', { headers })).json();
+  assert.equal(bufStatusFailed.enabled, true);
+  assert.equal(bufStatusFailed.stagingFiles, 1, 'Staged file MUST NOT be deleted on failure');
+  assert.ok(bufStatusFailed.lastDrainError);
+
+  // 4. Bring Garage S3 online and trigger POST /api/storage/drain/retry-failed -> drains, verifies HeadObject, moves to cache/
+  s3FailWrites = false;
+  const retryRes = await ctx.request('/api/storage/drain/retry-failed', { method: 'POST', headers });
+  assert.equal(retryRes.status, 200);
+  assert.equal((await retryRes.json()).requeued, 1);
+
+  const reachedSynced = await waitFor(async () => {
+    const chk = await (await ctx.request(`/api/check/${photoSha}`, { headers })).json();
+    return chk.storageState === 'synced' && chk.safeToDeleteLocal === true;
+  });
+  assert.equal(reachedSynced, true, 'Drain worker must upload, HeadObject-verify, and transition to synced');
+  assert.ok(headCalls >= 1, 'HeadObject verification must execute before marking synced');
+  assert.equal(s3Objects.has(upJson.savedPath), true);
+  assert.equal(s3Objects.get(upJson.savedPath).metadata.sha256, photoSha);
+
+  // Reading now serves from SSD LRU cache (X-Cache: HIT, X-Storage-State: synced)
+  const cacheHit = await ctx.request(`/api/photo/${photoSha}`, { headers });
+  assert.equal(cacheHit.status, 200);
+  assert.equal(cacheHit.headers['x-cache'], 'HIT');
+  assert.equal(cacheHit.headers['x-storage-state'], 'synced');
+  assert.deepEqual(cacheHit.buffer, photoBytes);
+
+  // 5. Hard disk watermark checks -> HTTP 507 STAGING_BUFFER_FULL with zero leftover .tmp files
+  const oversized = Buffer.alloc(60 * 1024, 0x42); // > 50 KB vpsStagingMaxBytes
+  const overRes = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'image/jpeg', 'X-File-Name': 'TOO_BIG_STAGE.jpg' },
+    body: oversized,
+  });
+  assert.equal(overRes.status, 507);
+  assert.equal((await overRes.json()).code, 'STAGING_BUFFER_FULL');
+
+  mockFreeDiskBytes = 5 * 1024 * 1024; // < 10 MB vpsMinFreeBytes
+  const lowDiskRes = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'image/jpeg', 'X-File-Name': 'LOW_DISK.jpg' },
+    body: Buffer.from('\xff\xd8\xff\xe0LOW-DISK-TEST\xff\xd9', 'latin1'),
+  });
+  assert.equal(lowDiskRes.status, 507);
+  assert.equal((await lowDiskRes.json()).code, 'STAGING_BUFFER_FULL');
+
+  const tmpLeftovers = await fsp.readdir(ctx.app.locals.ssdBufferService.stagingTmpDir);
+  assert.equal(tmpLeftovers.length, 0, 'No leftover .tmp files should remain after 507 rejections');
+  mockFreeDiskBytes = 500 * 1024 * 1024;
+
+  // 6. Simulated crash recovery: manually leave a record in "syncing" on disk, restart app against same dataDir
+  const crashBytes = Buffer.from('\xff\xd8\xff\xe0CRASH-RECOVERY-TEST-98\xff\xd9', 'latin1');
+  const crashSha = crypto.createHash('sha256').update(crashBytes).digest('hex');
+  const crashKey = `alice/2026/2026-12-31/${crashSha.slice(0, 8)}_CRASH_98.jpg`;
+  await ctx.app.locals.ssdBufferService.writeBufferToStaging({ s3Key: crashKey, buffer: crashBytes });
+  const aliceCtx = ctx.app.locals.folderContexts.get('alice');
+  await aliceCtx.hashIndex.set(crashSha, {
+    hash: crashSha,
+    diskHash: crashSha,
+    storageType: 's3',
+    storageBackend: 's3',
+    storageState: 'syncing', // simulated crash mid-upload
+    stagingPath: crashKey,
+    relativePath: crashKey,
+    originalName: 'CRASH_98.jpg',
+    size: crashBytes.length,
+    photoDate: '2026-12-31',
+    uploadedAt: new Date().toISOString(),
+  });
+  await ctx.app.locals.stopBackgroundWorkers(3000);
+  await ctx.app.locals.flushAllIndexes({ close: true });
+
+  const restartedApp = await createApp({
+    port: 0,
+    storageDir: ctx.storageDir,
+    dataDir: ctx.dataDir,
+    userKeys: 'buf_98:alice',
+    storageBackend: 's3',
+    storageMode: 's3',
+    s3Endpoint,
+    s3Bucket: 'garage-photohub',
+    s3Region: 'garage',
+    s3AccessKeyId: 'GK_TEST',
+    s3SecretAccessKey: 'SECRET_TEST',
+    s3ForcePathStyle: true,
+    s3SsdBufferEnabled: true,
+    vpsStagingMaxBytes: 50 * 1024,
+    vpsCacheMaxBytes: 50 * 1024,
+    vpsMinFreeBytes: 10 * 1024 * 1024,
+    stagingDrainPollMs: 60,
+    ssdBufferStatfsFn: async () => ({ freeBytes: mockFreeDiskBytes }),
+    rateLimitEnabled: false,
+  });
+  try {
+    const recoveredSynced = await waitFor(async () => {
+      const rec = restartedApp.locals.folderContexts.get('alice').hashIndex.records.get(crashSha);
+      return Boolean(rec && rec.storageState === 'synced' && s3Objects.has(crashKey));
+    });
+    assert.equal(recoveredSynced, true, 'Crash recovery must reset stuck syncing rows to staged and finish drain on restart');
+  } finally {
+    await restartedApp.locals.stopBackgroundWorkers(3000);
+    await restartedApp.locals.flushAllIndexes({ close: true });
+  }
+});
+
+test('99. S3 SSD LRU Read Cache: cold MISS->HIT, Range bypass, pinned device-proxy immunity, active reader lock & cascading delete', async (t) => {
+  const s3Objects = new Map();
+
+  const mockS3 = http.createServer((req, res) => {
+    const parsed = new URL(req.url, 'http://127.0.0.1');
+    const parts = parsed.pathname.replace(/^\/+/, '').split('/');
+    const key = decodeURIComponent(parts.slice(1).join('/'));
+
+    if (req.method === 'PUT') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        const metadata = {};
+        for (const [hk, hv] of Object.entries(req.headers)) {
+          if (hk.toLowerCase().startsWith('x-amz-meta-')) {
+            metadata[hk.toLowerCase().slice('x-amz-meta-'.length)] = String(hv);
+          }
+        }
+        s3Objects.set(key, {
+          buffer: buf,
+          contentType: req.headers['content-type'] || 'application/octet-stream',
+          metadata,
+        });
+        res.statusCode = 200;
+        res.end();
+      });
+      return;
+    }
+    if (req.method === 'HEAD') {
+      const obj = s3Objects.get(key);
+      if (!obj) {
+        res.statusCode = 404;
+        res.end();
+        return;
+      }
+      res.setHeader('Content-Length', String(obj.buffer.length));
+      res.setHeader('Content-Type', obj.contentType);
+      for (const [mk, mv] of Object.entries(obj.metadata || {})) {
+        res.setHeader(`x-amz-meta-${mk}`, mv);
+      }
+      res.statusCode = 200;
+      res.end();
+      return;
+    }
+    if (req.method === 'GET') {
+      const obj = s3Objects.get(key);
+      if (!obj) {
+        res.statusCode = 404;
+        res.end();
+        return;
+      }
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Type', obj.contentType);
+      if (req.headers.range) {
+        const m = /^bytes=(\d+)-(\d*)$/.exec(String(req.headers.range));
+        const start = m ? Number(m[1]) : 0;
+        const end = m && m[2] !== '' ? Math.min(obj.buffer.length - 1, Number(m[2])) : obj.buffer.length - 1;
+        const slice = obj.buffer.subarray(start, end + 1);
+        res.statusCode = 206;
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${obj.buffer.length}`);
+        res.setHeader('Content-Length', String(slice.length));
+        res.end(slice);
+        return;
+      }
+      res.statusCode = 200;
+      res.setHeader('Content-Length', String(obj.buffer.length));
+      res.end(obj.buffer);
+      return;
+    }
+    if (req.method === 'DELETE') {
+      s3Objects.delete(key);
+      res.statusCode = 204;
+      res.end();
+      return;
+    }
+    res.statusCode = 405;
+    res.end();
+  });
+
+  await new Promise((r) => mockS3.listen(0, '127.0.0.1', r));
+  const s3Endpoint = `http://127.0.0.1:${mockS3.address().port}`;
+
+  // Cache budget = 5000 bytes so 3 x 2200-byte originals trigger deterministic LRU eviction
+  const ctx = await startTestServer({
+    userKeys: 'lru_99:bob',
+    storageBackend: 's3',
+    storageMode: 's3',
+    s3Endpoint,
+    s3Bucket: 'garage-lru',
+    s3Region: 'garage',
+    s3AccessKeyId: 'GK_LRU',
+    s3SecretAccessKey: 'SECRET_LRU',
+    s3ForcePathStyle: true,
+    s3SsdBufferEnabled: true,
+    vpsStagingMaxBytes: 5 * 1024 * 1024,
+    vpsCacheMaxBytes: 5000,
+    vpsMinFreeBytes: 1024,
+    cachePinDeviceProxies: true,
+    stagingDrainPollMs: 40,
+    ssdBufferStatfsFn: async () => ({ freeBytes: 500 * 1024 * 1024 }),
+    rateLimitEnabled: false,
+  });
+
+  t.after(async () => {
+    await ctx.cleanup();
+    if (typeof mockS3.closeAllConnections === 'function') mockS3.closeAllConnections();
+    await new Promise((r) => mockS3.close(r));
+  });
+
+  const headers = { 'X-API-Key': 'lru_99' };
+  const ssd = ctx.app.locals.ssdBufferService;
+  const waitFor = async (predicate, timeoutMs = 4000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (await predicate()) return true;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    return false;
+  };
+
+  // Seed a cold S3 object (only in S3, not in cache/) to test cold Range bypass vs full MISS -> HIT
+  const coldBytes = Buffer.concat([Buffer.from('\xff\xd8\xff\xe0', 'latin1'), Buffer.alloc(1800, 0x33), Buffer.from('\xff\xd9', 'latin1')]);
+  const coldSha = crypto.createHash('sha256').update(coldBytes).digest('hex');
+  const coldKey = `bob/2026/2026-12-30/${coldSha.slice(0, 8)}_COLD.jpg`;
+  s3Objects.set(coldKey, { buffer: coldBytes, contentType: 'image/jpeg', metadata: { sha256: coldSha } });
+  const bobIndex = ctx.app.locals.folderContexts.get('bob').hashIndex;
+  await bobIndex.set(coldSha, {
+    hash: coldSha,
+    diskHash: coldSha,
+    storageType: 's3',
+    storageBackend: 's3',
+    storageState: 'synced',
+    relativePath: coldKey,
+    originalName: 'COLD.jpg',
+    size: coldBytes.length,
+    photoDate: '2026-12-30',
+    uploadedAt: new Date().toISOString(),
+  });
+
+  // 1. Cold Range GET passes straight through to S3 (X-Cache: MISS) and MUST NOT write a partial cache file
+  const coldRange = await ctx.request(`/api/photo/${coldSha}`, {
+    headers: { ...headers, Range: 'bytes=0-31' },
+  });
+  assert.equal(coldRange.status, 206);
+  assert.equal(coldRange.headers['x-cache'], 'MISS');
+  assert.deepEqual(coldRange.buffer, coldBytes.subarray(0, 32));
+  assert.equal(await ssd.findCacheFile(coldKey), null, 'Range MISS must NOT write a partial cache file');
+
+  // 2. Cold full GET populates cache/ (X-Cache: MISS -> next request X-Cache: HIT)
+  const coldFull1 = await ctx.request(`/api/photo/${coldSha}`, { headers });
+  assert.equal(coldFull1.status, 200);
+  assert.equal(coldFull1.headers['x-cache'], 'MISS');
+  assert.deepEqual(coldFull1.buffer, coldBytes);
+
+  const cachedNow = await waitFor(async () => Boolean(await ssd.findCacheFile(coldKey)));
+  assert.equal(cachedNow, true, 'Full 200 GET MISS must populate cache/');
+
+  const coldFull2 = await ctx.request(`/api/photo/${coldSha}`, { headers });
+  assert.equal(coldFull2.status, 200);
+  assert.equal(coldFull2.headers['x-cache'], 'HIT');
+  assert.deepEqual(coldFull2.buffer, coldBytes);
+
+  // 3. Upload pinned device-proxy mirror for coldSha + two 2200-byte originals -> triggers LRU eviction
+  const proxyBytes = Buffer.concat([Buffer.from('\xff\xd8\xff\xe0', 'latin1'), Buffer.alloc(1200, 0x55), Buffer.from('\xff\xd9', 'latin1')]);
+  const putProxyRes = await ctx.request(`/api/photo/${coldSha}/device-proxy`, {
+    method: 'PUT',
+    headers: { ...headers, 'Content-Type': 'image/jpeg', 'X-File-Name': 'COLD.jpg' },
+    body: proxyBytes,
+  });
+  assert.equal(putProxyRes.status, 200);
+  const putProxyJson = await putProxyRes.json();
+  assert.equal(putProxyJson.deviceProxyStorageState, 'staged');
+
+  const proxySynced = await waitFor(async () => {
+    const rec = bobIndex.records.get(coldSha);
+    return Boolean(rec && rec.deviceProxyStorageState === 'synced' && (await ssd.findCacheFile(putProxyJson.deviceProxyPath)));
+  });
+  assert.equal(proxySynced, true, 'Device proxy should drain to S3 and be pinned in cache/');
+
+  // Upload Live Photo pair (primary 2200 B + paired_video 2200 B)
+  const liveStillBytes = Buffer.concat([Buffer.from('\xff\xd8\xff\xe0', 'latin1'), Buffer.alloc(2200, 0x61), Buffer.from('\xff\xd9', 'latin1')]);
+  const liveStillSha = crypto.createHash('sha256').update(liveStillBytes).digest('hex');
+  const liveMovBytes = Buffer.alloc(2200, 0x62);
+  const liveMovSha = crypto.createHash('sha256').update(liveMovBytes).digest('hex');
+
+  // Pin active reader on coldKey BEFORE uploading liveStill + liveMov so active-reader protection is proven
+  ssd.acquireReader(coldKey);
+  const upStill = await (
+    await ctx.request('/api/upload', {
+      method: 'POST',
+      headers: {
+        ...headers,
+        'Content-Type': 'image/jpeg',
+        'X-File-Name': 'LIVE_99.jpg',
+        'X-File-Sha256': liveStillSha,
+        'X-Live-Group-Id': 'LIVE-LRU-99',
+        'X-Asset-Role': 'primary',
+      },
+      body: liveStillBytes,
+    })
+  ).json();
+  const upMov = await (
+    await ctx.request('/api/upload', {
+      method: 'POST',
+      headers: {
+        ...headers,
+        'Content-Type': 'video/quicktime',
+        'X-File-Name': 'LIVE_99.MOV',
+        'X-File-Sha256': liveMovSha,
+        'X-Live-Group-Id': 'LIVE-LRU-99',
+        'X-Asset-Role': 'paired_video',
+      },
+      body: liveMovBytes,
+    })
+  ).json();
+
+  const pairSynced = await waitFor(async () => {
+    const r1 = bobIndex.records.get(liveStillSha);
+    const r2 = bobIndex.records.get(liveMovSha);
+    return Boolean(r1 && r1.storageState === 'synced' && r2 && r2.storageState === 'synced');
+  });
+  assert.equal(pairSynced, true);
+
+  // While coldKey has an active reader, it MUST NOT have been evicted!
+  assert.ok(await ssd.findCacheFile(coldKey), 'Active reader lock must prevent eviction of coldKey');
+  assert.ok(await ssd.findCacheFile(putProxyJson.deviceProxyPath), 'Pinned .device-proxies/ entry must NEVER be evicted');
+
+  // Release active reader on coldKey and upload one more 2200-byte original -> total unpinned exceeds 5000 B,
+  // so coldKey (oldest unpinned without active reader) is evicted while pinned device proxy survives!
+  ssd.releaseReader(coldKey);
+  const thirdBytes = Buffer.concat([Buffer.from('\xff\xd8\xff\xe0', 'latin1'), Buffer.alloc(2200, 0x63), Buffer.from('\xff\xd9', 'latin1')]);
+  const thirdSha = crypto.createHash('sha256').update(thirdBytes).digest('hex');
+  await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'image/jpeg', 'X-File-Name': 'THIRD_99.jpg', 'X-File-Sha256': thirdSha },
+    body: thirdBytes,
+  });
+  const thirdSynced = await waitFor(async () => {
+    const r3 = bobIndex.records.get(thirdSha);
+    return Boolean(r3 && r3.storageState === 'synced');
+  });
+  assert.equal(thirdSynced, true);
+  assert.equal(await ssd.findCacheFile(coldKey), null, 'Oldest unpinned original must be evicted once reader releases');
+  assert.ok(await ssd.findCacheFile(putProxyJson.deviceProxyPath), 'Pinned device proxy must survive LRU eviction');
+
+  const statusAfterEvict = await (await ctx.request('/api/storage/buffer-status', { headers })).json();
+  assert.ok(statusAfterEvict.pinnedProxyBytes >= proxyBytes.length);
+
+  // 4. Permanent delete of Live Photo primary cascades to paired_video and cleans staging/, cache/, cache_entries & S3
+  const delLive = await ctx.request(`/api/photo/${liveStillSha}?permanent=1`, {
+    method: 'DELETE',
+    headers,
+  });
+  assert.equal(delLive.status, 200);
+  assert.equal(await ssd.findCacheFile(upStill.savedPath), null);
+  assert.equal(await ssd.findCacheFile(upMov.savedPath), null);
+  assert.equal(s3Objects.has(upStill.savedPath), false, 'S3 primary object must be deleted');
+  assert.equal(s3Objects.has(upMov.savedPath), false, 'Cascaded S3 paired_video object must be deleted');
+
+  // Permanent delete of coldSha also cleans pinned device-proxy from cache/ + S3
+  const delCold = await ctx.request(`/api/photo/${coldSha}?permanent=1`, {
+    method: 'DELETE',
+    headers,
+  });
+  assert.equal(delCold.status, 200);
+  assert.equal(await ssd.findCacheFile(putProxyJson.deviceProxyPath), null);
+  assert.equal(s3Objects.has(putProxyJson.deviceProxyPath), false);
 });

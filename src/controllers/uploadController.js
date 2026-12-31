@@ -64,9 +64,15 @@ function createUploadController({
   chunkedUploadService = null,
   quotaReservationService = null,
   pendingS3UploadStore = null,
+  ssdBufferService = null,
+  stagingDrainWorker = null,
 }) {
   function getPrimaryS3Config() {
-    return isPrimaryS3Backend(config) ? config.s3 : null;
+    if (isPrimaryS3Backend(config)) return config.s3;
+    if (config && config.ssdBuffer && config.ssdBuffer.enabled && isS3Configured(config.s3)) {
+      return config.s3;
+    }
+    return null;
   }
   function parseMotionPhotoFields(req, bodyObj = null) {
     const body = bodyObj && typeof bodyObj === 'object' ? bodyObj : (req && req.body && typeof req.body === 'object' ? req.body : {});
@@ -471,12 +477,17 @@ function createUploadController({
             s3Config: getPrimaryS3Config(),
             folderName,
             quotaReservationService,
+            ssdBufferService,
+            stagingDrainWorker,
           });
           if (liveMeta.liveGroupId && (result.serverSha256 || result.hash)) {
             await applyLivePhotoMetadata(hashIndex, result.serverSha256 || result.hash, liveMeta);
           }
           if (explicitMotionMeta.isMotionPhoto && (result.serverSha256 || result.hash)) {
             await applyMotionPhotoMetadata(hashIndex, result.serverSha256 || result.hash, explicitMotionMeta);
+          }
+          if (result.storageState === 'staged' && stagingDrainWorker) {
+            stagingDrainWorker.nudge();
           }
 
           result.userFolder = folderName;
@@ -771,12 +782,17 @@ function createUploadController({
           s3Config: getPrimaryS3Config(),
           folderName,
           quotaReservationService,
+          ssdBufferService,
+          stagingDrainWorker,
         });
         if (liveMeta.liveGroupId && (result.serverSha256 || result.hash)) {
           await applyLivePhotoMetadata(hashIndex, result.serverSha256 || result.hash, liveMeta);
         }
         if (mpMotionMeta.isMotionPhoto && (result.serverSha256 || result.hash)) {
           await applyMotionPhotoMetadata(hashIndex, result.serverSha256 || result.hash, mpMotionMeta);
+        }
+        if (result.storageState === 'staged' && stagingDrainWorker) {
+          stagingDrainWorker.nudge();
         }
 
         result.userFolder = folderName;
@@ -815,6 +831,7 @@ function createUploadController({
         }
         return res.status(status).json({
           success: false,
+          ...(err.code ? { code: err.code } : {}),
           canDelete: false,
           canReplaceWithProxy: false,
           checksumVerified: false,
@@ -2329,6 +2346,7 @@ function createUploadController({
       } catch (err) {
         return res.status(err.statusCode || 500).json({
           success: false,
+          ...(err.code ? { code: err.code } : {}),
           error: err.message,
           ...(err.missingChunks ? { missingChunks: err.missingChunks } : {}),
           ...(err.storage ? { storage: err.storage } : {}),

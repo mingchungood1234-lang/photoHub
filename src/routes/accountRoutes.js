@@ -19,6 +19,8 @@ function createAccountRoutes({ authController, accountController }) {
   router.get('/auth/sessions', authController.listSessions);
   router.post('/auth/sessions/revoke', authController.revokeSessions);
   router.get('/storage', accountController.getStorage);
+  router.get('/storage/buffer-status', accountController.getStorageBufferStatus);
+  router.post('/storage/drain/retry-failed', accountController.retryFailedDrain);
   router.get('/whoami', accountController.getWhoAmI);
   router.get('/me', accountController.getWhoAmI);
   router.delete('/account', accountController.deleteAccount);

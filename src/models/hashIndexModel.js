@@ -1383,7 +1383,18 @@ class HashIndex {
 
   async setDeviceProxy(
     rawHash,
-    { deviceProxyPath, deviceProxySize, deviceProxyMime, deviceProxyBackend } = {}
+    {
+      deviceProxyPath,
+      deviceProxySize,
+      deviceProxyMime,
+      deviceProxyBackend,
+      deviceProxyStorageState = undefined,
+      deviceProxyStagingPath = undefined,
+      deviceProxySyncAttempts = undefined,
+      deviceProxySyncNextRetryAt = undefined,
+      deviceProxySyncLastError = undefined,
+      deviceProxySyncedAt = undefined,
+    } = {}
   ) {
     const found = this.findMasterRecordKeys(rawHash);
     if (!found || !found.record) return null;
@@ -1396,10 +1407,128 @@ class HashIndex {
       entry.deviceProxyMime = deviceProxyMime || null;
       entry.deviceProxyBackend = deviceProxyBackend || null;
       entry.deviceProxyUpdatedAt = updatedAt;
+      if (deviceProxyStorageState !== undefined) entry.deviceProxyStorageState = deviceProxyStorageState;
+      if (deviceProxyStagingPath !== undefined) entry.deviceProxyStagingPath = deviceProxyStagingPath;
+      if (deviceProxySyncAttempts !== undefined) entry.deviceProxySyncAttempts = deviceProxySyncAttempts;
+      if (deviceProxySyncNextRetryAt !== undefined) entry.deviceProxySyncNextRetryAt = deviceProxySyncNextRetryAt;
+      if (deviceProxySyncLastError !== undefined) entry.deviceProxySyncLastError = deviceProxySyncLastError;
+      if (deviceProxySyncedAt !== undefined) entry.deviceProxySyncedAt = deviceProxySyncedAt;
     }
     this._markDirty();
     await this.persist();
     return this.records.get(found.canonicalHash) || found.record;
+  }
+
+  /**
+   * Atomically updates durability / drain sync state for either an original or its device-proxy mirror.
+   */
+  async updateSyncState(rawHash, patch = {}, { isDeviceProxy = false } = {}) {
+    const found = this.findMasterRecordKeys(rawHash);
+    if (!found || !found.record) return null;
+    for (const k of found.keys) {
+      const entry = this.records.get(k);
+      if (!entry) continue;
+      if (isDeviceProxy) {
+        if (patch.storageState !== undefined) entry.deviceProxyStorageState = patch.storageState;
+        if (patch.stagingPath !== undefined) entry.deviceProxyStagingPath = patch.stagingPath;
+        if (patch.syncAttempts !== undefined) entry.deviceProxySyncAttempts = patch.syncAttempts;
+        if (patch.syncNextRetryAt !== undefined) entry.deviceProxySyncNextRetryAt = patch.syncNextRetryAt;
+        if (patch.syncLastError !== undefined) entry.deviceProxySyncLastError = patch.syncLastError;
+        if (patch.syncedAt !== undefined) entry.deviceProxySyncedAt = patch.syncedAt;
+      } else {
+        if (patch.storageState !== undefined) entry.storageState = patch.storageState;
+        if (patch.stagingPath !== undefined) entry.stagingPath = patch.stagingPath;
+        if (patch.syncAttempts !== undefined) entry.syncAttempts = patch.syncAttempts;
+        if (patch.syncNextRetryAt !== undefined) entry.syncNextRetryAt = patch.syncNextRetryAt;
+        if (patch.syncLastError !== undefined) entry.syncLastError = patch.syncLastError;
+        if (patch.syncedAt !== undefined) entry.syncedAt = patch.syncedAt;
+      }
+    }
+    this._markDirty();
+    await this.persist();
+    return this.records.get(found.canonicalHash) || found.record;
+  }
+
+  /**
+   * Crash-recovery helper called on startup: resets any records interrupted mid-upload
+   * (`"syncing"`) back to `"staged"` so the background drain worker resumes them automatically.
+   */
+  async resetStuckSyncingStates() {
+    let resetCount = 0;
+    for (const entry of this.records.values()) {
+      if (!entry || typeof entry !== 'object') continue;
+      if (entry.storageState === 'syncing') {
+        entry.storageState = 'staged';
+        entry.syncNextRetryAt = null;
+        resetCount += 1;
+      }
+      if (entry.deviceProxyStorageState === 'syncing') {
+        entry.deviceProxyStorageState = 'staged';
+        entry.deviceProxySyncNextRetryAt = null;
+        resetCount += 1;
+      }
+    }
+    if (resetCount > 0) {
+      this._markDirty();
+      await this.persist();
+    }
+    return resetCount;
+  }
+
+  /**
+   * Requeues all permanently failed staged records (`"failed"`) back to `"staged"` with reset retry counters.
+   */
+  async retryFailedSyncs() {
+    let requeued = 0;
+    const seenCanonical = new Set();
+    for (const [key, entry] of this.records.entries()) {
+      if (!entry || typeof entry !== 'object') continue;
+      const canonical = (entry.diskHash || entry.hash || key).toLowerCase();
+      if (entry.storageState === 'failed') {
+        entry.storageState = 'staged';
+        entry.syncAttempts = 0;
+        entry.syncNextRetryAt = null;
+        entry.syncLastError = null;
+        if (!seenCanonical.has(`orig:${canonical}`)) {
+          seenCanonical.add(`orig:${canonical}`);
+          requeued += 1;
+        }
+      }
+      if (entry.deviceProxyStorageState === 'failed') {
+        entry.deviceProxyStorageState = 'staged';
+        entry.deviceProxySyncAttempts = 0;
+        entry.deviceProxySyncNextRetryAt = null;
+        entry.deviceProxySyncLastError = null;
+        if (!seenCanonical.has(`proxy:${canonical}`)) {
+          seenCanonical.add(`proxy:${canonical}`);
+          requeued += 1;
+        }
+      }
+    }
+    if (requeued > 0) {
+      this._markDirty();
+      await this.persist();
+    }
+    return requeued;
+  }
+
+  /**
+   * Computes whether a record is durable enough for a mobile client to delete its local original.
+   * Returns `true` ONLY when `storageState === "synced"` (or legacy non-staged record), AND
+   * for paired Live Photos, when the paired companion `.mov` is also `"synced"`.
+   */
+  computeSafeToDeleteLocal(entry) {
+    if (!entry || typeof entry !== 'object') return false;
+    const state = entry.storageState || 'synced';
+    if (state !== 'synced') return false;
+    if (entry.pairedVideoHash) {
+      const pairedRec = this.records.get(String(entry.pairedVideoHash).toLowerCase());
+      if (pairedRec) {
+        const pairedState = pairedRec.storageState || 'synced';
+        if (pairedState !== 'synced') return false;
+      }
+    }
+    return true;
   }
 
   async set(hash, record) {
@@ -1413,6 +1542,12 @@ class HashIndex {
             deviceProxyMime: existing.deviceProxyMime ?? null,
             deviceProxyBackend: existing.deviceProxyBackend ?? null,
             deviceProxyUpdatedAt: existing.deviceProxyUpdatedAt ?? null,
+            deviceProxyStorageState: existing.deviceProxyStorageState ?? 'synced',
+            deviceProxyStagingPath: existing.deviceProxyStagingPath ?? null,
+            deviceProxySyncAttempts: existing.deviceProxySyncAttempts ?? 0,
+            deviceProxySyncNextRetryAt: existing.deviceProxySyncNextRetryAt ?? null,
+            deviceProxySyncLastError: existing.deviceProxySyncLastError ?? null,
+            deviceProxySyncedAt: existing.deviceProxySyncedAt ?? null,
           }
         : {}),
       ...(existing && (existing.liveGroupId || existing.contentIdentifier)
@@ -1524,6 +1659,10 @@ class HashIndex {
       storageBackend:
         entry.storageBackend ||
         (entry.storageType === 'home_node' ? 'home_node' : entry.storageType === 's3' ? 's3' : 'local'),
+      storageState: entry.storageState || 'synced',
+      syncedAt: entry.syncedAt || null,
+      syncLastError: entry.syncLastError || null,
+      safeToDeleteLocal: this.computeSafeToDeleteLocal(entry),
       ...(entry.nodePath ? { nodePath: entry.nodePath } : {}),
       hasProxy: Boolean(entry.proxyHash || entry.proxyRelativePath || entry.deviceProxyPath),
       hasPreview: Boolean(entry.proxyRelativePath),

@@ -23,6 +23,8 @@ function createAccountController({
   albumStore = null,
   shareStore = null,
   sessionStore = null,
+  ssdBufferService = null,
+  stagingDrainWorker = null,
 }) {
   function buildFastSqliteFallbackStorage(userCtx) {
     const usage =
@@ -91,6 +93,60 @@ function createAccountController({
           userFolder: req.userContext.folderName || null,
           nodeId: req.userContext.nodeId || 'primary',
           ...storage,
+        });
+      } catch (err) {
+        return res.status(500).json({ success: false, error: err.message });
+      }
+    },
+
+    async getStorageBufferStatus(_req, res) {
+      try {
+        const bufStatus = ssdBufferService
+          ? await ssdBufferService.getStatus()
+          : {
+              enabled: false,
+              stagingFiles: 0,
+              stagingBytes: 0,
+              stagingMaxBytes: (config.ssdBuffer && config.ssdBuffer.stagingMaxBytes) || 0,
+              cacheFiles: 0,
+              cacheBytes: 0,
+              cacheMaxBytes: (config.ssdBuffer && config.ssdBuffer.cacheMaxBytes) || 0,
+              pinnedProxyBytes: 0,
+              freeDiskBytes: null,
+              minFreeBytes: (config.ssdBuffer && config.ssdBuffer.minFreeBytes) || 0,
+            };
+        const workerStatus = stagingDrainWorker
+          ? stagingDrainWorker.getWorkerStatus()
+          : {
+              syncingCount: 0,
+              failedCount: 0,
+              drainActiveWorkers: 0,
+              lastDrainError: null,
+            };
+        return res.json({
+          success: true,
+          ...bufStatus,
+          ...workerStatus,
+        });
+      } catch (err) {
+        return res.status(500).json({ success: false, error: err.message });
+      }
+    },
+
+    async retryFailedDrain(_req, res) {
+      try {
+        if (!stagingDrainWorker || !ssdBufferService || !ssdBufferService.enabled) {
+          return res.json({
+            success: true,
+            enabled: false,
+            requeued: 0,
+          });
+        }
+        const requeued = await stagingDrainWorker.retryFailed();
+        return res.json({
+          success: true,
+          enabled: true,
+          requeued,
         });
       } catch (err) {
         return res.status(500).json({ success: false, error: err.message });

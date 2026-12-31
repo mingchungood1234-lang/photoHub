@@ -73,8 +73,10 @@ const { BillingService } = require('./services/billingService');
 const { ProxyQueueService } = require('./services/proxyQueueService');
 const { configureProxyService } = require('./services/proxyService');
 const { RuntimeConfigService } = require('./services/runtimeConfigService');
-const { resetS3RuntimeState } = require('./services/s3Service');
+const { resetS3RuntimeState, destroyS3HttpAgents } = require('./services/s3Service');
 const { resetHomeNodeHealthCache } = require('./services/homeNodeService');
+const { SsdBufferService } = require('./services/ssdBufferService');
+const { StagingDrainWorker } = require('./services/stagingDrainWorker');
 const { ChunkedUploadService } = require('./services/chunkedUploadService');
 const { QuotaReservationService } = require('./services/quotaReservationService');
 const { PendingS3UploadStore } = require('./services/pendingS3UploadStore');
@@ -140,11 +142,24 @@ async function createApp(configOverrides = {}) {
   await billingService.init();
 
   configureProxyService(config.videoTranscode);
+  const ssdBufferService = new SsdBufferService(config);
+  await ssdBufferService.init();
+  const stagingDrainWorker = new StagingDrainWorker({
+    config,
+    contextService,
+    ssdBufferService,
+  });
+  await stagingDrainWorker.start();
+
   const queueConcurrency =
     (config.videoTranscode && config.videoTranscode.proxyQueueConcurrency) ||
     (config.videoTranscode && config.videoTranscode.hwaccel === 'nvenc' ? 3 : 1);
   proxyQueue = new ProxyQueueService({ concurrency: queueConcurrency, config });
-  const chunkedUploadService = new ChunkedUploadService({ quotaReservationService });
+  const chunkedUploadService = new ChunkedUploadService({
+    quotaReservationService,
+    ssdBufferService,
+    stagingDrainWorker,
+  });
 
   const nodeAllocationService = createNodeAllocationService({
     config,
@@ -162,6 +177,13 @@ async function createApp(configOverrides = {}) {
   app.locals.hashIndex = contextService.defaultHashIndex;
   app.locals.folderContexts = contextService.folderContexts;
   app.locals.flushAllIndexes = contextService.flushAllIndexes;
+  app.locals.ssdBufferService = ssdBufferService;
+  app.locals.stagingDrainWorker = stagingDrainWorker;
+  app.locals.stopBackgroundWorkers = async (timeoutMs = 5000) => {
+    await stagingDrainWorker.stop(timeoutMs).catch(() => {});
+    ssdBufferService.close();
+    destroyS3HttpAgents();
+  };
   app.locals.isShuttingDown = false;
   app.locals.proxyQueue = proxyQueue;
   app.locals.sessionSecret = sessionSecret;
@@ -424,6 +446,8 @@ async function createApp(configOverrides = {}) {
       albumStore,
       shareStore,
       sessionStore,
+      ssdBufferService,
+      stagingDrainWorker,
     }),
     checkController: createCheckController(),
     uploadController: createUploadController({
@@ -433,9 +457,15 @@ async function createApp(configOverrides = {}) {
       chunkedUploadService,
       quotaReservationService,
       pendingS3UploadStore,
+      ssdBufferService,
+      stagingDrainWorker,
     }),
     proxyController: createProxyController({ config }),
-    photoController: createPhotoController({ config }),
+    photoController: createPhotoController({
+      config,
+      ssdBufferService,
+      stagingDrainWorker,
+    }),
     albumController: createAlbumController({ albumStore }),
     shareController: createShareController({ config, shareStore, contextService, albumStore }),
     billingController: createBillingController({ config, billingService, contextService, userDirectory }),
@@ -513,7 +543,7 @@ async function createApp(configOverrides = {}) {
       );
       res.setHeader(
         'Access-Control-Expose-Headers',
-        'ETag,X-Photo-Variant,X-Master-Sha256,X-Thumb-Cache,Content-Disposition,Content-Range,Accept-Ranges,Content-Length,Retry-After'
+        'ETag,X-Photo-Variant,X-Master-Sha256,X-Thumb-Cache,X-Cache,X-Storage-State,Content-Disposition,Content-Range,Accept-Ranges,Content-Length,Retry-After'
       );
       res.setHeader('Access-Control-Max-Age', '86400');
       if (req.method === 'OPTIONS') {
@@ -627,7 +657,7 @@ async function createApp(configOverrides = {}) {
   // Same-origin Gateway proxy for web gallery users assigned to a remote STORAGE_NODE
   // (eliminates CORS, HTTPS->HTTP mixed-content blocks, and private LAN/Tailscale node reachability issues).
   const WEB_PROXY_ALLOWED_PATH_RE =
-    /^\/(whoami|me|storage|storage-pool(?:\/(?:invites|join|leave|members\/[^/]+))?|auth\/sessions(?:\/revoke)?|account(?:\/delete)?|billing\/(?:plans|status|checkout|topup|cancel)|photos(?:\/(?:delete|protect-original|favorite|trash|trash\/restore|trash\/empty|download-zip|memories|map|cleanup-suggestions|[^/]+\/original))?|photo\/[^/]+(?:\/(?:preview|video-proxy|protect-original|favorite|metadata))?|proxy\/(?:generate|register|[^/]+\/video)|albums(?:\/[^/]+(?:\/photos(?:\/remove)?)?)?|shares(?:\/[^/]+)?|upload(?:\/(?:presign|confirm|check-hashes|gateway-put|multipart\/(?:init|part-urls|complete|abort)|chunked\/(?:init|[^/]+(?:\/(?:complete|part\/\d+))?)))?|check(?:\/[^/]+)?)$/;
+    /^\/(whoami|me|storage(?:\/(?:buffer-status|drain\/retry-failed))?|storage-pool(?:\/(?:invites|join|leave|members\/[^/]+))?|auth\/sessions(?:\/revoke)?|account(?:\/delete)?|billing\/(?:plans|status|checkout|topup|cancel)|photos(?:\/(?:delete|protect-original|favorite|trash|trash\/restore|trash\/empty|download-zip|memories|map|cleanup-suggestions|[^/]+\/original))?|photo\/[^/]+(?:\/(?:preview|video-proxy|device-proxy|protect-original|favorite|metadata))?|proxy\/(?:generate|register|[^/]+\/video)|albums(?:\/[^/]+(?:\/photos(?:\/remove)?)?)?|shares(?:\/[^/]+)?|upload(?:\/(?:presign|confirm|check-hashes|gateway-put|multipart\/(?:init|part-urls|complete|abort)|chunked\/(?:init|[^/]+(?:\/(?:complete|part\/\d+))?)))?|check(?:\/[^/]+)?)$/;
   app.use(async (req, res, next) => {
     if (!req.path.startsWith('/api/web-node/')) return next();
     const subPath = req.path.slice('/api/web-node'.length);

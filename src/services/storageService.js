@@ -608,19 +608,27 @@ async function checkProxyAndDuplicate({
   return null;
 }
 
-function buildUploadResult(record, { actualHash, storageType = null }) {
+function buildUploadResult(record, { actualHash, storageType = null, storageState = null, safeToDeleteLocal = null }) {
   const isS3 = storageType === 's3';
+  const effectiveState = storageState || (record && record.storageState) || 'synced';
+  const isStaged = effectiveState !== 'synced';
+  const effectiveSafeToDelete =
+    safeToDeleteLocal !== null ? Boolean(safeToDeleteLocal) : !isStaged;
   const result = {
     success: true,
     backedUp: true,
-    canDelete: true,
-    canReplaceWithProxy: true,
+    canDelete: effectiveSafeToDelete,
+    canReplaceWithProxy: effectiveSafeToDelete,
+    safeToDeleteLocal: effectiveSafeToDelete,
+    storageState: effectiveState,
     checksumVerified: true,
     isDuplicate: false,
-    status: 'stored_verified',
-    message: isS3
-      ? 'Photo backed up and verified in S3 object storage.'
-      : 'Photo backed up and verified on disk.',
+    status: isStaged ? 'staged_verified' : 'stored_verified',
+    message: isStaged
+      ? 'Photo staged on VPS SSD and queued for S3 sync.'
+      : isS3
+        ? 'Photo backed up and verified in S3 object storage.'
+        : 'Photo backed up and verified on disk.',
     hash: actualHash,
     serverSha256: actualHash,
     savedPath: record.relativePath,
@@ -634,6 +642,7 @@ function buildUploadResult(record, { actualHash, storageType = null }) {
   };
   if (isS3) {
     result.storageType = 's3';
+    result.storageBackend = 's3';
   }
   return result;
 }
@@ -653,6 +662,9 @@ async function storeToS3AndIndex({
   totalBytes,
   hashIndex,
   uploadToS3,
+  stageToSsd = null,
+  ssdBufferService = null,
+  stagingDrainWorker = null,
   isFavorite = false,
 }) {
   const objectKey = buildS3ObjectKey({
@@ -664,19 +676,35 @@ async function storeToS3AndIndex({
     prefix: s3Config.prefix,
   });
 
-  await uploadToS3(objectKey, mimeType || 'application/octet-stream');
+  const useSsdStaging = Boolean(
+    ssdBufferService && ssdBufferService.enabled && typeof stageToSsd === 'function'
+  );
 
-  const head = await headS3Object({ s3Config, objectKey });
-  if (head.exists && head.size > 0 && head.size !== totalBytes) {
-    const err = new Error('S3 verification failed: stored object size mismatch');
-    err.statusCode = 502;
-    throw err;
+  if (useSsdStaging) {
+    await stageToSsd(objectKey);
+  } else {
+    await uploadToS3(objectKey, mimeType || 'application/octet-stream');
+
+    const head = await headS3Object({ s3Config, objectKey });
+    if (head.exists && head.size > 0 && head.size !== totalBytes) {
+      const err = new Error('S3 verification failed: stored object size mismatch');
+      err.statusCode = 502;
+      throw err;
+    }
   }
 
+  const nowIso = new Date().toISOString();
   const entryData = {
     hash: actualHash,
     diskHash: actualHash,
     storageType: 's3',
+    storageBackend: 's3',
+    storageState: useSsdStaging ? 'staged' : 'synced',
+    stagingPath: useSsdStaging ? objectKey : null,
+    syncAttempts: 0,
+    syncNextRetryAt: null,
+    syncLastError: null,
+    syncedAt: useSsdStaging ? null : nowIso,
     relativePath: objectKey,
     originalName: safeName,
     size: totalBytes,
@@ -690,8 +718,8 @@ async function storeToS3AndIndex({
     _exifScanned: true,
     _exifVersion: EXIF_SCHEMA_VERSION,
     isFavorite: Boolean(isFavorite),
-    favoritedAt: isFavorite ? new Date().toISOString() : null,
-    uploadedAt: new Date().toISOString(),
+    favoritedAt: isFavorite ? nowIso : null,
+    uploadedAt: nowIso,
   };
 
   const record = await hashIndex.set(actualHash, entryData);
@@ -699,7 +727,16 @@ async function storeToS3AndIndex({
     await hashIndex.set(cleanClientHash, entryData);
   }
 
-  return buildUploadResult(record, { actualHash, storageType: 's3' });
+  if (useSsdStaging && stagingDrainWorker) {
+    stagingDrainWorker.nudge();
+  }
+
+  return buildUploadResult(record, {
+    actualHash,
+    storageType: 's3',
+    storageState: useSsdStaging ? 'staged' : 'synced',
+    safeToDeleteLocal: useSsdStaging ? false : hashIndex.computeSafeToDeleteLocal(record),
+  });
 }
 
 async function verifyDiskAndIndex({
@@ -798,6 +835,8 @@ async function storeAndVerifyPhoto({
   ownerUserId = null,
   folderName = null,
   quotaReservationService = null,
+  ssdBufferService = null,
+  stagingDrainWorker = null,
 }) {
   if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
     const err = new Error('Uploaded photo buffer is empty');
@@ -877,6 +916,12 @@ async function storeAndVerifyPhoto({
           isFavorite,
           uploadToS3: (objectKey, contentType) =>
             putS3Buffer({ s3Config, objectKey, buffer, contentType }),
+          stageToSsd:
+            ssdBufferService && ssdBufferService.enabled
+              ? (objectKey) => ssdBufferService.writeBufferToStaging({ s3Key: objectKey, buffer })
+              : null,
+          ssdBufferService,
+          stagingDrainWorker,
         });
       }
 
@@ -933,6 +978,8 @@ async function finalizeStagedUpload({
   folderName = null,
   quotaReservationService = null,
   reservationId = null,
+  ssdBufferService = null,
+  stagingDrainWorker = null,
 }) {
   const cleanClientHash = normalizeClientHashAndCheckStrict(expectedHash, actualHash, strictChecksum);
 
@@ -1064,6 +1111,22 @@ async function finalizeStagedUpload({
             await fsp.unlink(stagingPath).catch(() => {});
           }
         },
+        stageToSsd:
+          ssdBufferService && ssdBufferService.enabled
+            ? async (objectKey) => {
+                try {
+                  await ssdBufferService.ingestFileToStaging({
+                    s3Key: objectKey,
+                    sourceFilePath: stagingPath,
+                  });
+                } catch (err) {
+                  await fsp.unlink(stagingPath).catch(() => {});
+                  throw err;
+                }
+              }
+            : null,
+        ssdBufferService,
+        stagingDrainWorker,
       });
     }
 
@@ -1119,14 +1182,19 @@ async function storeAndVerifyStream({
   ownerUserId = null,
   folderName = null,
   quotaReservationService = null,
+  ssdBufferService = null,
+  stagingDrainWorker = null,
 }) {
   if (req && req.socket && typeof req.socket.setTimeout === 'function') {
     req.socket.setTimeout(0);
   }
   const useS3 = Boolean(s3Config && isS3Configured(s3Config));
-  const stagingBaseDir = useS3
-    ? path.join(os.tmpdir(), 'photohub-s3-staging')
-    : storageDir;
+  const useSsdBuffer = Boolean(useS3 && ssdBufferService && ssdBufferService.enabled);
+  const stagingBaseDir = useSsdBuffer
+    ? ssdBufferService.stagingTmpDir
+    : useS3
+      ? path.join(os.tmpdir(), 'photohub-s3-staging')
+      : storageDir;
   await fsp.mkdir(stagingBaseDir, { recursive: true });
 
   const declaredLen = Number(req.headers && req.headers['content-length']);
@@ -1134,6 +1202,11 @@ async function storeAndVerifyStream({
     const err = new Error('Uploaded file exceeds maximum upload size');
     err.statusCode = 413;
     throw err;
+  }
+  if (useSsdBuffer) {
+    await ssdBufferService.assertStagingCapacity(
+      Number.isFinite(declaredLen) && declaredLen > 0 ? declaredLen : 0
+    );
   }
 
   // Reserve declared Content-Length up front (skipping if client sent expectedHash that already exists as a duplicate!)
@@ -1188,6 +1261,15 @@ async function storeAndVerifyStream({
         settled = true;
         req.unpipe(ws);
         ws.destroy();
+        if (useSsdBuffer && err && err.code === 'ENOSPC') {
+          const e = new Error(
+            'VPS staging buffer is full or reserved disk threshold reached. Retry after S3 sync catches up.'
+          );
+          e.statusCode = 507;
+          e.code = 'STAGING_BUFFER_FULL';
+          reject(e);
+          return;
+        }
         reject(err);
       };
 
@@ -1210,6 +1292,15 @@ async function storeAndVerifyStream({
         if (maxFileSizeBytes > 0 && totalBytes > maxFileSizeBytes) {
           const err = new Error('Uploaded file exceeds maximum upload size');
           err.statusCode = 413;
+          fail(err);
+          return;
+        }
+        if (useSsdBuffer && ssdBufferService._stagingBytes + totalBytes > ssdBufferService.stagingMaxBytes) {
+          const err = new Error(
+            'VPS staging buffer is full or reserved disk threshold reached. Retry after S3 sync catches up.'
+          );
+          err.statusCode = 507;
+          err.code = 'STAGING_BUFFER_FULL';
           fail(err);
           return;
         }
@@ -1274,6 +1365,8 @@ async function storeAndVerifyStream({
       folderName,
       quotaReservationService,
       reservationId,
+      ssdBufferService,
+      stagingDrainWorker,
     });
   } catch (err) {
     await fsp.unlink(stagingPath).catch(() => {});

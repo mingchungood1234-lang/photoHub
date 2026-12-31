@@ -69,6 +69,7 @@ class SqliteHashStore {
         gps_lat REAL,
         gps_lng REAL,
         storage_backend TEXT NOT NULL DEFAULT 's3',
+        storage_state TEXT NOT NULL DEFAULT 'synced',
         node_path TEXT,
         updated_at TEXT NOT NULL,
         payload TEXT NOT NULL
@@ -82,21 +83,25 @@ class SqliteHashStore {
       );
     `);
 
-    // Safe idempotent migration for existing databases created before hybrid storage
+    // Safe idempotent migration for existing databases created before hybrid storage / SSD buffer
     const cols = this.db.prepare('PRAGMA table_info(hash_records)').all();
     const colNames = new Set(cols.map((c) => c && c.name));
     if (!colNames.has('storage_backend')) {
       this.db.exec(`ALTER TABLE hash_records ADD COLUMN storage_backend TEXT NOT NULL DEFAULT 's3'`);
     }
+    if (!colNames.has('storage_state')) {
+      this.db.exec(`ALTER TABLE hash_records ADD COLUMN storage_state TEXT NOT NULL DEFAULT 'synced'`);
+    }
     if (!colNames.has('node_path')) {
       this.db.exec(`ALTER TABLE hash_records ADD COLUMN node_path TEXT`);
     }
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_hash_records_backend ON hash_records (storage_backend)');
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_hash_records_state ON hash_records (storage_state)');
 
     this._stmtUpsert = this.db.prepare(`
       INSERT INTO hash_records (
-        hash, photo_date, is_favorite, deleted_at, keep_original, gps_lat, gps_lng, storage_backend, node_path, updated_at, payload
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        hash, photo_date, is_favorite, deleted_at, keep_original, gps_lat, gps_lng, storage_backend, storage_state, node_path, updated_at, payload
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(hash) DO UPDATE SET
         photo_date = excluded.photo_date,
         is_favorite = excluded.is_favorite,
@@ -105,12 +110,13 @@ class SqliteHashStore {
         gps_lat = excluded.gps_lat,
         gps_lng = excluded.gps_lng,
         storage_backend = excluded.storage_backend,
+        storage_state = excluded.storage_state,
         node_path = excluded.node_path,
         updated_at = excluded.updated_at,
         payload = excluded.payload
     `);
     this._stmtDelete = this.db.prepare('DELETE FROM hash_records WHERE hash = ?');
-    this._stmtSelectAll = this.db.prepare('SELECT hash, storage_backend, node_path, payload FROM hash_records');
+    this._stmtSelectAll = this.db.prepare('SELECT hash, storage_backend, storage_state, node_path, payload FROM hash_records');
     this._stmtSetMeta = this.db.prepare(`
       INSERT INTO meta (key, value) VALUES (?, ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value
@@ -137,6 +143,9 @@ class SqliteHashStore {
           }
           if (!parsed.nodePath && row.node_path) {
             parsed.nodePath = row.node_path;
+          }
+          if (!parsed.storageState) {
+            parsed.storageState = row.storage_state || 'synced';
           }
           this._knownKeys.add(row.hash);
           out.push([row.hash, parsed]);
@@ -172,6 +181,10 @@ class SqliteHashStore {
             : entry.storageType === 's3'
               ? 's3'
               : 'local');
+        const storageState =
+          typeof entry.storageState === 'string' && entry.storageState.trim()
+            ? entry.storageState.trim()
+            : 'synced';
         const nodePath =
           typeof entry.nodePath === 'string' && entry.nodePath.trim()
             ? entry.nodePath.trim()
@@ -187,6 +200,7 @@ class SqliteHashStore {
           gpsLat,
           gpsLng,
           storageBackend,
+          storageState,
           nodePath,
           nowIso,
           JSON.stringify(entry)
@@ -297,9 +311,143 @@ class SqliteHashStore {
   }
 }
 
+class SqliteCacheIndex {
+  constructor(dbPath) {
+    const mod = getSqliteModule();
+    if (!mod) {
+      throw new Error('node:sqlite is not available in this Node.js runtime');
+    }
+    this.dbPath = dbPath;
+    this.db = new mod.DatabaseSync(dbPath);
+    this.closed = false;
+
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA busy_timeout = 5000;
+      PRAGMA temp_store = MEMORY;
+      CREATE TABLE IF NOT EXISTS cache_entries (
+        s3_key TEXT PRIMARY KEY NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        last_accessed_at INTEGER NOT NULL,
+        is_pinned INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_cache_entries_lru
+        ON cache_entries (is_pinned, last_accessed_at);
+    `);
+
+    this._stmtUpsert = this.db.prepare(`
+      INSERT INTO cache_entries (s3_key, size_bytes, last_accessed_at, is_pinned, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(s3_key) DO UPDATE SET
+        size_bytes = excluded.size_bytes,
+        last_accessed_at = excluded.last_accessed_at,
+        is_pinned = excluded.is_pinned,
+        updated_at = excluded.updated_at
+    `);
+    this._stmtTouch = this.db.prepare(`
+      UPDATE cache_entries SET last_accessed_at = ?, updated_at = ? WHERE s3_key = ?
+    `);
+    this._stmtGet = this.db.prepare(`
+      SELECT s3_key, size_bytes, last_accessed_at, is_pinned, updated_at
+      FROM cache_entries WHERE s3_key = ?
+    `);
+    this._stmtDelete = this.db.prepare('DELETE FROM cache_entries WHERE s3_key = ?');
+    this._stmtListOldestUnpinned = this.db.prepare(`
+      SELECT s3_key, size_bytes, last_accessed_at, is_pinned, updated_at
+      FROM cache_entries
+      WHERE is_pinned = 0
+      ORDER BY last_accessed_at ASC, updated_at ASC
+      LIMIT ?
+    `);
+    this._stmtSummary = this.db.prepare(`
+      SELECT
+        COUNT(*) AS total_files,
+        COALESCE(SUM(size_bytes), 0) AS total_bytes,
+        COALESCE(SUM(CASE WHEN is_pinned = 1 THEN size_bytes ELSE 0 END), 0) AS pinned_bytes,
+        COALESCE(SUM(CASE WHEN is_pinned = 0 THEN size_bytes ELSE 0 END), 0) AS unpinned_bytes
+      FROM cache_entries
+    `);
+  }
+
+  upsert({ s3Key, sizeBytes, isPinned = false, nowMs = Date.now() }) {
+    if (this.closed || !s3Key) return;
+    const size = Math.max(0, Math.floor(Number(sizeBytes) || 0));
+    const pinned = isPinned ? 1 : 0;
+    const ts = Math.floor(Number(nowMs) || Date.now());
+    this._stmtUpsert.run(String(s3Key), size, ts, pinned, ts);
+  }
+
+  touch(s3Key, nowMs = Date.now()) {
+    if (this.closed || !s3Key) return;
+    const ts = Math.floor(Number(nowMs) || Date.now());
+    this._stmtTouch.run(ts, ts, String(s3Key));
+  }
+
+  get(s3Key) {
+    if (this.closed || !s3Key) return null;
+    const row = this._stmtGet.get(String(s3Key));
+    if (!row) return null;
+    return {
+      s3Key: row.s3_key,
+      sizeBytes: Number(row.size_bytes) || 0,
+      lastAccessedAt: Number(row.last_accessed_at) || 0,
+      isPinned: Boolean(row.is_pinned),
+      updatedAt: Number(row.updated_at) || 0,
+    };
+  }
+
+  remove(s3Key) {
+    if (this.closed || !s3Key) return;
+    this._stmtDelete.run(String(s3Key));
+  }
+
+  listOldestUnpinned(limit = 100) {
+    if (this.closed) return [];
+    const rows = this._stmtListOldestUnpinned.all(Math.max(1, Math.min(1000, Math.floor(limit))));
+    return rows.map((row) => ({
+      s3Key: row.s3_key,
+      sizeBytes: Number(row.size_bytes) || 0,
+      lastAccessedAt: Number(row.last_accessed_at) || 0,
+      isPinned: Boolean(row.is_pinned),
+      updatedAt: Number(row.updated_at) || 0,
+    }));
+  }
+
+  getSummary() {
+    if (this.closed) {
+      return { totalFiles: 0, totalBytes: 0, pinnedBytes: 0, unpinnedBytes: 0 };
+    }
+    const row = this._stmtSummary.get();
+    return {
+      totalFiles: Number(row && row.total_files) || 0,
+      totalBytes: Number(row && row.total_bytes) || 0,
+      pinnedBytes: Number(row && row.pinned_bytes) || 0,
+      unpinnedBytes: Number(row && row.unpinned_bytes) || 0,
+    };
+  }
+
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    } catch {
+      // Best-effort WAL checkpoint
+    }
+    try {
+      this.db.close();
+    } catch {
+      // Ignore double close
+    }
+  }
+}
+
 module.exports = {
   isSqliteSupported,
   resolveSqlitePath,
   SqliteHashStore,
-  SQLITE_SCHEMA_VERSION: 1,
+  SqliteCacheIndex,
+  SQLITE_SCHEMA_VERSION: 2,
 };

@@ -241,7 +241,15 @@ async function streamImmutableFileFast(
   req,
   res,
   filePath,
-  { stat = null, variant = null, masterHash = null, contentType = null, contentDisposition = null } = {}
+  {
+    stat = null,
+    variant = null,
+    masterHash = null,
+    contentType = null,
+    contentDisposition = null,
+    cacheControl = 'private, max-age=31536000, immutable',
+    extraHeaders = null,
+  } = {}
 ) {
   const absPath = path.resolve(filePath);
   let fileStat = stat;
@@ -267,13 +275,18 @@ async function streamImmutableFileFast(
   const lastModified = new Date(fileStat.mtimeMs || Date.now()).toUTCString();
 
   res.setHeader('Accept-Ranges', 'bytes');
-  res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+  if (cacheControl) res.setHeader('Cache-Control', cacheControl);
   res.setHeader('ETag', etag);
   res.setHeader('Last-Modified', lastModified);
   res.setHeader('Content-Type', contentType || inferMediaContentType(absPath));
   if (variant) res.setHeader('X-Photo-Variant', variant);
   if (masterHash) res.setHeader('X-Master-Sha256', masterHash);
   if (contentDisposition) res.setHeader('Content-Disposition', contentDisposition);
+  if (extraHeaders && typeof extraHeaders === 'object') {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      if (v !== undefined && v !== null) res.setHeader(k, String(v));
+    }
+  }
 
   const ifNoneMatch = String((req.headers && req.headers['if-none-match']) || '').trim();
   if (
@@ -394,7 +407,7 @@ function sendSmallCachedBufferFast(
   return res.end(buffer);
 }
 
-function createPhotoController({ config }) {
+function createPhotoController({ config, ssdBufferService = null, stagingDrainWorker = null }) {
   function getThumbCacheDir(folderName, storageDir) {
     if (config && config.dataDir) {
       const safeFolder = String(folderName || '_root_')
@@ -447,9 +460,91 @@ function createPhotoController({ config }) {
   async function serveS3Object(
     req,
     res,
-    { objectKey, variant = null, masterHash = null, contentType = null, contentDisposition = null }
+    {
+      objectKey,
+      variant = null,
+      masterHash = null,
+      contentType = null,
+      contentDisposition = null,
+      cacheControl = 'private, max-age=31536000, immutable',
+      isDeviceProxy = false,
+      storageState = null,
+    }
   ) {
-    if (!objectKey || !isS3Configured(config.s3)) {
+    if (!objectKey) return false;
+
+    // SSD Staging Write-Back Buffer + LRU Read Cache resolution order:
+    //   1. staging/ hit (X-Cache: STAGING)
+    //   2. cache/ LRU hit (X-Cache: HIT, touches last_accessed_at)
+    //   3. Garage S3 miss (X-Cache: MISS; Range passes straight through, full 200 GET populates cache/)
+    if (ssdBufferService && ssdBufferService.enabled) {
+      const staged = await ssdBufferService.findStagingFile(objectKey);
+      if (staged) {
+        ssdBufferService.acquireReader(objectKey);
+        try {
+          await streamImmutableFileFast(req, res, staged.path, {
+            stat: staged.stat,
+            variant,
+            masterHash,
+            contentType: contentType || inferMediaContentType(objectKey),
+            contentDisposition,
+            cacheControl,
+            extraHeaders: {
+              'X-Cache': 'STAGING',
+              'X-Storage-State': storageState || 'staged',
+            },
+          });
+        } finally {
+          ssdBufferService.releaseReader(objectKey);
+        }
+        return true;
+      }
+
+      const cached = await ssdBufferService.findCacheFile(objectKey);
+      if (cached) {
+        ssdBufferService.acquireReader(objectKey);
+        ssdBufferService.touchCacheEntry(objectKey);
+        try {
+          await streamImmutableFileFast(req, res, cached.path, {
+            stat: cached.stat,
+            variant,
+            masterHash,
+            contentType: contentType || inferMediaContentType(objectKey),
+            contentDisposition,
+            cacheControl,
+            extraHeaders: {
+              'X-Cache': 'HIT',
+              'X-Storage-State': storageState || 'synced',
+            },
+          });
+        } finally {
+          ssdBufferService.releaseReader(objectKey);
+        }
+        return true;
+      }
+
+      if (!isS3Configured(config.s3)) {
+        return false;
+      }
+
+      await streamS3ObjectToResponse({
+        req,
+        res,
+        s3Config: config.s3,
+        objectKey,
+        variant,
+        masterHash,
+        contentType,
+        contentDisposition,
+        cacheControl,
+        ssdBufferService,
+        isDeviceProxy,
+        storageState: storageState || 'synced',
+      });
+      return true;
+    }
+
+    if (!isS3Configured(config.s3)) {
       return false;
     }
     const rawProxyQuery = String((req.query && req.query.proxy) || '').trim().toLowerCase();
@@ -469,6 +564,7 @@ function createPhotoController({ config }) {
         masterHash,
         contentType,
         contentDisposition,
+        cacheControl,
       });
       return true;
     }
@@ -531,12 +627,24 @@ function createPhotoController({ config }) {
       if (nodePath) {
         await deleteFromHomeNode({ config, nodePath });
       }
-    } else if (record.storageType === 's3') {
-      if (record.relativePath && isS3Configured(config.s3)) {
-        await deleteS3Object({
-          s3Config: config.s3,
-          objectKey: record.relativePath,
-        });
+    } else if (record.storageType === 's3' || record.storageBackend === 's3') {
+      if (record.relativePath) {
+        if (stagingDrainWorker) {
+          stagingDrainWorker.cancelKey(record.relativePath);
+        }
+        if (ssdBufferService && ssdBufferService.enabled) {
+          await ssdBufferService.removeAllLocalCopies(record.relativePath).catch(() => {});
+        }
+        const st = record.storageState || 'synced';
+        if (isS3Configured(config.s3) && (st === 'synced' || st === 'syncing')) {
+          await deleteS3Object({
+            s3Config: config.s3,
+            objectKey: record.relativePath,
+          }).catch((err) => {
+            // If file was mid-syncing and not yet in S3, treat best-effort delete safely
+            if (st === 'synced') throw err;
+          });
+        }
       }
     } else if (record.relativePath) {
       const masterFullPath = resolveInsideStorageDir(storageDir, record.relativePath);
@@ -581,7 +689,14 @@ function createPhotoController({ config }) {
           await deleteFromHomeNode({ config, nodePath: devNodePath }).catch(() => {});
         }
       } else if (record.deviceProxyBackend === 's3') {
-        if (isS3Configured(config.s3)) {
+        if (stagingDrainWorker) {
+          stagingDrainWorker.cancelKey(record.deviceProxyPath);
+        }
+        if (ssdBufferService && ssdBufferService.enabled) {
+          await ssdBufferService.removeAllLocalCopies(record.deviceProxyPath).catch(() => {});
+        }
+        const proxySt = record.deviceProxyStorageState || 'synced';
+        if (isS3Configured(config.s3) && (proxySt === 'synced' || proxySt === 'syncing')) {
           await deleteS3Object({
             s3Config: config.s3,
             objectKey: record.deviceProxyPath,
@@ -766,6 +881,15 @@ function createPhotoController({ config }) {
     }
 
     if (origBackend === 's3') {
+      if (ssdBufferService && ssdBufferService.enabled && record.relativePath) {
+        const localHit =
+          (await ssdBufferService.findStagingFile(record.relativePath)) ||
+          (await ssdBufferService.findCacheFile(record.relativePath));
+        if (localHit) {
+          await fsp.copyFile(localHit.path, destPath);
+          return destPath;
+        }
+      }
       if (!isS3Configured(config.s3)) {
         const err = new Error('S3 is not configured on this server.');
         err.statusCode = 503;
@@ -812,13 +936,20 @@ function createPhotoController({ config }) {
       return;
     }
     if (backend === 's3') {
+      if (ssdBufferService && ssdBufferService.enabled) {
+        await ssdBufferService.ingestFileToStaging({
+          s3Key: deviceProxyPath,
+          sourceFilePath: filePath,
+        });
+        return { staged: true };
+      }
       await uploadFileToS3({
         s3Config: config.s3,
         objectKey: deviceProxyPath,
         filePath,
         contentType: mimeType,
       });
-      return;
+      return { staged: false };
     }
     const localDest = resolveInsideStorageDir(storageDir, deviceProxyPath);
     if (!localDest) {
@@ -850,7 +981,8 @@ function createPhotoController({ config }) {
         isVideo: forceStaticStill ? false : null,
       });
       const deviceProxyPath = buildDeviceProxyPath(userFolder, masterHash, genResult.ext);
-      await storeDeviceProxyFile({
+      const proxyBuffer = await fsp.readFile(genResult.filePath);
+      const storeRes = await storeDeviceProxyFile({
         backend,
         deviceProxyPath,
         userFolder,
@@ -859,13 +991,23 @@ function createPhotoController({ config }) {
         size: genResult.size,
         mimeType: genResult.mimeType,
       });
+      const isStaged = Boolean(storeRes && storeRes.staged);
+      const nowIso = new Date().toISOString();
       await hashIndex.setDeviceProxy(masterHash, {
         deviceProxyPath,
         deviceProxySize: genResult.size,
         deviceProxyMime: genResult.mimeType,
         deviceProxyBackend: backend,
+        deviceProxyStorageState: isStaged ? 'staged' : 'synced',
+        deviceProxyStagingPath: isStaged ? deviceProxyPath : null,
+        deviceProxySyncAttempts: 0,
+        deviceProxySyncNextRetryAt: null,
+        deviceProxySyncLastError: null,
+        deviceProxySyncedAt: isStaged ? null : nowIso,
       });
-      const proxyBuffer = await fsp.readFile(genResult.filePath);
+      if (isStaged && stagingDrainWorker) {
+        stagingDrainWorker.nudge();
+      }
       return {
         deviceProxyPath,
         deviceProxySize: genResult.size,
@@ -978,6 +1120,7 @@ function createPhotoController({ config }) {
         const deviceProxyPath = buildDeviceProxyPath(userFolder, masterHash, ext);
 
         let bytesWritten = 0;
+        let deviceProxyStaged = false;
         if (targetBackend === 'home_node') {
           try {
             const putRes = await putStreamToHomeNode({
@@ -1007,8 +1150,24 @@ function createPhotoController({ config }) {
               error: 'Device proxy payload cannot be empty.',
             });
           }
+        } else if (targetBackend === 's3' && ssdBufferService && ssdBufferService.enabled) {
+          const staged = await ssdBufferService.writeStreamToStaging({
+            s3Key: deviceProxyPath,
+            readableStream: req,
+            expectedSize: contentLengthHeader > 0 ? contentLengthHeader : 0,
+            maxBytes,
+          });
+          bytesWritten = staged.size;
+          if (bytesWritten <= 0) {
+            await ssdBufferService.removeAllLocalCopies(deviceProxyPath).catch(() => {});
+            return res.status(400).json({
+              success: false,
+              error: 'Device proxy payload cannot be empty.',
+            });
+          }
+          deviceProxyStaged = true;
         } else {
-          // Buffer up to maxBytes into a temp file (for S3 or standalone local mode)
+          // Buffer up to maxBytes into a temp file (for direct S3 or standalone local mode)
           const workDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'photohub-devproxy-put-'));
           const tmpFile = path.join(workDir, `proxy${ext}`);
           try {
@@ -1056,12 +1215,22 @@ function createPhotoController({ config }) {
           }
         }
 
+        const nowIso = new Date().toISOString();
         await hashIndex.setDeviceProxy(masterHash, {
           deviceProxyPath,
           deviceProxySize: bytesWritten,
           deviceProxyMime: inferredMime,
           deviceProxyBackend: targetBackend,
+          deviceProxyStorageState: deviceProxyStaged ? 'staged' : 'synced',
+          deviceProxyStagingPath: deviceProxyStaged ? deviceProxyPath : null,
+          deviceProxySyncAttempts: 0,
+          deviceProxySyncNextRetryAt: null,
+          deviceProxySyncLastError: null,
+          deviceProxySyncedAt: deviceProxyStaged ? null : nowIso,
         });
+        if (deviceProxyStaged && stagingDrainWorker) {
+          stagingDrainWorker.nudge();
+        }
 
         return res.status(200).json({
           success: true,
@@ -1071,6 +1240,8 @@ function createPhotoController({ config }) {
           deviceProxySize: bytesWritten,
           deviceProxyMime: inferredMime,
           deviceProxyBackend: targetBackend,
+          storageState: deviceProxyStaged ? 'staged' : 'synced',
+          deviceProxyStorageState: deviceProxyStaged ? 'staged' : 'synced',
         });
       } catch (err) {
         const status = err.statusCode || 500;
@@ -1136,18 +1307,18 @@ function createPhotoController({ config }) {
             return undefined;
           }
           if (proxyBackend === 's3') {
-            if (!isS3Configured(config.s3)) {
-              return res.status(503).json({ success: false, error: 'S3 storage is not configured.' });
-            }
-            await streamS3ObjectToResponse({
-              req,
-              res,
-              s3Config: config.s3,
+            const served = await serveS3Object(req, res, {
               objectKey: record.deviceProxyPath,
               variant: 'device-proxy',
               masterHash,
               contentType: proxyMime,
+              cacheControl: 'private, max-age=3600',
+              isDeviceProxy: true,
+              storageState: record.deviceProxyStorageState || 'synced',
             });
+            if (!served) {
+              return res.status(503).json({ success: false, error: 'S3 storage is not configured.' });
+            }
             return undefined;
           }
           const localProxyFull = resolveInsideStorageDir(storageDir, record.deviceProxyPath);
@@ -2498,6 +2669,23 @@ function createPhotoController({ config }) {
         }
 
         if (effectiveBackend === 's3') {
+          // If SSD buffer is enabled and has the object in staging/ or cache/, serve immediately without probing S3/home_node
+          if (ssdBufferService && ssdBufferService.enabled && record.relativePath) {
+            const localHit =
+              (await ssdBufferService.findStagingFile(record.relativePath)) ||
+              (await ssdBufferService.findCacheFile(record.relativePath));
+            if (localHit) {
+              await serveS3Object(req, res, {
+                objectKey: record.relativePath,
+                masterHash: lookupResult.masterHash,
+                contentType: inferMediaContentType(record.originalName || record.relativePath),
+                contentDisposition,
+                isDeviceProxy: false,
+                storageState: record.storageState || 'synced',
+              });
+              return undefined;
+            }
+          }
           let s3Missing = !isS3Configured(config.s3);
           if (!s3Missing && isHomeNodeConfigured(config)) {
             const head = await headS3Object({
@@ -2537,6 +2725,8 @@ function createPhotoController({ config }) {
               masterHash: lookupResult.masterHash,
               contentType: inferMediaContentType(record.originalName || record.relativePath),
               contentDisposition,
+              isDeviceProxy: false,
+              storageState: record.storageState || 'synced',
             })
           ) {
             return undefined;
