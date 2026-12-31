@@ -10,6 +10,15 @@ on:
       - 'ios/**'
       - '.github/workflows/ios-build.yml'
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "GitHub-hosted macOS runner pool"
+        type: choice
+        default: macos-15-intel
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-26
 
 concurrency:
   group: ios-build-${{ github.ref }}
@@ -18,7 +27,8 @@ concurrency:
 jobs:
   build-ios:
     name: Compile PhotoHubCompressor (iOS)
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository

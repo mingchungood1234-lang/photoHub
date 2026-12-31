@@ -296,11 +296,21 @@ struct SharedStorageView: View {
                         }
                         .buttonStyle(PhotoHubPrimaryButtonStyle())
 
-                        ShareLink(item: link) {
-                            Image(systemName: "square.and.arrow.up")
-                                .frame(minWidth: 44, minHeight: 38)
+                        if #available(iOS 16.0, *) {
+                            ShareLink(item: link) {
+                                Image(systemName: "square.and.arrow.up")
+                                    .frame(minWidth: 44, minHeight: 38)
+                            }
+                            .buttonStyle(PhotoHubSoftButtonStyle())
+                        } else {
+                            Button {
+                                presentLegacyShareSheet(link)
+                            } label: {
+                                Image(systemName: "square.and.arrow.up")
+                                    .frame(minWidth: 44, minHeight: 38)
+                            }
+                            .buttonStyle(PhotoHubSoftButtonStyle())
                         }
-                        .buttonStyle(PhotoHubSoftButtonStyle())
                     }
                 }
                 .padding(10)
@@ -746,5 +756,26 @@ struct SharedStorageView: View {
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    @MainActor
+    private func presentLegacyShareSheet(_ text: String) {
+        let activityVC = UIActivityViewController(activityItems: [text], applicationActivities: nil)
+        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
+              let root = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController else {
+            UIPasteboard.general.string = text
+            toastMessage = "Link copied"
+            return
+        }
+        var top = root
+        while let presented = top.presentedViewController {
+            top = presented
+        }
+        if let popover = activityVC.popoverPresentationController {
+            popover.sourceView = top.view
+            popover.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.midY, width: 1, height: 1)
+            popover.permittedArrowDirections = []
+        }
+        top.present(activityVC, animated: true)
     }
 }
