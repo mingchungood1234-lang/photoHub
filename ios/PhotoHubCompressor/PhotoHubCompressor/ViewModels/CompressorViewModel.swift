@@ -19,6 +19,8 @@ final class CompressorViewModel: ObservableObject {
     @Published var overallProgressFraction: Double = 0
     @Published var sortMode: CandidateSortMode
     @Published var isCheckingServerProxies: Bool = false
+    @Published var includeRestoredOriginals: Bool = false
+    @Published private(set) var restoredOriginalsCount: Int = 0
     @Published var isInspectingGalleryPicks: Bool = false
     @Published var galleryInspectionItems: [GalleryProxyInspectionItem]? = nil
     @Published var inspectionBusyId: String? = nil
@@ -99,6 +101,7 @@ final class CompressorViewModel: ObservableObject {
                     baseURL: self.settings.normalizedBaseURL,
                     apiKey: self.settings.apiKey
                 )
+                let includeRestored = self.includeRestoredOriginals
                 Task.detached(priority: .userInitiated) { [weak self] in
                     // Sync protected/allow-reproxy changes from webpage BEFORE scanning Apple Photos
                     // so items unlocked on webpage immediately appear ready for re-proxying!
@@ -108,15 +111,18 @@ final class CompressorViewModel: ObservableObject {
                             tracker.syncProtectedMasterHashesFromServer(serverProtected)
                         }
                     }
+                    let restoredCount = tracker.countLiveRestoredOriginals()
                     let raw = service.scanCandidates(
                         tracker: tracker,
                         knownServerPhotos: cachedServerPhotos,
-                        skipBackedUpOriginals: backupOnly
+                        skipBackedUpOriginals: backupOnly,
+                        policy: .manualCompress(includeRestoredOriginals: includeRestored)
                     )
                     let sorted = PhotoBackupPipeline.sortCandidates(raw, by: mode)
                     let eligibleCount = sorted.filter { !$0.state.isFinished }.count
                     await MainActor.run {
                         guard let self else { return }
+                        self.restoredOriginalsCount = restoredCount
                         self.applyScannedCandidates(sorted)
                         self.pendingDeleteAssets.removeAll()
                         self.pendingAutoDeleteWhenActive = false
@@ -173,16 +179,20 @@ final class CompressorViewModel: ObservableObject {
                             tracker.syncProtectedMasterHashesFromServer(serverProtected)
                         }
                     }
+                    let includeRestored = await MainActor.run { self?.includeRestoredOriginals ?? false }
+                    let restoredCount = tracker.countLiveRestoredOriginals()
                     let raw = service.scanCandidates(
                         tracker: tracker,
                         knownServerPhotos: cachedServerPhotos,
                         maxResults: 200,
                         maxInspect: 3000,
-                        skipBackedUpOriginals: backupOnly
+                        skipBackedUpOriginals: backupOnly,
+                        policy: .manualCompress(includeRestoredOriginals: includeRestored)
                     )
                     var sorted = PhotoBackupPipeline.sortCandidates(raw, by: mode)
                     if isSignedIn && sorted.contains(where: { $0.state == .pending }) {
                         await MainActor.run {
+                            self?.restoredOriginalsCount = restoredCount
                             self?.statusBanner = "Checking Photos items for compressed proxies…"
                         }
                         let matches = await GalleryProxyDetector.enrichCandidatesWithServer(
@@ -368,6 +378,8 @@ final class CompressorViewModel: ObservableObject {
         deepProxyScanTask = nil
         isProcessing = false
         isScanning = false
+        endAppBackgroundTask()
+        BackgroundBackupManager.shared.finishUserInitiatedContinuedUpload(success: false)
         statusBanner = "Backup paused."
     }
 
@@ -414,6 +426,7 @@ final class CompressorViewModel: ObservableObject {
         }
 
         beginAppBackgroundTask()
+        BackgroundBackupManager.shared.beginUserInitiatedContinuedUpload(totalCount: targetIds.count)
         activeUploadTask?.cancel()
         let notifyOnFinish = !backupOnly && settings.notifyWhenBackgroundUploadFinishes
         let morningHour = 8
@@ -460,11 +473,26 @@ final class CompressorViewModel: ObservableObject {
                 return
             }
 
-            // Batch pre-check existing hashes via POST /api/upload/check-hashes (chunks of 100)
-            let knownExistingHashes = await PhotoBackupPipeline.precheckExistingHashes(
+            // Batch pre-check queued items via POST /api/check (chunks of 100) so workers avoid 1-by-1 HTTP checks
+            let knownCheckResponses = await PhotoBackupPipeline.precheckBatchResponses(
                 for: orderedCandidates,
                 apiClient: apiClient
             )
+            let knownExistingHashes = Set(
+                knownCheckResponses.compactMap { (key, resp) in
+                    (resp.exists && resp.safeToDeleteLocal != false) ? key.lowercased() : nil
+                }
+            )
+
+            // Prefetch actor: pipelines PhotoKit export + SHA-256 hashing of asset N+1 while asset N uploads
+            let prefetchSlot = PhotoPrefetchPipeline(
+                candidatesById: Dictionary(uniqueKeysWithValues: orderedCandidates.map { ($0.id, $0) }),
+                orderedIds: targetIds,
+                photoService: self.photoService
+            )
+            if let firstId = targetIds.first {
+                await prefetchSlot.prefetchNext(afterIndex: -1, fallbackFirstId: firstId)
+            }
 
             let indexedTargets = targetIds.enumerated().map { (index: $0.offset, id: $0.element) }
             let queue = AsyncWorkQueue(indexedTargets)
@@ -480,6 +508,9 @@ final class CompressorViewModel: ObservableObject {
                     group.addTask {
                         var workerFailures = 0
                         while !Task.isCancelled, let work = await queue.next() {
+                            // Kick off export+hash for item N+1 in the background while item N uploads
+                            await prefetchSlot.prefetchNext(afterIndex: work.index)
+                            let prefetched = await prefetchSlot.takePrefetched(id: work.id)
                             let ok = await self.processSingleCandidate(
                                 id: work.id,
                                 apiClient: apiClient,
@@ -495,6 +526,8 @@ final class CompressorViewModel: ObservableObject {
                                 photosSaveSemaphore: photosSaveSemaphore,
                                 largeUploadSemaphore: largeUploadSemaphore,
                                 knownExistingHashes: knownExistingHashes,
+                                knownCheckResponses: knownCheckResponses,
+                                prefetchedMaster: prefetched,
                                 commitGate: commitGate,
                                 commitIndex: work.index,
                                 totalCount: targetIds.count
@@ -516,9 +549,12 @@ final class CompressorViewModel: ObservableObject {
                 }
                 return totalFailures
             }
+            await prefetchSlot.cleanupAll()
             if let commitGate {
                 await commitGate.cancelAll()
             }
+            StorageCleanupService.shared.runOrphanSweepIfNeeded(force: true)
+            DeferredDeviceProxyQueue.shared.drainPendingRetriesIfNeeded(settings: self.settings)
 
             if let updatedInfo = try? await apiClient.whoami() {
                 await MainActor.run {
@@ -533,6 +569,7 @@ final class CompressorViewModel: ObservableObject {
                 self.isProcessing = false
                 self.overallProgressFraction = finishedCleanly ? 1.0 : self.overallProgressFraction
                 self.endAppBackgroundTask()
+                BackgroundBackupManager.shared.finishUserInitiatedContinuedUpload(success: finishedCleanly)
                 let savedStr = ByteCountFormatter.string(fromByteCount: self.totalSavedBytes, countStyle: .file)
                 if !backupOnly && !self.pendingDeleteAssets.isEmpty {
                     let readyCount = self.pendingDeleteAssets.count
@@ -560,6 +597,7 @@ final class CompressorViewModel: ObservableObject {
 
     private func beginAppBackgroundTask() {
         endAppBackgroundTask()
+        UIApplication.shared.isIdleTimerDisabled = true
         activeBgTaskId = UIApplication.shared.beginBackgroundTask(withName: "PhotoHubCompression") { [weak self] in
             Task { @MainActor in
                 self?.endAppBackgroundTask()
@@ -568,6 +606,7 @@ final class CompressorViewModel: ObservableObject {
     }
 
     private func endAppBackgroundTask() {
+        UIApplication.shared.isIdleTimerDisabled = false
         guard activeBgTaskId != .invalid else { return }
         UIApplication.shared.endBackgroundTask(activeBgTaskId)
         activeBgTaskId = .invalid
@@ -588,6 +627,8 @@ final class CompressorViewModel: ObservableObject {
         photosSaveSemaphore: AsyncSemaphore,
         largeUploadSemaphore: AsyncSemaphore? = nil,
         knownExistingHashes: Set<String> = [],
+        knownCheckResponses: [String: CheckResponse] = [:],
+        prefetchedMaster: ExportedMaster? = nil,
         commitGate: OrderedCommitGate? = nil,
         commitIndex: Int? = nil,
         totalCount: Int
@@ -658,6 +699,9 @@ final class CompressorViewModel: ObservableObject {
                 photosSaveSemaphore: photosSaveSemaphore,
                 largeUploadSemaphore: largeUploadSemaphore,
                 knownExistingHashes: knownExistingHashes,
+                knownCheckResponses: knownCheckResponses,
+                prefetchedMaster: prefetchedMaster,
+                allowRestoredOriginal: true,
                 commitGate: commitGate,
                 commitIndex: commitIndex
             ) { [weak self] newState in
@@ -710,12 +754,26 @@ final class CompressorViewModel: ObservableObject {
                 }
                 self.completedCount += 1
                 self.recordItemProgress(id: currentId, fraction: 1.0, totalCount: totalCount)
+                BackgroundBackupManager.shared.updateUserInitiatedContinuedUploadProgress(
+                    completed: self.completedCount,
+                    total: totalCount
+                )
             }
             return true
-        } catch {
+        } catch let apiErr as APIClientError where apiErr.isTransientPauseableStorageError {
+            // 503 HOME_NODE_OFFLINE or 507 STAGING_BUFFER_FULL: pause cleanly without marking permanently failed
+            // or deleting local originals.
             await MainActor.run {
-                self.updateState(id: currentId, state: .failed(error.localizedDescription))
-                self.statusBanner = error.localizedDescription
+                self.updateState(id: currentId, state: .pending)
+                self.statusBanner = apiErr.localizedDescription
+                self.activeUploadTask?.cancel()
+            }
+            return false
+        } catch {
+            let friendly = PhotoBackupPipeline.userFriendlyCompressionError(error)
+            await MainActor.run {
+                self.updateState(id: currentId, state: .failed(friendly))
+                self.statusBanner = friendly
                 self.completedCount += 1
                 self.recordItemProgress(id: currentId, fraction: 1.0, totalCount: totalCount)
             }
@@ -843,6 +901,10 @@ final class CompressorViewModel: ObservableObject {
                     let freedBytes = self.totalSavedBytes > 0 ? self.totalSavedBytes : stagedSaved
 
                     self.candidates.removeAll { deletedSet.contains($0.id) }
+                    for deletedId in deletedSet {
+                        self.tracker.clearRestoredAsset(assetId: deletedId)
+                    }
+                    self.restoredOriginalsCount = self.tracker.countLiveRestoredOriginals()
                     self.pendingDeleteAssets.removeAll { deletedSet.contains($0.localIdentifier) }
                     BackgroundBackupManager.shared.removeStagedItems(ids: deletedSet)
 

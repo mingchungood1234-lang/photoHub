@@ -72,6 +72,90 @@ enum class TrackedAssetOrigin(val rawValue: String) {
 }
 
 /**
+ * Distinct scanner skip policies across auto-backup, auto-compress, and manual Compress / Proxy All.
+ */
+sealed class ScannerPolicy {
+    /** Auto-backup / upload scanner: skips BACKED_UP_ORIGINAL, RESTORED_ORIGINAL, and GENERATED_PROXY. */
+    data object AutoBackup : ScannerPolicy()
+
+    /** Automatic / background compression: skips RESTORED_ORIGINAL and GENERATED_PROXY. */
+    data object AutoCompress : ScannerPolicy()
+
+    /** Manual Compress / explicit Proxy All: skips GENERATED_PROXY; includes RESTORED_ORIGINAL when opted in. */
+    data class ManualCompress(val includeRestoredOriginals: Boolean) : ScannerPolicy()
+}
+
+/**
+ * Pure scanner policy decision helper (unit-testable without Android Context).
+ */
+fun evaluateScannerSkip(
+    origin: TrackedAssetOrigin?,
+    isInFlightSuppressed: Boolean,
+    policy: ScannerPolicy,
+    skipBackedUpOriginals: Boolean = false
+): Boolean {
+    if (isInFlightSuppressed) return true
+    return when (policy) {
+        ScannerPolicy.AutoBackup -> when (origin) {
+            TrackedAssetOrigin.RESTORED_ORIGINAL,
+            TrackedAssetOrigin.GENERATED_PROXY,
+            TrackedAssetOrigin.BACKED_UP_ORIGINAL -> true
+            null -> false
+        }
+        ScannerPolicy.AutoCompress -> when (origin) {
+            TrackedAssetOrigin.RESTORED_ORIGINAL,
+            TrackedAssetOrigin.GENERATED_PROXY -> true
+            TrackedAssetOrigin.BACKED_UP_ORIGINAL -> skipBackedUpOriginals
+            null -> false
+        }
+        is ScannerPolicy.ManualCompress -> when (origin) {
+            TrackedAssetOrigin.GENERATED_PROXY -> true
+            TrackedAssetOrigin.RESTORED_ORIGINAL -> !policy.includeRestoredOriginals
+            TrackedAssetOrigin.BACKED_UP_ORIGINAL -> skipBackedUpOriginals
+            null -> false
+        }
+    }
+}
+
+/**
+ * Key-by-mediaStoreId coexistence registry (verifying that multiple local rows such as
+ * `RESTORED_ORIGINAL` and a newly created `GENERATED_PROXY` can share the same `serverHash`
+ * without UNIQUE(serverHash) conflicts until the user deletes the restored original).
+ */
+data class TrackedLocalAssetRow(
+    val mediaStoreId: String,
+    val serverHash: String,
+    val origin: TrackedAssetOrigin
+)
+
+class CoexistingAssetTrackerIndex {
+    private val rowsByMediaStoreId = linkedMapOf<String, TrackedLocalAssetRow>()
+
+    @Synchronized
+    fun upsert(row: TrackedLocalAssetRow) {
+        rowsByMediaStoreId[row.mediaStoreId.trim()] = row.copy(
+            mediaStoreId = row.mediaStoreId.trim(),
+            serverHash = row.serverHash.trim().lowercase()
+        )
+    }
+
+    @Synchronized
+    fun getByMediaStoreId(mediaStoreId: String): TrackedLocalAssetRow? =
+        rowsByMediaStoreId[mediaStoreId.trim()]
+
+    @Synchronized
+    fun rowsForServerHash(serverHash: String): List<TrackedLocalAssetRow> {
+        val norm = serverHash.trim().lowercase()
+        return rowsByMediaStoreId.values.filter { it.serverHash == norm }
+    }
+
+    @Synchronized
+    fun remove(mediaStoreId: String) {
+        rowsByMediaStoreId.remove(mediaStoreId.trim())
+    }
+}
+
+/**
  * Persists locally compressed proxy URIs, SHA-256 hashes, master-hash mappings,
  * asset origin (`RESTORED_ORIGINAL` / `GENERATED_PROXY` / `BACKED_UP_ORIGINAL`),
  * and in-flight restore suppression so restored assets and proxies are never re-uploaded.
@@ -168,17 +252,77 @@ class LocalProxyTracker private constructor(context: Context) {
             }
     }
 
-    fun shouldSkipAutoBackup(assetId: String, skipBackedUpOriginals: Boolean = false): Boolean {
-        if (isInFlightSuppressed(assetId)) return true
-        return synchronized(lock) {
-            val clean = assetId.trim()
-            if (restoredAssetIds.contains(clean) || assetIds.contains(clean)) return@synchronized true
-            when (TrackedAssetOrigin.fromRaw(assetOriginById[clean])) {
-                TrackedAssetOrigin.RESTORED_ORIGINAL,
-                TrackedAssetOrigin.GENERATED_PROXY -> true
-                TrackedAssetOrigin.BACKED_UP_ORIGINAL -> skipBackedUpOriginals
-                null -> skipBackedUpOriginals && uploadedOriginalAssetIds.contains(clean)
+    fun shouldSkipAutoBackup(assetId: String, skipBackedUpOriginals: Boolean = false): Boolean =
+        shouldSkipAsset(
+            assetId = assetId,
+            policy = if (skipBackedUpOriginals) ScannerPolicy.AutoBackup else ScannerPolicy.AutoCompress,
+            skipBackedUpOriginals = skipBackedUpOriginals
+        )
+
+    fun shouldSkipAsset(
+        assetId: String,
+        policy: ScannerPolicy,
+        skipBackedUpOriginals: Boolean = false
+    ): Boolean {
+        val suppressed = isInFlightSuppressed(assetId)
+        val origin = assetOrigin(assetId)
+        return evaluateScannerSkip(
+            origin = origin,
+            isInFlightSuppressed = suppressed,
+            policy = policy,
+            skipBackedUpOriginals = skipBackedUpOriginals
+        )
+    }
+
+    fun restoredMasterHash(assetId: String): String? = synchronized(lock) {
+        restoredAssetToMaster[assetId.trim()]?.takeIf { it.isNotBlank() }
+    }
+
+    fun countLiveRestoredOriginals(): Int {
+        val ids = synchronized(lock) { restoredAssetIds.toList() }
+        if (ids.isEmpty()) return 0
+        var live = 0
+        for (raw in ids) {
+            val exists = runCatching {
+                appContext.contentResolver.query(
+                    Uri.parse(raw),
+                    arrayOf(MediaStore.MediaColumns._ID),
+                    null,
+                    null,
+                    null
+                )?.use { it.moveToFirst() } ?: false
+            }.getOrDefault(false)
+            if (exists) live++
+        }
+        return live
+    }
+
+    /**
+     * Removes a specific deleted restored original URI from restored tracking after the user
+     * confirms deletion in Review & Free Space (preserving the newly saved proxy row).
+     */
+    fun clearRestoredAsset(assetId: String) {
+        val clean = assetId.trim()
+        if (clean.isEmpty()) return
+        synchronized(lock) {
+            restoredAssetIds.remove(clean)
+            val master = restoredAssetToMaster.remove(clean)
+            if (!master.isNullOrBlank()) {
+                val norm = master.lowercase()
+                val set = restoredMasterToAssetIds[norm]
+                set?.remove(clean)
+                if (set.isNullOrEmpty()) {
+                    restoredMasterToAssetIds.remove(norm)
+                    restoredMasterHashes.remove(norm)
+                }
             }
+            if (assetOriginById[clean] == TrackedAssetOrigin.RESTORED_ORIGINAL.rawValue) {
+                assetOriginById.remove(clean)
+            }
+            saveSet(KEY_RESTORED_IDS, restoredAssetIds)
+            saveSet(KEY_RESTORED_MASTERS, restoredMasterHashes)
+            saveMap(KEY_RESTORED_ASSET_TO_MASTER, restoredAssetToMaster)
+            saveMap(KEY_ASSET_ORIGIN_BY_ID, assetOriginById)
         }
     }
 

@@ -311,6 +311,29 @@ function createShareController({ config, shareStore, contextService, albumStore 
       }
     },
 
+    async rotateShare(req, res) {
+      try {
+        const { folderName } = req.userContext;
+        const rotated = await shareStore.rotateShare(req.params.token, folderName);
+        if (!rotated) {
+          return res.status(404).json({ success: false, error: 'Share link not found.' });
+        }
+        const publicShareUrl = buildPublicShareUrl(req, rotated.token);
+        return res.json({
+          success: true,
+          rotated: true,
+          share: {
+            ...rotated,
+            sharePath: `/s/${encodeURIComponent(rotated.token)}`,
+            shareUrl: publicShareUrl,
+            url: publicShareUrl,
+          },
+        });
+      } catch (err) {
+        return res.status(500).json({ success: false, error: err.message });
+      }
+    },
+
     async getPublicShare(req, res) {
       try {
         const token = req.params.token;

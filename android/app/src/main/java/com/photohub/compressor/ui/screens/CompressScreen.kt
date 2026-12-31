@@ -527,7 +527,8 @@ fun CompressScreen(
                         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             Column(
                                 horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.padding(horizontal = 24.dp)
                             ) {
                                 SunnyMascot(mood = if (uiState.isScanning) MascotMood.UPLOADING else MascotMood.CELEBRATE, size = 96.dp)
                                 Text(
@@ -535,6 +536,23 @@ fun CompressScreen(
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold
                                 )
+                                if (!settingsState.isBackupOnlyMode && (uiState.restoredOriginalsCount > 0 || uiState.includeRestoredOriginals)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Text(
+                                            text = "Include restored originals (${uiState.restoredOriginalsCount})",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Switch(
+                                            checked = uiState.includeRestoredOriginals,
+                                            onCheckedChange = { viewModel.setIncludeRestoredOriginals(it) },
+                                            enabled = !uiState.isScanning && !uiState.isProcessing
+                                        )
+                                    }
+                                }
                             }
                         }
                     } else {
@@ -543,6 +561,7 @@ fun CompressScreen(
                             isBackupOnlyMode = settingsState.isBackupOnlyMode,
                             keepLocalProxy = settingsState.keepLocalProxyInPhotos,
                             onToggleKeepLocal = { settings.setKeepLocalProxyInPhotos(it) },
+                            onToggleIncludeRestored = { viewModel.setIncludeRestoredOriginals(it) },
                             onSelectVideos = { viewModel.selectTopVideos() }
                         )
                         LazyColumn(modifier = Modifier.fillMaxSize()) {
@@ -900,6 +919,7 @@ private fun SummaryHeader(
     isBackupOnlyMode: Boolean,
     keepLocalProxy: Boolean,
     onToggleKeepLocal: (Boolean) -> Unit,
+    onToggleIncludeRestored: (Boolean) -> Unit,
     onSelectVideos: () -> Unit
 ) {
     val context = LocalContext.current
@@ -998,6 +1018,39 @@ private fun SummaryHeader(
                     shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2)
                 ) {
                     Text("Delete Only", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                }
+            }
+
+            if (uiState.restoredOriginalsCount > 0 || uiState.includeRestoredOriginals) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            text = "Include restored originals",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        if (uiState.restoredOriginalsCount > 0) {
+                            Text(
+                                text = "(${uiState.restoredOriginalsCount})",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = PhotoHubOrange
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = uiState.includeRestoredOriginals,
+                        onCheckedChange = onToggleIncludeRestored,
+                        enabled = !uiState.isScanning && !uiState.isProcessing
+                    )
                 }
             }
         }

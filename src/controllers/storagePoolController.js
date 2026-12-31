@@ -1,14 +1,50 @@
 /**
  * PRIVATE SHARED STORAGE POOL CONTROLLER
  *
- * Exposes `/api/storage-pool` endpoints for owners and invited members.
+ * Exposes `/api/storage-pool` and `/api/storage-pools` endpoints for owners and invited members.
  * Only storage capacity is shared; every member's photos remain 100% private.
+ *
+ * Pool invite links are persistent and reusable (`isReusable: true`, `expiresAt: null`,
+ * `maxUses: null`) until the owner explicitly rotates them via `/invite/rotate`.
  */
 
 const { canUseHomeNode } = require('../config/env');
 
 function createStoragePoolController({ config, storagePoolService, contextService, userDirectory }) {
   const maxFriends = Math.max(1, Number(config && config.maxStoragePoolFriends) || 5);
+
+  function resolveInviteBaseUrl(req) {
+    const configured = String(
+      (config && (config.clientGatewayUrl || config.publicWebUrl || config.publicUrl)) || ''
+    )
+      .trim()
+      .replace(/\/+$/, '');
+    if (configured) return configured;
+    if (req && contextService && typeof contextService.resolveRequestBaseUrl === 'function') {
+      const fromReq = String(contextService.resolveRequestBaseUrl(req) || '').trim().replace(/\/+$/, '');
+      if (fromReq) return fromReq;
+    }
+    return 'https://page.mingchun.us.ci';
+  }
+
+  function formatInviteResponse(invite, req) {
+    if (!invite) return null;
+    const baseUrl = resolveInviteBaseUrl(req);
+    const token = invite.inviteToken || invite.token;
+    const shareUrl = `${baseUrl}/join-storage?token=${encodeURIComponent(token)}`;
+    return {
+      ...invite,
+      token,
+      inviteToken: token,
+      isReusable: invite.isReusable !== false,
+      expiresAt: invite.expiresAt ?? null,
+      maxUses: invite.maxUses ?? null,
+      useCount: Number(invite.useCount) || 0,
+      revokedAt: invite.revokedAt ?? null,
+      shareUrl,
+      url: shareUrl,
+    };
+  }
 
   function resolveCallerIdentity(req) {
     const uc = req.userContext || {};
@@ -34,6 +70,16 @@ function createStoragePoolController({ config, storagePoolService, contextServic
       folderName: uc.folderName || '',
       apiKey: uc.apiKey || null,
     };
+  }
+
+  function isOwnerPoolSharingBlocked(caller) {
+    const callerUser = {
+      id: caller.userId,
+      sub: caller.userId,
+      email: caller.email,
+      folderName: caller.folderName,
+    };
+    return Boolean(config && config.blockHomeNodePoolSharing && canUseHomeNode(callerUser, config));
   }
 
   async function resolveUserUsageBytes(folderName) {
@@ -78,7 +124,7 @@ function createStoragePoolController({ config, storagePoolService, contextServic
     return 0;
   }
 
-  async function buildPoolPayload(caller) {
+  async function buildPoolPayload(caller, req = null) {
     const memberPool = storagePoolService.findPoolByMember(caller.userId);
     const ownedPool = storagePoolService.getOwnedPool(caller.userId);
     const activePool = memberPool || ownedPool;
@@ -89,7 +135,15 @@ function createStoragePoolController({ config, storagePoolService, contextServic
       const poolUsedBytes = selfUsedBytes;
       const poolFreeBytes = Math.max(0, totalQuotaBytes - poolUsedBytes);
       const maxAllocatableCapBytes = Math.max(0, totalQuotaBytes - selfUsedBytes);
+      const activeInvites = storagePoolService
+        .listActiveInvitesForOwner(caller.userId)
+        .map((inv) => formatInviteResponse(inv, req));
+      const primaryInvite = formatInviteResponse(
+        storagePoolService.getPrimaryActiveInviteForOwner(caller.userId),
+        req
+      );
       return {
+        id: caller.userId,
         role: 'owner',
         ownerId: caller.userId,
         ownerName: caller.displayName,
@@ -109,7 +163,10 @@ function createStoragePoolController({ config, storagePoolService, contextServic
         otherMembersUsedBytes: 0,
         personalCapBytes: null,
         members: [],
-        activeInvites: storagePoolService.listActiveInvitesForOwner(caller.userId),
+        invite: primaryInvite,
+        inviteToken: primaryInvite ? primaryInvite.token : null,
+        shareUrl: primaryInvite ? primaryInvite.shareUrl : null,
+        activeInvites,
       };
     }
 
@@ -167,7 +224,16 @@ function createStoragePoolController({ config, storagePoolService, contextServic
       };
     }
 
+    const activeInvites = storagePoolService
+      .listActiveInvitesForOwner(caller.userId)
+      .map((inv) => formatInviteResponse(inv, req));
+    const primaryInvite = formatInviteResponse(
+      storagePoolService.getPrimaryActiveInviteForOwner(caller.userId),
+      req
+    );
+
     return {
+      id: activePool.id || activePool.ownerId,
       role: 'owner',
       ownerId: activePool.ownerId,
       ownerName: activePool.ownerName,
@@ -186,31 +252,80 @@ function createStoragePoolController({ config, storagePoolService, contextServic
       otherMembersUsedBytes: othersUsedBytes,
       personalCapBytes: null,
       members: membersOut,
-      activeInvites: storagePoolService.listActiveInvitesForOwner(caller.userId),
+      invite: primaryInvite,
+      inviteToken: primaryInvite ? primaryInvite.token : null,
+      shareUrl: primaryInvite ? primaryInvite.shareUrl : null,
+      activeInvites,
     };
+  }
+
+  function assertPoolIdMatchesCaller(req, caller) {
+    const requestedId = String((req.params && req.params.id) || '').trim();
+    if (!requestedId || requestedId === 'me' || requestedId === 'current' || requestedId === 'default') {
+      return true;
+    }
+    return requestedId === caller.userId || (caller.folderName && requestedId === caller.folderName);
   }
 
   return {
     async getStoragePool(req, res) {
       try {
         const caller = resolveCallerIdentity(req);
-        const pool = await buildPoolPayload(caller);
+        const pool = await buildPoolPayload(caller, req);
         return res.json({ success: true, pool });
       } catch (err) {
         return res.status(500).json({ success: false, error: err.message });
       }
     },
 
+    /**
+     * Idempotent invite read (`GET /api/storage-pool/invite` and `GET /api/storage-pools/:id/invite`).
+     * Always returns the pool's existing active static link without overwriting it; mints one
+     * only if none exists or the previous link was revoked/expired.
+     */
+    async getInvite(req, res) {
+      try {
+        const caller = resolveCallerIdentity(req);
+        if (!assertPoolIdMatchesCaller(req, caller)) {
+          return res.status(403).json({ success: false, error: 'You do not own this storage pool.' });
+        }
+        if (isOwnerPoolSharingBlocked(caller)) {
+          return res.status(403).json({
+            success: false,
+            error: 'ADMIN_ONLY_STORAGE_NODE',
+            message: 'You cannot share an admin-only storage node pool.',
+          });
+        }
+        const invite = await storagePoolService.getOrCreateInvite({
+          ownerId: caller.userId,
+          ownerName: caller.displayName,
+          ownerEmail: caller.email,
+          ownerFolder: caller.folderName,
+        });
+        const formatted = formatInviteResponse(invite, req);
+        return res.json({
+          success: true,
+          invite: formatted,
+          inviteToken: formatted.token,
+          shareUrl: formatted.shareUrl,
+          url: formatted.shareUrl,
+        });
+      } catch (err) {
+        return res.status(400).json({ success: false, error: err.message });
+      }
+    },
+
+    /**
+     * Idempotent invite create/fetch (`POST /api/storage-pool/invites` and `POST /api/storage-pools/:id/invite`).
+     * Reuses the existing active static token when called repeatedly with the same cap (or no cap).
+     */
     async createInvite(req, res) {
       try {
         const caller = resolveCallerIdentity(req);
-        const callerUser = {
-          id: caller.userId,
-          sub: caller.userId,
-          email: caller.email,
-          folderName: caller.folderName,
-        };
-        if (config && config.blockHomeNodePoolSharing && canUseHomeNode(callerUser, config)) {
+        if (!assertPoolIdMatchesCaller(req, caller)) {
+          return res.status(403).json({ success: false, error: 'You do not own this storage pool.' });
+        }
+        if (isOwnerPoolSharingBlocked(caller)) {
           return res.status(403).json({
             success: false,
             error: 'ADMIN_ONLY_STORAGE_NODE',
@@ -218,7 +333,7 @@ function createStoragePoolController({ config, storagePoolService, contextServic
           });
         }
         const body = req.body || {};
-        const livePool = await buildPoolPayload(caller);
+        const livePool = await buildPoolPayload(caller, req);
         if (livePool.role === 'owner' && livePool.remainingFriendSlots <= 0) {
           return res.status(400).json({
             success: false,
@@ -226,8 +341,9 @@ function createStoragePoolController({ config, storagePoolService, contextServic
             maxFriends: livePool.maxFriends,
           });
         }
-        const hasCap = body.personalCapBytes !== null && body.personalCapBytes !== undefined;
-        let validatedCap = null;
+        const hasCapField = Object.prototype.hasOwnProperty.call(body, 'personalCapBytes');
+        const hasCap = hasCapField && body.personalCapBytes !== null && body.personalCapBytes !== undefined;
+        let validatedCap = hasCapField ? null : undefined;
         if (hasCap) {
           const cap = Number(body.personalCapBytes);
           const maxAllowedBytes = livePool.poolFreeBytes;
@@ -241,21 +357,81 @@ function createStoragePoolController({ config, storagePoolService, contextServic
           validatedCap = Math.round(cap);
         }
 
-        const invite = await storagePoolService.createInvite({
+        const invite = await storagePoolService.getOrCreateInvite({
           ownerId: caller.userId,
           ownerName: caller.displayName,
           ownerEmail: caller.email,
           ownerFolder: caller.folderName,
           personalCapBytes: validatedCap,
-          expiresInHours: body.expiresInHours ?? 48,
         });
-        const baseUrl = (config.clientGatewayUrl || config.publicUrl || 'https://page.mingchun.us.ci').replace(/\/+$/, '');
+        const formatted = formatInviteResponse(invite, req);
         return res.json({
           success: true,
-          invite: {
-            ...invite,
-            shareUrl: `${baseUrl}/join-storage?token=${encodeURIComponent(invite.token)}`,
-          },
+          invite: formatted,
+          inviteToken: formatted.token,
+          shareUrl: formatted.shareUrl,
+          url: formatted.shareUrl,
+        });
+      } catch (err) {
+        return res.status(400).json({ success: false, error: err.message });
+      }
+    },
+
+    /**
+     * Explicit manual link reset (`POST /api/storage-pool/invite/rotate` and `POST /api/storage-pools/:id/invite/rotate`).
+     * Invalidates previous active token(s) and issues a brand-new persistent static link.
+     */
+    async rotateInvite(req, res) {
+      try {
+        const caller = resolveCallerIdentity(req);
+        if (!assertPoolIdMatchesCaller(req, caller)) {
+          return res.status(403).json({ success: false, error: 'You do not own this storage pool.' });
+        }
+        if (isOwnerPoolSharingBlocked(caller)) {
+          return res.status(403).json({
+            success: false,
+            error: 'ADMIN_ONLY_STORAGE_NODE',
+            message: 'You cannot share an admin-only storage node pool.',
+          });
+        }
+        const body = req.body || {};
+        const hasCapField = Object.prototype.hasOwnProperty.call(body, 'personalCapBytes');
+        let validatedCap = undefined;
+        if (hasCapField) {
+          if (body.personalCapBytes === null) {
+            validatedCap = null;
+          } else {
+            const livePool = await buildPoolPayload(caller, req);
+            const cap = Number(body.personalCapBytes);
+            const maxAllowedBytes = livePool.poolFreeBytes;
+            if (!Number.isFinite(cap) || cap <= 0 || cap > maxAllowedBytes) {
+              return res.status(400).json({
+                success: false,
+                error: 'CAP_EXCEEDS_AVAILABLE_STORAGE',
+                maxAllowedBytes,
+              });
+            }
+            validatedCap = Math.round(cap);
+          }
+        }
+
+        const invite = await storagePoolService.rotateInvite({
+          ownerId: caller.userId,
+          ownerName: caller.displayName,
+          ownerEmail: caller.email,
+          ownerFolder: caller.folderName,
+          personalCapBytes: validatedCap,
+        });
+        const formatted = formatInviteResponse(invite, req);
+        const pool = await buildPoolPayload(caller, req);
+        return res.json({
+          success: true,
+          rotated: true,
+          invite: formatted,
+          inviteToken: formatted.token,
+          shareUrl: formatted.shareUrl,
+          url: formatted.shareUrl,
+          pool,
         });
       } catch (err) {
         return res.status(400).json({ success: false, error: err.message });
@@ -265,10 +441,14 @@ function createStoragePoolController({ config, storagePoolService, contextServic
     async joinPool(req, res) {
       try {
         const caller = resolveCallerIdentity(req);
-        const token = String((req.body && req.body.token) || '').trim();
+        const token = String(
+          (req.params && req.params.token) ||
+            (req.body && req.body.token) ||
+            ''
+        ).trim();
 
         // Guard: non-home-node users cannot join a pool owned by an admin-only Home Storage Node account.
-        // Checked BEFORE joinByToken so the invite token is NOT consumed and the user is NOT added.
+        // Checked BEFORE joinByToken so the user is NOT added.
         const invitePreview =
           typeof storagePoolService.getInviteByToken === 'function'
             ? storagePoolService.getInviteByToken(token)
@@ -306,12 +486,13 @@ function createStoragePoolController({ config, storagePoolService, contextServic
 
         const oldQuotaBytes = resolveEffectiveUserQuota(caller.userId, caller.email, caller.folderName);
 
-        const { pool: rawPool, member } = await storagePoolService.joinByToken({
+        const { pool: rawPool, member, alreadyMember } = await storagePoolService.joinByToken({
           token,
           userId: caller.userId,
           name: caller.displayName,
           email: caller.email,
           folderName: caller.folderName,
+          maxMembers: maxFriends,
         });
 
         const ownerQuotaBytes = resolveEffectiveUserQuota(rawPool.ownerId, rawPool.ownerEmail, rawPool.ownerFolder);
@@ -320,10 +501,11 @@ function createStoragePoolController({ config, storagePoolService, contextServic
             ? Math.min(ownerQuotaBytes, member.personalCapBytes)
             : ownerQuotaBytes;
 
-        const pool = await buildPoolPayload(caller);
+        const pool = await buildPoolPayload(caller, req);
         return res.json({
           success: true,
-          joined: true,
+          joined: !alreadyMember,
+          alreadyMember: Boolean(alreadyMember),
           ownerName: rawPool.ownerName,
           oldQuotaBytes,
           newQuotaBytes,
@@ -331,6 +513,14 @@ function createStoragePoolController({ config, storagePoolService, contextServic
           pool,
         });
       } catch (err) {
+        if (err && err.code === 'POOL_FRIEND_LIMIT_REACHED') {
+          return res.status(400).json({
+            success: false,
+            error: 'POOL_FRIEND_LIMIT_REACHED',
+            maxFriends,
+            message: err.message,
+          });
+        }
         return res.status(400).json({ success: false, error: err.message });
       }
     },
@@ -346,7 +536,7 @@ function createStoragePoolController({ config, storagePoolService, contextServic
 
         let validatedCap = null;
         if (hasCap) {
-          const livePool = await buildPoolPayload(caller);
+          const livePool = await buildPoolPayload(caller, req);
           const targetMember = (livePool.members || []).find((m) => m.userId === memberUserId);
           const memberCurrentUsedBytes = targetMember ? Math.max(0, Number(targetMember.usedBytes) || 0) : 0;
           const maxAllowedBytes = livePool.poolFreeBytes + memberCurrentUsedBytes;
@@ -366,7 +556,7 @@ function createStoragePoolController({ config, storagePoolService, contextServic
           memberUserId,
           personalCapBytes: validatedCap,
         });
-        const pool = await buildPoolPayload(caller);
+        const pool = await buildPoolPayload(caller, req);
         return res.json({ success: true, member, pool });
       } catch (err) {
         return res.status(400).json({ success: false, error: err.message });
@@ -381,7 +571,7 @@ function createStoragePoolController({ config, storagePoolService, contextServic
           ownerId: caller.userId,
           memberUserId,
         });
-        const pool = await buildPoolPayload(caller);
+        const pool = await buildPoolPayload(caller, req);
         return res.json({ success: true, removed: true, pool });
       } catch (err) {
         return res.status(400).json({ success: false, error: err.message });
@@ -392,7 +582,7 @@ function createStoragePoolController({ config, storagePoolService, contextServic
       try {
         const caller = resolveCallerIdentity(req);
         await storagePoolService.leavePool({ userId: caller.userId });
-        const pool = await buildPoolPayload(caller);
+        const pool = await buildPoolPayload(caller, req);
         return res.json({ success: true, left: true, pool });
       } catch (err) {
         return res.status(400).json({ success: false, error: err.message });

@@ -1787,16 +1787,150 @@
     }
 
     // ---- OWNER VIEW (or not yet in a pool) ----
+    const copyTextWithFallback = async (text) => {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        try {
+          await navigator.clipboard.writeText(text);
+          return true;
+        } catch (_) {
+          // fall through to execCommand fallback
+        }
+      }
+      const hiddenInput = document.createElement('input');
+      hiddenInput.type = 'text';
+      hiddenInput.value = text;
+      hiddenInput.setAttribute('readonly', '');
+      hiddenInput.style.position = 'fixed';
+      hiddenInput.style.left = '-9999px';
+      document.body.appendChild(hiddenInput);
+      hiddenInput.select();
+      hiddenInput.setSelectionRange(0, text.length);
+      let ok = false;
+      try {
+        ok = document.execCommand('copy');
+      } catch (_) {
+        ok = false;
+      }
+      document.body.removeChild(hiddenInput);
+      return ok;
+    };
+
+    const existingStaticUrl =
+      (pool && pool.shareUrl) ||
+      (pool && pool.invite && pool.invite.shareUrl) ||
+      sharedPoolState.lastInviteUrl ||
+      '';
+    if (existingStaticUrl) {
+      sharedPoolState.lastInviteUrl = existingStaticUrl;
+    } else if (!sharedPoolState._fetchingStaticInvite && remainingSlots > 0) {
+      sharedPoolState._fetchingStaticInvite = true;
+      apiFetch('/api/storage-pool/invite')
+        .then((r) => r.json().catch(() => ({})))
+        .then((d) => {
+          const fetchedUrl = (d && (d.shareUrl || (d.invite && d.invite.shareUrl))) || '';
+          if (fetchedUrl) {
+            sharedPoolState.lastInviteUrl = fetchedUrl;
+            renderSharedStoragePool(pool);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          sharedPoolState._fetchingStaticInvite = false;
+        });
+    }
+
+    // Persistent Static Invite Link Card (reusable until explicitly reset)
+    if (sharedPoolState.lastInviteUrl) {
+      const resBox = document.createElement('div');
+      resBox.className = 'pool-invite-result';
+
+      const resLabel = document.createElement('div');
+      resLabel.className = 'pool-hint';
+      resLabel.style.fontWeight = '700';
+      resLabel.style.color = 'var(--ink)';
+      resLabel.textContent = 'Static Pool Invite Link (reusable — never expires until reset)';
+
+      const linkRow = document.createElement('div');
+      linkRow.className = 'pool-invite-link-row';
+
+      const linkInput = document.createElement('input');
+      linkInput.type = 'text';
+      linkInput.readOnly = true;
+      linkInput.className = 'pool-text-input';
+      linkInput.value = sharedPoolState.lastInviteUrl;
+      linkInput.addEventListener('focus', () => linkInput.select());
+
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'btn-primary btn-xs';
+      copyBtn.style.display = 'inline-flex';
+      copyBtn.style.alignItems = 'center';
+      copyBtn.style.gap = '6px';
+      copyBtn.appendChild(createPoolSvg('copy'));
+      const copyLbl = document.createElement('span');
+      copyLbl.textContent = 'Copy Link';
+      copyBtn.appendChild(copyLbl);
+      copyBtn.addEventListener('click', async () => {
+        const copied = await copyTextWithFallback(sharedPoolState.lastInviteUrl);
+        if (copied) {
+          copyLbl.textContent = 'Link copied';
+          showToast('Link copied', 'mint');
+          setTimeout(() => {
+            copyLbl.textContent = 'Copy Link';
+          }, 2000);
+        } else {
+          linkInput.select();
+          showToast('Link selected — press Ctrl+C to copy.', 'mint');
+        }
+      });
+
+      const resetBtn = document.createElement('button');
+      resetBtn.type = 'button';
+      resetBtn.className = 'btn-soft btn-xs';
+      resetBtn.textContent = 'Reset Link';
+      resetBtn.title = 'Invalidate this link and create a new static link';
+      resetBtn.addEventListener('click', async () => {
+        if (!window.confirm('Reset invite link? The old link will stop working for anyone who has not joined yet.')) {
+          return;
+        }
+        resetBtn.disabled = true;
+        try {
+          const r = await apiFetch('/api/storage-pool/invite/rotate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({}),
+          });
+          const d = await r.json().catch(() => ({}));
+          if (!r.ok || !d.shareUrl) {
+            throw new Error(d.message || d.error || 'Could not reset invite link');
+          }
+          sharedPoolState.lastInviteUrl = d.shareUrl;
+          showToast('New static invite link ready. Old link revoked.', 'mint');
+          renderSharedStoragePool(d.pool || pool);
+        } catch (err) {
+          showToast((err && err.message) || 'Failed to reset invite link', 'rose');
+          resetBtn.disabled = false;
+        }
+      });
+
+      linkRow.appendChild(linkInput);
+      linkRow.appendChild(copyBtn);
+      linkRow.appendChild(resetBtn);
+      resBox.appendChild(resLabel);
+      resBox.appendChild(linkRow);
+      bodyEl.appendChild(resBox);
+    }
+
     const actionBar = document.createElement('div');
     actionBar.className = 'pool-action-bar';
 
     const inviteToggleBtn = document.createElement('button');
     inviteToggleBtn.type = 'button';
-    inviteToggleBtn.className = 'btn-primary btn-xs';
+    inviteToggleBtn.className = 'btn-soft btn-xs';
     inviteToggleBtn.id = 'poolInviteFriendBtn';
     inviteToggleBtn.appendChild(createPoolSvg('user-plus'));
     const inviteBtnLabel = document.createElement('span');
-    inviteBtnLabel.textContent = sharedPoolState.inviteOpen ? 'Close Invite' : 'Invite Friend';
+    inviteBtnLabel.textContent = sharedPoolState.inviteOpen ? 'Close Cap Options' : 'Custom Cap Invite';
     inviteToggleBtn.appendChild(inviteBtnLabel);
 
     if (remainingSlots <= 0) {
@@ -1819,7 +1953,7 @@
     }
     bodyEl.appendChild(actionBar);
 
-    // Invite Friend Form
+    // Optional Custom Cap Invite Form
     if (sharedPoolState.inviteOpen && remainingSlots > 0) {
       const form = document.createElement('div');
       form.className = 'pool-invite-form';
@@ -1876,7 +2010,7 @@
       const submitBtn = document.createElement('button');
       submitBtn.type = 'button';
       submitBtn.className = 'btn-primary btn-xs';
-      submitBtn.textContent = 'Generate Invite Link';
+      submitBtn.textContent = 'Get Static Link';
       submitBtn.style.alignSelf = 'flex-start';
 
       const validateInviteCap = () => {
@@ -1936,13 +2070,13 @@
           });
           const data = await res.json().catch(() => ({}));
           if (!res.ok || !data.invite || !data.invite.shareUrl) {
-            throw new Error(data.message || data.error || 'Could not create invite link');
+            throw new Error(data.message || data.error || 'Could not load invite link');
           }
           sharedPoolState.lastInviteUrl = data.invite.shareUrl;
-          showToast('Invite link created!', 'mint');
+          showToast('Static invite link ready!', 'mint');
           renderSharedStoragePool(pool);
         } catch (err) {
-          errorEl.textContent = (err && err.message) || 'Could not create invite link.';
+          errorEl.textContent = (err && err.message) || 'Could not load invite link.';
           errorEl.classList.remove('hidden');
           submitBtn.disabled = false;
         }
@@ -1951,59 +2085,6 @@
       form.appendChild(errorEl);
       form.appendChild(submitBtn);
       bodyEl.appendChild(form);
-    }
-
-    // Generated Invite Link Result
-    if (sharedPoolState.lastInviteUrl) {
-      const resBox = document.createElement('div');
-      resBox.className = 'pool-invite-result';
-
-      const resLabel = document.createElement('div');
-      resLabel.className = 'pool-hint';
-      resLabel.style.fontWeight = '700';
-      resLabel.style.color = 'var(--ink)';
-      resLabel.textContent = 'Private Invite Link (valid 48 hours)';
-
-      const linkRow = document.createElement('div');
-      linkRow.className = 'pool-invite-link-row';
-
-      const linkInput = document.createElement('input');
-      linkInput.type = 'text';
-      linkInput.readOnly = true;
-      linkInput.className = 'pool-text-input';
-      linkInput.value = sharedPoolState.lastInviteUrl;
-      linkInput.addEventListener('focus', () => linkInput.select());
-
-      const copyBtn = document.createElement('button');
-      copyBtn.type = 'button';
-      copyBtn.className = 'btn-primary btn-xs';
-      copyBtn.style.display = 'inline-flex';
-      copyBtn.style.alignItems = 'center';
-      copyBtn.style.gap = '6px';
-      copyBtn.appendChild(createPoolSvg('copy'));
-      const copyLbl = document.createElement('span');
-      copyLbl.textContent = 'Copy Link';
-      copyBtn.appendChild(copyLbl);
-      copyBtn.addEventListener('click', async () => {
-        try {
-          if (navigator.clipboard && navigator.clipboard.writeText) {
-            await navigator.clipboard.writeText(sharedPoolState.lastInviteUrl);
-          } else {
-            linkInput.select();
-            document.execCommand('copy');
-          }
-          showToast('Invite link copied to clipboard.', 'mint');
-        } catch (_) {
-          linkInput.select();
-          showToast('Link selected — press Ctrl+C to copy.', 'mint');
-        }
-      });
-
-      linkRow.appendChild(linkInput);
-      linkRow.appendChild(copyBtn);
-      resBox.appendChild(resLabel);
-      resBox.appendChild(linkRow);
-      bodyEl.appendChild(resBox);
     }
 
     // Members List (Owner only)
@@ -4949,7 +5030,7 @@
         : `Share ${state.shareTargetHashes.length} Photos`;
     $('shareTitleInput').value = defaultTitle || '';
     $('sharePasscodeInput').value = '';
-    $('shareExpirySelect').value = '168';
+    $('shareExpirySelect').value = '0';
     $('shareAllowDownloadCheck').checked = true;
     $('shareMaxViewsInput').value = '';
     $('shareResultBox').classList.add('hidden');
@@ -4977,7 +5058,7 @@
         body: JSON.stringify({
           hashes: state.shareTargetHashes,
           title: $('shareTitleInput').value.trim(),
-          expiresInHours: Number($('shareExpirySelect').value) || 168,
+          expiresInHours: Number($('shareExpirySelect').value) > 0 ? Number($('shareExpirySelect').value) : null,
           passcode: $('sharePasscodeInput').value.trim(),
           allowDownload: Boolean($('shareAllowDownloadCheck').checked),
           maxViews: Number.isFinite(maxViewsVal) && maxViewsVal > 0 ? Math.round(maxViewsVal) : null,
@@ -5035,14 +5116,14 @@
       row.className = 'manage-row';
       const info = document.createElement('div');
       info.className = 'manage-row-info';
-      const expStr = new Date(s.expiresAt).toLocaleDateString();
+      const expStr = s.expiresAt ? `Exp ${new Date(s.expiresAt).toLocaleDateString()}` : 'Never expires';
       const viewsStr = s.maxViews ? `${s.viewCount || 0}/${s.maxViews} views` : `${s.viewCount || 0} views`;
       const flags = [
         `${s.itemCount} item(s)`,
         viewsStr,
         s.hasPasscode ? '🔒 Passcode' : null,
         s.allowDownload === false ? '👁 View Only' : '↓ Downloads OK',
-        `Exp ${expStr}`,
+        expStr,
       ].filter(Boolean).join(' · ');
       const titleEl = document.createElement('strong');
       titleEl.textContent = s.title || 'Shared Photos';

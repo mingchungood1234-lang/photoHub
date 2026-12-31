@@ -44,6 +44,17 @@ enum TrackedAssetOrigin: String, Codable, Sendable {
     case generatedProxy = "generated_proxy"
 }
 
+/// Distinct scanner skip policies so auto-backup and auto-compress never touch restored originals,
+/// while manual Compress and Proxy All (when opted in) allow intentional re-compression.
+enum ScannerPolicy: Equatable, Sendable {
+    /// Auto-backup / upload scanner: skips backedUpOriginal, restoredOriginal, and generatedProxy.
+    case autoBackup
+    /// Automatic / background compression: skips restoredOriginal and generatedProxy.
+    case autoCompress
+    /// Manual Compress / explicit Proxy All: always skips generatedProxy; includes restoredOriginal when opted in.
+    case manualCompress(includeRestoredOriginals: Bool)
+}
+
 /// Persists locally compressed proxy identifiers, SHA-256 hashes, and master-hash mappings
 /// so proxies and restored originals are never re-uploaded and can be resolved back to their server master.
 final class LocalProxyTracker {
@@ -191,19 +202,98 @@ final class LocalProxyTracker {
     }
 
     func shouldSkipAutoBackup(assetId: String, skipBackedUpOriginals: Bool = false) -> Bool {
+        shouldSkipAsset(
+            assetId: assetId,
+            policy: skipBackedUpOriginals ? .autoBackup : .autoCompress,
+            skipBackedUpOriginals: skipBackedUpOriginals
+        )
+    }
+
+    func shouldSkipAsset(
+        assetId: String,
+        policy: ScannerPolicy,
+        skipBackedUpOriginals: Bool = false
+    ) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         if inFlightRestoredLocalIDs.contains(assetId) { return true }
-        if restoredAssetIds.contains(assetId) || assetIds.contains(assetId) { return true }
-        if let raw = assetOriginById[assetId], let origin = TrackedAssetOrigin(rawValue: raw) {
+        let origin: TrackedAssetOrigin? = {
+            if let raw = assetOriginById[assetId], let parsed = TrackedAssetOrigin(rawValue: raw) {
+                return parsed
+            }
+            if restoredAssetIds.contains(assetId) { return .restoredOriginal }
+            if assetIds.contains(assetId) { return .generatedProxy }
+            if uploadedOriginalAssetIds.contains(assetId) { return .backedUpOriginal }
+            return nil
+        }()
+        switch policy {
+        case .autoBackup:
+            switch origin {
+            case .restoredOriginal, .generatedProxy, .backedUpOriginal:
+                return true
+            case nil:
+                return false
+            }
+        case .autoCompress:
             switch origin {
             case .restoredOriginal, .generatedProxy:
                 return true
             case .backedUpOriginal:
                 return skipBackedUpOriginals
+            case nil:
+                return false
+            }
+        case .manualCompress(let includeRestoredOriginals):
+            switch origin {
+            case .generatedProxy:
+                return true
+            case .restoredOriginal:
+                return !includeRestoredOriginals
+            case .backedUpOriginal:
+                return skipBackedUpOriginals
+            case nil:
+                return false
             }
         }
-        return skipBackedUpOriginals && uploadedOriginalAssetIds.contains(assetId)
+    }
+
+    /// Counts live restored original `PHAsset`s currently present in Apple Photos so Proxy All can display the count.
+    func countLiveRestoredOriginals() -> Int {
+        lock.lock()
+        let ids = Array(restoredAssetIds)
+        lock.unlock()
+        guard !ids.isEmpty else { return 0 }
+        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
+        return fetched.count
+    }
+
+    /// Removes a specific deleted restored original `localIdentifier` from restored tracking
+    /// after the user confirms deleting it in Review & Free Space (preserving the newly saved proxy row).
+    func clearRestoredAsset(assetId: String) {
+        let clean = assetId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        lock.lock()
+        restoredAssetIds.remove(clean)
+        if let master = restoredAssetToMaster.removeValue(forKey: clean) {
+            let norm = master.lowercased()
+            if var list = restoredMasterToAssetIds[norm] {
+                list.removeAll { $0 == clean }
+                if list.isEmpty {
+                    restoredMasterToAssetIds.removeValue(forKey: norm)
+                    restoredMasterHashes.remove(norm)
+                } else {
+                    restoredMasterToAssetIds[norm] = list
+                }
+            }
+        }
+        if assetOriginById[clean] == TrackedAssetOrigin.restoredOriginal.rawValue {
+            assetOriginById.removeValue(forKey: clean)
+        }
+        defaults.set(Array(restoredAssetIds), forKey: restoredAssetIdsKey)
+        defaults.set(Array(restoredMasterHashes), forKey: restoredMastersKey)
+        defaults.set(restoredAssetToMaster, forKey: restoredAssetToMasterKey)
+        defaults.set(assetOriginById, forKey: assetOriginByIdKey)
+        lock.unlock()
     }
 
     func isKnownSyncedServerHash(_ hash: String) -> Bool {

@@ -12518,3 +12518,197 @@ test('99. S3 SSD LRU Read Cache: cold MISS->HIT, Range bypass, pinned device-pro
   assert.equal(await ssd.findCacheFile(putProxyJson.deviceProxyPath), null);
   assert.equal(s3Objects.has(putProxyJson.deviceProxyPath), false);
 });
+
+test('100. Static reusable storage-pool & share links, rotate reset, and batch POST /api/check (1-100 hashes)', async (t) => {
+  const ctx = await startTestServer({
+    userKeys: 'owner_100:owner100,friend_a_100:frienda100,friend_b_100:friendb100,friend_c_100:friendc100',
+    publicUrl: 'https://page.mingchun.us.ci',
+    defaultQuotaGb: 100,
+    rateLimitEnabled: false,
+  });
+  t.after(() => ctx.cleanup());
+
+  const ownerHeaders = { 'X-API-Key': 'owner_100', 'Content-Type': 'application/json' };
+  const friendAHeaders = { 'X-API-Key': 'friend_a_100', 'Content-Type': 'application/json' };
+  const friendBHeaders = { 'X-API-Key': 'friend_b_100', 'Content-Type': 'application/json' };
+  const friendCHeaders = { 'X-API-Key': 'friend_c_100', 'Content-Type': 'application/json' };
+
+  // 1. Idempotent invite read/create returns the exact same static token (expiresAt: null, isReusable: true)
+  const invGet1 = await (await ctx.request('/api/storage-pools/me/invite', { headers: ownerHeaders })).json();
+  const invGet2 = await (await ctx.request('/api/storage-pool/invite', { headers: ownerHeaders })).json();
+  const invPost = await (
+    await ctx.request('/api/storage-pool/invites', {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({}),
+    })
+  ).json();
+
+  assert.equal(invGet1.success, true);
+  assert.ok(invGet1.inviteToken && invGet1.inviteToken.length >= 24);
+  assert.equal(invGet2.inviteToken, invGet1.inviteToken, 'Repeated GET must return identical static token');
+  assert.equal(invPost.invite.token, invGet1.inviteToken, 'Repeated POST must not overwrite active static token');
+  assert.equal(invGet1.invite.isReusable, true);
+  assert.equal(invGet1.invite.expiresAt, null);
+  assert.equal(invGet1.invite.maxUses, null);
+  assert.equal(invGet1.invite.revokedAt, null);
+  assert.equal(
+    invGet1.shareUrl,
+    `https://page.mingchun.us.ci/join-storage?token=${encodeURIComponent(invGet1.inviteToken)}`
+  );
+
+  // 2. Two different users join with the SAME static token; useCount increments to 2 and token stays active
+  const joinA = await ctx.request(`/api/storage-pools/join/${encodeURIComponent(invGet1.inviteToken)}`, {
+    method: 'POST',
+    headers: friendAHeaders,
+  });
+  assert.equal(joinA.status, 200);
+  const joinAJson = await joinA.json();
+  assert.equal(joinAJson.success, true);
+  assert.equal(joinAJson.joined, true);
+  assert.equal(joinAJson.alreadyMember, false);
+
+  const joinB = await ctx.request('/api/storage-pool/join', {
+    method: 'POST',
+    headers: friendBHeaders,
+    body: JSON.stringify({ token: invGet1.inviteToken }),
+  });
+  assert.equal(joinB.status, 200);
+  const joinBJson = await joinB.json();
+  assert.equal(joinBJson.success, true);
+  assert.equal(joinBJson.joined, true);
+  assert.equal(joinBJson.alreadyMember, false);
+
+  // 3. Re-joining as an existing member returns 200 OK with alreadyMember: true (without double-counting useCount)
+  const rejoinA = await ctx.request('/api/storage-pool/join', {
+    method: 'POST',
+    headers: friendAHeaders,
+    body: JSON.stringify({ token: invGet1.inviteToken }),
+  });
+  assert.equal(rejoinA.status, 200);
+  const rejoinAJson = await rejoinA.json();
+  assert.equal(rejoinAJson.success, true);
+  assert.equal(rejoinAJson.alreadyMember, true);
+
+  const poolState = await (await ctx.request('/api/storage-pool', { headers: ownerHeaders })).json();
+  assert.equal(poolState.pool.members.length, 2);
+  assert.equal(poolState.pool.invite.useCount, 2);
+  assert.equal(poolState.pool.invite.token, invGet1.inviteToken);
+
+  // 4. Explicit rotate invalidates old token and issues a new active static token
+  const rotateRes = await ctx.request('/api/storage-pools/me/invite/rotate', {
+    method: 'POST',
+    headers: ownerHeaders,
+    body: JSON.stringify({}),
+  });
+  assert.equal(rotateRes.status, 200);
+  const rotateJson = await rotateRes.json();
+  assert.equal(rotateJson.rotated, true);
+  assert.ok(rotateJson.inviteToken && rotateJson.inviteToken !== invGet1.inviteToken);
+  assert.equal(rotateJson.invite.isReusable, true);
+  assert.equal(rotateJson.invite.expiresAt, null);
+
+  // Old token is now rejected for friend C, while new token succeeds
+  const oldJoinC = await ctx.request('/api/storage-pool/join', {
+    method: 'POST',
+    headers: friendCHeaders,
+    body: JSON.stringify({ token: invGet1.inviteToken }),
+  });
+  assert.equal(oldJoinC.status, 400);
+
+  const newJoinC = await ctx.request('/api/storage-pool/join', {
+    method: 'POST',
+    headers: friendCHeaders,
+    body: JSON.stringify({ token: rotateJson.inviteToken }),
+  });
+  assert.equal(newJoinC.status, 200);
+  assert.equal((await newJoinC.json()).joined, true);
+
+  // 5. Persistent share links default to expiresAt: null, isReusable: true, and support /rotate
+  const photo1 = Buffer.from('\xff\xd8\xff\xe0STATIC-SHARE-100-A\xff\xd9', 'latin1');
+  const photo2 = Buffer.from('\xff\xd8\xff\xe0STATIC-SHARE-100-B\xff\xd9', 'latin1');
+  const up1 = await (
+    await ctx.request('/api/upload', {
+      method: 'POST',
+      headers: { ...ownerHeaders, 'Content-Type': 'image/jpeg', 'X-File-Name': 'IMG_100_A.jpg' },
+      body: photo1,
+    })
+  ).json();
+  const up2 = await (
+    await ctx.request('/api/upload', {
+      method: 'POST',
+      headers: { ...ownerHeaders, 'Content-Type': 'image/jpeg', 'X-File-Name': 'IMG_100_B.jpg' },
+      body: photo2,
+    })
+  ).json();
+
+  const shareCreate = await (
+    await ctx.request('/api/shares', {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({ hashes: [up1.hash], title: 'Permanent Album' }),
+    })
+  ).json();
+  assert.equal(shareCreate.success, true);
+  assert.equal(shareCreate.share.expiresAt, null);
+  assert.equal(shareCreate.share.isReusable, true);
+
+  const shareRotate = await (
+    await ctx.request(`/api/shares/${encodeURIComponent(shareCreate.share.token)}/rotate`, {
+      method: 'POST',
+      headers: ownerHeaders,
+    })
+  ).json();
+  assert.equal(shareRotate.success, true);
+  assert.notEqual(shareRotate.share.token, shareCreate.share.token);
+  assert.equal((await ctx.request(`/api/public/share/${encodeURIComponent(shareCreate.share.token)}`)).status, 404);
+  assert.equal((await ctx.request(`/api/public/share/${encodeURIComponent(shareRotate.share.token)}`)).status, 200);
+
+  // 6. Batch POST /api/check handles 1-100 hashes accurately + preserves single-hash compatibility & user isolation
+  const missingHash = 'f'.repeat(64);
+  const batchRes = await ctx.request('/api/check', {
+    method: 'POST',
+    headers: ownerHeaders,
+    body: JSON.stringify({ hashes: [up1.hash, up2.hash, missingHash] }),
+  });
+  assert.equal(batchRes.status, 200);
+  const batchJson = await batchRes.json();
+  assert.equal(batchJson.success, true);
+  assert.equal(batchJson.results[up1.hash].exists, true);
+  assert.equal(batchJson.results[up1.hash].safeToDeleteLocal, true);
+  assert.equal(batchJson.results[up1.hash].storageState, 'synced');
+  assert.equal(batchJson.results[up1.hash].inTrash, false);
+  assert.equal(batchJson.results[up1.hash].assetRole, 'primary');
+  assert.equal(batchJson.results[up2.hash].exists, true);
+  assert.equal(batchJson.results[missingHash].exists, false);
+
+  // User isolation: friend A must NOT see owner's uploaded hashes
+  const friendBatch = await (
+    await ctx.request('/api/check', {
+      method: 'POST',
+      headers: friendAHeaders,
+      body: JSON.stringify({ hashes: [up1.hash] }),
+    })
+  ).json();
+  assert.equal(friendBatch.results[up1.hash].exists, false);
+
+  // Rejects > 100 hashes on POST /api/check
+  const tooMany = Array.from({ length: 101 }, (_, i) => String(i).padStart(64, 'a'));
+  const overLimitRes = await ctx.request('/api/check', {
+    method: 'POST',
+    headers: ownerHeaders,
+    body: JSON.stringify({ hashes: tooMany }),
+  });
+  assert.equal(overLimitRes.status, 400);
+
+  // Backward compatibility: single-hash POST /api/check still works identically
+  const singleRes = await ctx.request('/api/check', {
+    method: 'POST',
+    headers: ownerHeaders,
+    body: JSON.stringify({ hash: up1.hash }),
+  });
+  assert.equal(singleRes.status, 200);
+  const singleJson = await singleRes.json();
+  assert.equal(singleJson.exists, true);
+  assert.equal(singleJson.hash, up1.hash);
+});

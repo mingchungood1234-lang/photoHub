@@ -3,9 +3,11 @@ package com.photohub.compressor.media
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import androidx.exifinterface.media.ExifInterface
@@ -216,11 +218,9 @@ object ProxyGenerator {
         BitmapFactory.decodeFile(masterFile.absolutePath, boundsOpts)
         val srcWidth = boundsOpts.outWidth
         val srcHeight = boundsOpts.outHeight
-        if (srcWidth <= 0 || srcHeight <= 0) {
-            throw IOException("Could not open original photo for proxy generation.")
-        }
+        val needsImageDecoderFallback = (srcWidth <= 0 || srcHeight <= 0)
 
-        val longestEdge = maxOf(srcWidth, srcHeight)
+        val longestEdge = if (needsImageDecoderFallback) 0 else maxOf(srcWidth, srcHeight)
         val targetMaxPx = if (maxPixelSize <= 0) {
             when {
                 longestEdge > 4096 -> 1920
@@ -229,11 +229,13 @@ object ProxyGenerator {
                 longestEdge > 0 -> maxOf(640, (longestEdge * 0.75).toInt())
                 else -> 1440
             }
-        } else {
+        } else if (longestEdge > 0) {
             minOf(longestEdge, maxPixelSize)
+        } else {
+            maxPixelSize
         }
 
-        val oriRotation = readExifRotationDegrees(masterFile)
+        val oriRotation = if (needsImageDecoderFallback) 0 else readExifRotationDegrees(masterFile)
         val masterSize = masterFile.length().takeIf { it > 0L } ?: Long.MAX_VALUE
 
         val firstPass = runCatching {
@@ -264,6 +266,75 @@ object ProxyGenerator {
         )
     }
 
+    private fun decodeBitmapWithImageDecoderFallback(
+        masterFile: File,
+        maxPixelSize: Int,
+        rotationDegrees: Int
+    ): Bitmap {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(masterFile.absolutePath, opts)
+        val decoded: Bitmap? = if (opts.outWidth > 0 && opts.outHeight > 0) {
+            val maxDim = maxOf(opts.outWidth, opts.outHeight)
+            var inSample = 1
+            while (maxDim / inSample > maxPixelSize * 2) {
+                inSample *= 2
+            }
+            BitmapFactory.decodeFile(
+                masterFile.absolutePath,
+                BitmapFactory.Options().apply { inSampleSize = inSample }
+            )
+        } else {
+            null
+        }
+
+        if (decoded != null) {
+            val rotated = if (rotationDegrees != 0) {
+                val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
+                Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true).also {
+                    if (it !== decoded) decoded.recycle()
+                }
+            } else {
+                decoded
+            }
+            val curMax = maxOf(rotated.width, rotated.height)
+            return if (curMax > maxPixelSize) {
+                val scale = maxPixelSize.toFloat() / curMax.toFloat()
+                val w = (rotated.width * scale).toInt().coerceAtLeast(1)
+                val h = (rotated.height * scale).toInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(rotated, w, h, true).also {
+                    if (it !== rotated) rotated.recycle()
+                }
+            } else {
+                rotated
+            }
+        }
+
+        // API 28+ ImageDecoder handles HEIC / AVIF / DNG / RAW formats where BitmapFactory returns null,
+        // and automatically applies EXIF orientation while decoding only the still frame (stripping Motion MP4).
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            return runCatching {
+                val source = ImageDecoder.createSource(masterFile)
+                ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    val w = info.size.width
+                    val h = info.size.height
+                    val longest = maxOf(w, h)
+                    if (longest > maxPixelSize && maxPixelSize > 0) {
+                        val scale = maxPixelSize.toFloat() / longest.toFloat()
+                        decoder.setTargetSize(
+                            (w * scale).toInt().coerceAtLeast(1),
+                            (h * scale).toInt().coerceAtLeast(1)
+                        )
+                    }
+                }
+            }.getOrElse { err ->
+                throw IOException("Format unsupported — could not decode original image (${err.localizedMessage ?: "unreadable"}).", err)
+            }
+        }
+
+        throw IOException("Format unsupported — could not decode original image.")
+    }
+
     private fun readExifRotationDegrees(file: File): Int = try {
         val exif = ExifInterface(file)
         when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
@@ -284,44 +355,18 @@ object ProxyGenerator {
         rotationDegrees: Int,
         masterHash: String?
     ): GeneratedProxy {
-        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(masterFile.absolutePath, opts)
-        val maxDim = maxOf(opts.outWidth, opts.outHeight)
-        var inSample = 1
-        while (maxDim / inSample > maxPixelSize * 2) {
-            inSample *= 2
-        }
+        val scaled = decodeBitmapWithImageDecoderFallback(
+            masterFile = masterFile,
+            maxPixelSize = maxPixelSize,
+            rotationDegrees = rotationDegrees
+        )
 
-        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = inSample }
-        val decoded = BitmapFactory.decodeFile(masterFile.absolutePath, decodeOpts)
-            ?: throw IOException("Could not downsample original photo container.")
-
-        val rotated = if (rotationDegrees != 0) {
-            val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
-            Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true).also {
-                if (it !== decoded) decoded.recycle()
-            }
-        } else {
-            decoded
-        }
-
-        val curMax = maxOf(rotated.width, rotated.height)
-        val scaled = if (curMax > maxPixelSize) {
-            val scale = maxPixelSize.toFloat() / curMax.toFloat()
-            val w = (rotated.width * scale).toInt().coerceAtLeast(1)
-            val h = (rotated.height * scale).toInt().coerceAtLeast(1)
-            Bitmap.createScaledBitmap(rotated, w, h, true).also {
-                if (it !== rotated) rotated.recycle()
-            }
-        } else {
-            rotated
-        }
-
+        // Freshly encoded static JPEG strips any trailing Motion Photo MP4 bytes and MotionPhoto/MicroVideo XMP tags.
         val outFile = makeTaggedProxyTempFile(context, masterHash, "jpg", "proxy")
         try {
             outFile.outputStream().use { out ->
                 if (!scaled.compress(Bitmap.CompressFormat.JPEG, qualityPercent, out)) {
-                    throw IOException("Could not write compressed JPEG proxy.")
+                    throw IOException("Format unsupported — could not encode compressed JPEG proxy.")
                 }
             }
         } finally {

@@ -88,6 +88,8 @@ data class CompressUiState(
     val totalToProcess: Int = 0,
     val overallProgressFraction: Float = 0f,
     val sortMode: CandidateSortMode = CandidateSortMode.LARGEST_VIDEOS_FIRST,
+    val includeRestoredOriginals: Boolean = false,
+    val restoredOriginalsCount: Int = 0,
     val recentlyDeletedNoticeCount: Int = 0,
     val recentlyDeletedNoticeBytes: Long = 0L,
     val backgroundActiveCount: Int = 0
@@ -183,6 +185,7 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
         bgManager.ensureMediaObserverAndSchedule()
 
         val mode = _uiState.value.sortMode
+        val includeRestored = _uiState.value.includeRestoredOriginals
         val cur = settings.current
         val backupOnly = cur.isBackupOnlyMode
         viewModelScope.launch(Dispatchers.IO) {
@@ -195,12 +198,14 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
                     tracker.syncProtectedMasterHashesFromServer(serverProtected)
                 }
             }
+            val restoredCount = tracker.countLiveRestoredOriginals()
             val cached = LocalProxyStore.getInstance(context)
                 .cachedPhotos(cur.normalizedBaseUrl, cur.apiKeyCacheScope)
             val raw = mediaService.scanCandidates(
                 tracker = tracker,
                 knownServerPhotos = cached,
-                skipBackedUpOriginals = backupOnly
+                skipBackedUpOriginals = backupOnly,
+                policy = com.photohub.compressor.sync.ScannerPolicy.ManualCompress(includeRestored)
             )
             val sorted = PhotoBackupPipeline.sortCandidates(raw, mode)
             val eligibleCount = sorted.count { !it.state.isFinished }
@@ -210,6 +215,7 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
                     it.copy(
                         pendingDeleteIds = emptyList(),
                         isScanning = false,
+                        restoredOriginalsCount = restoredCount,
                         statusBanner = if (sorted.isEmpty()) {
                             if (backupOnly) {
                                 "All gallery photos & videos are safely backed up · Originals kept on phone."
@@ -249,6 +255,7 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
         bgManager.ensureMediaObserverAndSchedule()
 
         val mode = _uiState.value.sortMode
+        val includeRestored = _uiState.value.includeRestoredOriginals
         val cur = settings.current
         val backupOnly = cur.isBackupOnlyMode
         viewModelScope.launch(Dispatchers.IO) {
@@ -259,6 +266,7 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
                     tracker.syncProtectedMasterHashesFromServer(serverProtected)
                 }
             }
+            val restoredCount = tracker.countLiveRestoredOriginals()
             val cached = LocalProxyStore.getInstance(context)
                 .cachedPhotos(cur.normalizedBaseUrl, cur.apiKeyCacheScope)
             val raw = mediaService.scanCandidates(
@@ -266,12 +274,13 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
                 knownServerPhotos = cached,
                 maxResults = 200,
                 maxInspect = 3000,
-                skipBackedUpOriginals = backupOnly
+                skipBackedUpOriginals = backupOnly,
+                policy = com.photohub.compressor.sync.ScannerPolicy.ManualCompress(includeRestored)
             )
             var sorted = PhotoBackupPipeline.sortCandidates(raw, mode)
             if (cur.isSignedIn && sorted.any { it.state is PhotoCompressionState.Pending }) {
                 withContext(Dispatchers.Main) {
-                    _uiState.update { it.copy(statusBanner = "Checking Gallery items for compressed proxies…") }
+                    _uiState.update { it.copy(restoredOriginalsCount = restoredCount, statusBanner = "Checking Gallery items for compressed proxies…") }
                 }
                 val client = PhotoHubApiClient(context, settings)
                 val matches = GalleryProxyDetector.enrichCandidatesWithServer(
@@ -489,6 +498,12 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun setIncludeRestoredOriginals(include: Boolean) {
+        if (_uiState.value.includeRestoredOriginals == include) return
+        _uiState.update { it.copy(includeRestoredOriginals = include) }
+        scanLibrary()
+    }
+
     fun startProcessingSelectedPhotos() {
         if (_uiState.value.isProcessing) return
         val cur = settings.current
@@ -544,12 +559,26 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
                 return@launch
             }
 
+            val orderedCandidates = targetIds.mapNotNull { tid ->
+                _uiState.value.candidates.firstOrNull { it.id == tid }
+            }
+            val knownCheckResponses = PhotoBackupPipeline.precheckBatchResponses(
+                context = context,
+                candidates = orderedCandidates,
+                apiClient = apiClient
+            )
+            val knownExistingHashes = knownCheckResponses.entries
+                .filter { (_, resp) -> resp.exists && resp.safeToDeleteLocal }
+                .map { it.key }
+                .toSet()
+
             val queue = Channel<Pair<Int, String>>(Channel.UNLIMITED)
             targetIds.forEachIndexed { idx, id -> queue.trySend(idx to id) }
             queue.close()
 
             val videoSem = Semaphore(1)
             val gallerySem = Semaphore(1)
+            val largeUploadSem = Semaphore(PhotoBackupPipeline.recommendedLargeVideoPermits(orderedCandidates))
             val commitGate = if (effectiveKeepLocal) {
                 com.photohub.compressor.media.OrderedCommitGate()
             } else {
@@ -560,7 +589,7 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
 
             try {
                 coroutineScope {
-                    val workerCount = minOf(3, targetIds.size)
+                    val workerCount = minOf(PhotoBackupPipeline.MAX_PHOTO_CONCURRENCY, targetIds.size).coerceAtLeast(1)
                     val workers = List(workerCount) {
                         launch(Dispatchers.Default) {
                             for ((workIndex, id) in queue) {
@@ -576,6 +605,9 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
                                     effectiveKeepLocal = effectiveKeepLocal,
                                     videoSem = videoSem,
                                     gallerySem = gallerySem,
+                                    largeUploadSem = largeUploadSem,
+                                    knownExistingHashes = knownExistingHashes,
+                                    knownCheckResponses = knownCheckResponses,
                                     commitGate = commitGate,
                                     commitIndex = workIndex,
                                     totalCount = totalCount
@@ -653,6 +685,9 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
         effectiveKeepLocal: Boolean = cur.keepLocalProxyInPhotos,
         videoSem: Semaphore,
         gallerySem: Semaphore,
+        largeUploadSem: Semaphore? = null,
+        knownExistingHashes: Set<String> = emptySet(),
+        knownCheckResponses: Map<String, CheckResponse> = emptyMap(),
         commitGate: com.photohub.compressor.media.OrderedCommitGate? = null,
         commitIndex: Int? = null,
         totalCount: Int
@@ -700,6 +735,10 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
                 cacheScopeKey = cur.apiKeyCacheScope,
                 videoSemaphore = videoSem,
                 gallerySaveSemaphore = gallerySem,
+                largeUploadSemaphore = largeUploadSem,
+                knownExistingHashes = knownExistingHashes,
+                knownCheckResponses = knownCheckResponses,
+                allowRestoredOriginal = true,
                 commitGate = commitGate,
                 commitIndex = commitIndex,
                 onStageChange = { stage ->
@@ -746,8 +785,23 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
             }
             recordDone(id, totalCount)
             return true
+        } catch (err: ApiHttpException) {
+            val disposition = PhotoBackupPipeline.classifyUploadError(err.statusCode, err.errorCode)
+            if (disposition.action == PhotoBackupPipeline.UploadErrorAction.PAUSE_AND_BACKOFF) {
+                // 503 HOME_NODE_OFFLINE or 507 STAGING_BUFFER_FULL: pause queue cleanly without
+                // marking originals permanently failed or deleting local files.
+                updateCandidateState(id, PhotoCompressionState.Pending)
+                _uiState.update { it.copy(statusBanner = err.message) }
+                activeUploadJob?.cancel()
+                return false
+            }
+            val msg = PhotoBackupPipeline.userFriendlyCompressionError(err)
+            updateCandidateState(id, PhotoCompressionState.Failed(msg))
+            _uiState.update { it.copy(statusBanner = msg) }
+            recordDone(id, totalCount)
+            return false
         } catch (err: Exception) {
-            val msg = err.localizedMessage ?: "Upload failed"
+            val msg = PhotoBackupPipeline.userFriendlyCompressionError(err)
             updateCandidateState(id, PhotoCompressionState.Failed(msg))
             _uiState.update { it.copy(statusBanner = msg) }
             recordDone(id, totalCount)
@@ -1038,7 +1092,8 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
             .sumOf { it.savedBytes.coerceAtLeast(0L) }
         val freed = if (stagedSaved > 0L) stagedSaved else _uiState.value.totalSavedBytes
 
-        // Persist progress immediately after each confirmed chunk
+        // Persist progress immediately after each confirmed chunk and clear deleted restored-original rows
+        deletedSet.forEach { tracker.clearRestoredAsset(it) }
         bgManager.removeStagedItems(deletedSet)
         val freedStr = Formatter.formatFileSize(context, freed.coerceAtLeast(0L))
 

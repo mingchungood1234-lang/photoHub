@@ -50,7 +50,9 @@ function mountRoutes(app, { authMiddleware, adminAuthMiddleware, uploadMiddlewar
     app.use('/api/billing', createProtectedBillingRoutes({ billingController: controllers.billingController }));
   }
   if (controllers.storagePoolController) {
-    app.use('/api/storage-pool', createStoragePoolRoutes(controllers));
+    const poolRoutes = createStoragePoolRoutes({ ...controllers, securityGuards });
+    app.use('/api/storage-pool', poolRoutes);
+    app.use('/api/storage-pools', poolRoutes);
   }
   app.use('/api', createAccountRoutes(controllers));
   app.use('/api', createUploadRoutes({ ...controllers, uploadMiddleware, securityGuards }));

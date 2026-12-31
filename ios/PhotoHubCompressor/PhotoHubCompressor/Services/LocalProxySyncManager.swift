@@ -1585,8 +1585,7 @@ enum BatchRestoreRunner {
         // Route downloads through BackgroundRestoreDownloader (`com.photohub.compressor.restore`)
         // so iOS keeps downloading even when the user swipes to another app, with automatic
         // direct-S3 -> ?proxy=1 hybrid fallback.
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("photohub_restore_\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let tempDir = StorageCleanupService.makeScopedTempDirectory(prefix: "photohub_restore")
         let fallbackName = photo.isVideo
             ? "video_\(String(photo.hash.prefix(8))).mp4"
             : "photo_\(String(photo.hash.prefix(8))).jpg"

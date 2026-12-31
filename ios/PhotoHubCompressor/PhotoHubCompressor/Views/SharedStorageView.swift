@@ -17,6 +17,8 @@ struct SharedStorageView: View {
     @State private var inviteCapMode: CapMode = .unlimited
     @State private var inviteCapGbText: String = ""
     @State private var generatedInviteUrl: String?
+    @State private var showResetLinkConfirm: Bool = false
+    @State private var copiedRecently: Bool = false
 
     // Owner Edit Cap / Remove Member state
     @State private var editingMember: PhotoHubAPIClient.StoragePoolMember?
@@ -126,6 +128,14 @@ struct SharedStorageView: View {
         } message: {
             Text("You will return to your own storage plan. Your photos and videos will NOT be deleted.")
         }
+        .alert("Reset Static Invite Link?", isPresented: $showResetLinkConfirm) {
+            Button("Reset Link", role: .destructive) {
+                Task { await rotateInvite() }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Resetting creates a new static invite link and immediately invalidates the old link for anyone who hasn't joined yet.")
+        }
         .sheet(item: $editingMember) { member in
             editCapSheet(member: member)
         }
@@ -226,25 +236,84 @@ struct SharedStorageView: View {
     private func ownerInviteCard(_ pool: PhotoHubAPIClient.StoragePoolInfo) -> some View {
         let freeGb = Double(pool.effectivePoolFreeBytes) / bytesPerGB
         let slotsFull = pool.effectiveRemainingSlots <= 0
+        let staticLink = generatedInviteUrl ?? pool.resolvedStaticShareUrl
 
         return cardContainer {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Invite a Friend")
+                    Text("Static Pool Invite Link")
                         .font(.subheadline.weight(.bold))
                         .foregroundColor(PhotoHubPalette.ink)
-                    Text(slotsFull ? "All \(pool.effectiveMaxFriends) friend slots are full." : String(format: "Available to share: up to %.1f GB", freeGb))
+                    Text(slotsFull ? "All \(pool.effectiveMaxFriends) friend slots are full." : String(format: "Reusable link · Up to %.1f GB available", freeGb))
                         .font(.caption)
                         .foregroundColor(PhotoHubPalette.muted)
                 }
                 Spacer()
-                Button(showInviteForm ? "Close" : "Invite") {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        showInviteForm.toggle()
+                Menu {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showInviteForm.toggle()
+                        }
+                    } label: {
+                        Label(showInviteForm ? "Hide Cap Options" : "Custom Cap Link…", systemImage: "slider.horizontal.3")
+                    }
+                    .disabled(slotsFull || isWorking)
+
+                    Button(role: .destructive) {
+                        showResetLinkConfirm = true
+                    } label: {
+                        Label("Reset Link", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .disabled(isWorking)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.title3)
+                        .foregroundColor(PhotoHubPalette.orange)
+                }
+            }
+
+            if let link = staticLink {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Reusable — stays active until you reset it")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(PhotoHubPalette.muted)
+                    Text(link)
+                        .font(.caption2.monospaced())
+                        .foregroundColor(PhotoHubPalette.ink)
+                        .lineLimit(2)
+                        .textSelection(.enabled)
+                    HStack(spacing: 8) {
+                        Button {
+                            UIPasteboard.general.string = link
+                            copiedRecently = true
+                            toastMessage = "Link copied"
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                                copiedRecently = false
+                            }
+                        } label: {
+                            Label(copiedRecently ? "Link copied" : "Copy Link", systemImage: copiedRecently ? "checkmark" : "doc.on.doc")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(PhotoHubPrimaryButtonStyle())
+
+                        ShareLink(item: link) {
+                            Image(systemName: "square.and.arrow.up")
+                                .frame(minWidth: 44, minHeight: 38)
+                        }
+                        .buttonStyle(PhotoHubSoftButtonStyle())
                     }
                 }
+                .padding(10)
+                .background(PhotoHubPalette.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else if !slotsFull {
+                Button {
+                    Task { await fetchStaticInvite() }
+                } label: {
+                    Label("Load Static Invite Link", systemImage: "link")
+                        .frame(maxWidth: .infinity)
+                }
                 .buttonStyle(PhotoHubSoftButtonStyle())
-                .disabled(slotsFull || isWorking)
+                .disabled(isWorking)
             }
 
             if showInviteForm && !slotsFull {
@@ -273,37 +342,12 @@ struct SharedStorageView: View {
                 } label: {
                     HStack(spacing: 6) {
                         if isWorking { ProgressView().tint(.white) }
-                        Text("Generate Private Invite Link")
+                        Text("Get Static Link for This Cap")
                     }
                     .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(PhotoHubPrimaryButtonStyle())
+                .buttonStyle(PhotoHubSoftButtonStyle())
                 .disabled(isWorking || capValidation.error != nil)
-            }
-
-            if let link = generatedInviteUrl {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Private Invite Link (valid 48 hours)")
-                        .font(.caption.weight(.bold))
-                        .foregroundColor(PhotoHubPalette.ink)
-                    Text(link)
-                        .font(.caption2.monospaced())
-                        .foregroundColor(PhotoHubPalette.muted)
-                        .lineLimit(2)
-                        .textSelection(.enabled)
-                    HStack(spacing: 8) {
-                        Button {
-                            UIPasteboard.general.string = link
-                            toastMessage = "Invite link copied to clipboard."
-                        } label: {
-                            Label("Copy Link", systemImage: "doc.on.doc")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(PhotoHubSoftButtonStyle())
-                    }
-                }
-                .padding(10)
-                .background(PhotoHubPalette.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
         }
     }
@@ -562,7 +606,48 @@ struct SharedStorageView: View {
         errorMessage = nil
         defer { isLoading = false }
         do {
-            pool = try await PhotoHubAPIClient(settings: settings).fetchStoragePool()
+            let api = PhotoHubAPIClient(settings: settings)
+            let fetched = try await api.fetchStoragePool()
+            pool = fetched
+            if fetched.role != "member" {
+                if let existing = fetched.resolvedStaticShareUrl {
+                    generatedInviteUrl = existing
+                } else if fetched.effectiveRemainingSlots > 0,
+                          let inv = try? await api.fetchStoragePoolInvite() {
+                    generatedInviteUrl = inv.shareUrl ?? "https://page.mingchun.us.ci/join-storage?token=\(inv.token)"
+                }
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func fetchStaticInvite() async {
+        isWorking = true
+        errorMessage = nil
+        defer { isWorking = false }
+        do {
+            let invite = try await PhotoHubAPIClient(settings: settings).fetchStoragePoolInvite()
+            generatedInviteUrl = invite.shareUrl ?? "https://page.mingchun.us.ci/join-storage?token=\(invite.token)"
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func rotateInvite() async {
+        isWorking = true
+        errorMessage = nil
+        toastMessage = nil
+        defer { isWorking = false }
+        do {
+            let result = try await PhotoHubAPIClient(settings: settings).rotateStoragePoolInvite()
+            generatedInviteUrl = result.invite.shareUrl ?? "https://page.mingchun.us.ci/join-storage?token=\(result.invite.token)"
+            if let updated = result.pool {
+                pool = updated
+            }
+            toastMessage = "Static link reset. Old link revoked."
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -577,7 +662,7 @@ struct SharedStorageView: View {
         do {
             let invite = try await PhotoHubAPIClient(settings: settings).createStoragePoolInvite(personalCapBytes: capBytes)
             generatedInviteUrl = invite.shareUrl ?? "https://page.mingchun.us.ci/join-storage?token=\(invite.token)"
-            toastMessage = "Invite link generated."
+            toastMessage = "Static invite link ready."
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -602,7 +687,9 @@ struct SharedStorageView: View {
             } else {
                 await loadPool()
             }
-            toastMessage = "Joined \(res.ownerName ?? "shared") storage pool!"
+            toastMessage = (res.alreadyMember == true)
+                ? "You are already a member of \(res.ownerName ?? "this") storage pool."
+                : "Joined \(res.ownerName ?? "shared") storage pool!"
             if let who = try? await PhotoHubAPIClient(settings: settings).whoami(), let s = who.storage {
                 settings.serverStorage = s
             }

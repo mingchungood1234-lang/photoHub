@@ -26,6 +26,7 @@ import com.photohub.compressor.data.PhotoCompressionState
 import com.photohub.compressor.data.ServerPhoto
 import com.photohub.compressor.sync.LocalProxyTracker
 import com.photohub.compressor.sync.ReconciledProxyLink
+import com.photohub.compressor.sync.ScannerPolicy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -254,10 +255,12 @@ class MediaLibraryService(private val context: Context) {
             MediaStore.MediaColumns.DATE_TAKEN,
             MediaStore.MediaColumns.DATE_ADDED
         )
-        val trashClause = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            " AND COALESCE(${MediaStore.MediaColumns.IS_TRASHED}, 0) = 0 AND COALESCE(${MediaStore.MediaColumns.IS_PENDING}, 0) = 0"
-        } else {
-            ""
+        val trashClause = when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+                " AND COALESCE(${MediaStore.MediaColumns.IS_TRASHED}, 0) = 0 AND COALESCE(${MediaStore.MediaColumns.IS_PENDING}, 0) = 0"
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
+                " AND COALESCE(${MediaStore.MediaColumns.IS_PENDING}, 0) = 0"
+            else -> ""
         }
         val selection = "${MediaStore.Files.FileColumns.MEDIA_TYPE} IN (?, ?)$trashClause"
         val args = arrayOf(
@@ -372,10 +375,12 @@ class MediaLibraryService(private val context: Context) {
             MediaStore.MediaColumns.DATE_TAKEN,
             MediaStore.MediaColumns.DATE_ADDED
         )
-        val trashClause = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            " AND COALESCE(${MediaStore.MediaColumns.IS_TRASHED}, 0) = 0 AND COALESCE(${MediaStore.MediaColumns.IS_PENDING}, 0) = 0"
-        } else {
-            ""
+        val trashClause = when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+                " AND COALESCE(${MediaStore.MediaColumns.IS_TRASHED}, 0) = 0 AND COALESCE(${MediaStore.MediaColumns.IS_PENDING}, 0) = 0"
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
+                " AND COALESCE(${MediaStore.MediaColumns.IS_PENDING}, 0) = 0"
+            else -> ""
         }
 
         val predicates = mutableListOf<String>()
@@ -485,10 +490,12 @@ class MediaLibraryService(private val context: Context) {
             MediaStore.MediaColumns.DATE_TAKEN,
             MediaStore.MediaColumns.DATE_ADDED
         )
-        val trashClause = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            " AND COALESCE(${MediaStore.MediaColumns.IS_TRASHED}, 0) = 0 AND COALESCE(${MediaStore.MediaColumns.IS_PENDING}, 0) = 0"
-        } else {
-            ""
+        val trashClause = when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+                " AND COALESCE(${MediaStore.MediaColumns.IS_TRASHED}, 0) = 0 AND COALESCE(${MediaStore.MediaColumns.IS_PENDING}, 0) = 0"
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
+                " AND COALESCE(${MediaStore.MediaColumns.IS_PENDING}, 0) = 0"
+            else -> ""
         }
         val selection = "${MediaStore.Files.FileColumns.MEDIA_TYPE} IN (?, ?)$trashClause"
         val args = arrayOf(
@@ -747,9 +754,11 @@ class MediaLibraryService(private val context: Context) {
         maxResults: Int? = null,
         maxInspect: Int? = null,
         oldestFirst: Boolean = false,
-        skipBackedUpOriginals: Boolean = false
+        skipBackedUpOriginals: Boolean = false,
+        policy: ScannerPolicy? = null
     ): List<PhotoCandidate> {
         if (currentAccessLevel() == MediaAccessLevel.DENIED) return emptyList()
+        val effectivePolicy = policy ?: if (skipBackedUpOriginals) ScannerPolicy.AutoBackup else ScannerPolicy.AutoCompress
 
         val resolver = context.contentResolver
         val collection = MediaStore.Files.getContentUri("external")
@@ -766,10 +775,12 @@ class MediaLibraryService(private val context: Context) {
             MediaStore.MediaColumns.DURATION
         )
 
-        val trashClause = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            " AND COALESCE(${MediaStore.MediaColumns.IS_TRASHED}, 0) = 0 AND COALESCE(${MediaStore.MediaColumns.IS_PENDING}, 0) = 0"
-        } else {
-            ""
+        val trashClause = when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+                " AND COALESCE(${MediaStore.MediaColumns.IS_TRASHED}, 0) = 0 AND COALESCE(${MediaStore.MediaColumns.IS_PENDING}, 0) = 0"
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
+                " AND COALESCE(${MediaStore.MediaColumns.IS_PENDING}, 0) = 0"
+            else -> ""
         }
         val selection = "(${MediaStore.Files.FileColumns.MEDIA_TYPE} = ? OR ${MediaStore.Files.FileColumns.MEDIA_TYPE} = ?)$trashClause"
         val args = arrayOf(
@@ -831,9 +842,11 @@ class MediaLibraryService(private val context: Context) {
                     id
                 )
                 val assetId = contentUri.toString()
-                if (tracker.shouldSkipAutoBackup(assetId, skipBackedUpOriginals = skipBackedUpOriginals)) {
+                if (tracker.shouldSkipAsset(assetId, policy = effectivePolicy, skipBackedUpOriginals = skipBackedUpOriginals)) {
                     continue
                 }
+                val isRestoredOrig = tracker.isRestoredOriginal(assetId)
+                val restoredHash = if (isRestoredOrig) tracker.restoredMasterHash(assetId) else null
 
                 val displayName = cursor.getString(nameCol)
                     ?: if (isVideo) "Video_$id.mp4" else "Photo_$id.jpg"
@@ -903,7 +916,10 @@ class MediaLibraryService(private val context: Context) {
                         creationDateMs = dateMs,
                         estimatedBytes = sizeBytes,
                         state = PhotoCompressionState.Pending,
-                        isSelected = false
+                        isSelected = false,
+                        masterHash = restoredHash,
+                        isBackedUpOnServer = isRestoredOrig,
+                        isRestoredOriginal = isRestoredOrig
                     )
                 )
             }
@@ -958,8 +974,20 @@ class MediaLibraryService(private val context: Context) {
         var total = 0L
 
         try {
-            val input = openOriginalStreamWithFallback(resolver, candidate.contentUri)
-                ?: throw IOException("Could not open original media stream.")
+            var resolvedUri = candidate.contentUri
+            // Re-resolve URI by mediaStoreId if cached URI is stale, and ensure IS_PENDING = 0
+            if (!isMediaUriReady(resolvedUri)) {
+                val reResolved = resolveLiveUriByMediaStoreId(candidate.mediaStoreId, candidate.isVideo)
+                if (reResolved != null) {
+                    resolvedUri = reResolved
+                }
+            }
+            val input = openOriginalStreamWithFallback(resolver, resolvedUri)
+                ?: run {
+                    val alt = resolveLiveUriByMediaStoreId(candidate.mediaStoreId, candidate.isVideo)
+                    if (alt != null) openOriginalStreamWithFallback(resolver, alt) else null
+                }
+                ?: throw IOException("Waiting for MediaStore — could not open original media stream.")
 
             input.use { stream ->
                 tempFile.outputStream().use { out ->
@@ -1009,10 +1037,45 @@ class MediaLibraryService(private val context: Context) {
         resolver.openInputStream(uri)
     }
 
+    private fun isMediaUriReady(uri: Uri): Boolean {
+        return try {
+            val proj = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.IS_PENDING)
+            } else {
+                arrayOf(MediaStore.MediaColumns._ID)
+            }
+            context.contentResolver.query(uri, proj, null, null, null)?.use { c ->
+                if (!c.moveToFirst()) return false
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val pCol = c.getColumnIndex(MediaStore.MediaColumns.IS_PENDING)
+                    if (pCol >= 0 && c.getInt(pCol) != 0) return false
+                }
+                true
+            } ?: false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun resolveLiveUriByMediaStoreId(mediaStoreId: Long, isVideo: Boolean): Uri? {
+        if (mediaStoreId <= 0L) return null
+        val primary = ContentUris.withAppendedId(
+            if (isVideo) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            mediaStoreId
+        )
+        if (isMediaUriReady(primary)) return primary
+        val secondary = ContentUris.withAppendedId(
+            if (isVideo) MediaStore.Images.Media.EXTERNAL_CONTENT_URI else MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+            mediaStoreId
+        )
+        return if (isMediaUriReady(secondary)) secondary else null
+    }
+
     suspend fun saveCompressedProxyToGallery(
         originalCandidate: PhotoCandidate,
         proxyFile: File,
-        masterHash: String? = null
+        masterHash: String? = null,
+        beforePublishPending: ((insertedUri: String) -> Unit)? = null
     ): String = galleryWriteMutex.withLock {
         if (!masterHash.isNullOrBlank()) {
             val tracker = LocalProxyTracker.getInstance(context)
@@ -1025,11 +1088,14 @@ class MediaLibraryService(private val context: Context) {
                 }
             }
         }
+        // Always creates a NEW MediaStore entry (IS_PENDING=1 -> persist -> IS_PENDING=0),
+        // never overwrites restored originals or Motion Photos in-place.
         saveFileToGallery(
             file = proxyFile,
             isVideo = originalCandidate.isVideo,
             displayName = proxyFile.name,
-            creationDateMs = originalCandidate.creationDateMs
+            creationDateMs = originalCandidate.creationDateMs,
+            beforePublishPending = beforePublishPending
         )
     }
 

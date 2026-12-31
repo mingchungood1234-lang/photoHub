@@ -71,19 +71,20 @@ enum ProxyGenerator {
         fallbackPrefix: String = "proxy"
     ) -> URL {
         let fm = FileManager.default
+        let workRoot = StorageCleanupService.workTempDirectory
         if let masterHash {
             let prefix = proxyPrefixTag(forMasterHash: masterHash)
             if prefix.count >= 8 {
-                let subdir = fm.temporaryDirectory
+                let subdir = workRoot
                     .appendingPathComponent("phproxy_\(UUID().uuidString)", isDirectory: true)
                 if (try? fm.createDirectory(at: subdir, withIntermediateDirectories: true)) != nil {
                     return subdir.appendingPathComponent("\(proxyFilenamePrefix)\(prefix).\(ext)")
                 }
-                return fm.temporaryDirectory
+                return workRoot
                     .appendingPathComponent("\(proxyFilenamePrefix)\(prefix)_\(UUID().uuidString.prefix(8)).\(ext)")
             }
         }
-        return fm.temporaryDirectory
+        return workRoot
             .appendingPathComponent("\(fallbackPrefix)_\(UUID().uuidString).\(ext)")
     }
 
@@ -135,6 +136,9 @@ enum ProxyGenerator {
         if !exifDict.isEmpty {
             props[kCGImagePropertyExifDictionary] = exifDict
         }
+        // Explicitly strip Apple MakerNote / Live Photo ContentIdentifier (key "17") so static
+        // proxies created from restored Live Photos never show broken Live playback icons.
+        props[kCGImagePropertyMakerAppleDictionary] = nil
         return props
     }
 
@@ -582,8 +586,10 @@ enum ProxyGenerator {
         generator.maximumSize = CGSize(width: 800, height: 800)
         if let cgImage = try? generator.copyCGImage(at: .zero, actualTime: nil),
            let jpgData = UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.65) {
-            let pURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("video_poster_\(UUID().uuidString).jpg")
+            let pURL = StorageCleanupService.makeScopedTempFileURL(
+                prefix: "video_poster",
+                ext: "jpg"
+            )
             if (try? jpgData.write(to: pURL)) != nil {
                 posterURL = pURL
             }

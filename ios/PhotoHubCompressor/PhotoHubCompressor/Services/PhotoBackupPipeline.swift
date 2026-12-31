@@ -17,31 +17,349 @@ enum BackupPipelineResult: Sendable {
     case skippedInFlight
 }
 
+/// Pipelines PhotoKit export + SHA-256 hashing of asset N+1 while asset N is uploading,
+/// keeping uplink sockets busy without buffering more than 1–2 prefetched files on disk.
+actor PhotoPrefetchPipeline {
+    private let candidatesById: [String: PhotoCandidate]
+    private let orderedIds: [String]
+    private let photoService: PhotoLibraryService
+    private var inFlightTasks: [String: Task<ExportedMaster?, Never>] = [:]
+    private let maxPrefetchBytes: Int64 = 35 * 1024 * 1024
+
+    init(candidatesById: [String: PhotoCandidate], orderedIds: [String], photoService: PhotoLibraryService) {
+        self.candidatesById = candidatesById
+        self.orderedIds = orderedIds
+        self.photoService = photoService
+    }
+
+    func prefetchNext(afterIndex index: Int, fallbackFirstId: String? = nil) {
+        let targetId: String?
+        let nextIndex = index + 1
+        if nextIndex >= 0 && nextIndex < orderedIds.count {
+            targetId = orderedIds[nextIndex]
+        } else {
+            targetId = fallbackFirstId
+        }
+        guard let id = targetId,
+              inFlightTasks[id] == nil,
+              inFlightTasks.count < 2,
+              let cand = candidatesById[id],
+              !cand.isVideo,
+              cand.estimatedBytes <= maxPrefetchBytes else {
+            return
+        }
+        let service = photoService
+        let asset = cand.asset
+        inFlightTasks[id] = Task.detached(priority: .userInitiated) {
+            try? await service.exportOriginalMasterAsync(for: asset)
+        }
+    }
+
+    func takePrefetched(id: String) async -> ExportedMaster? {
+        guard let task = inFlightTasks.removeValue(forKey: id) else { return nil }
+        return await task.value
+    }
+
+    func cleanupAll() async {
+        let pending = inFlightTasks
+        inFlightTasks.removeAll()
+        for (_, task) in pending {
+            task.cancel()
+            if let exported = await task.value {
+                try? FileManager.default.removeItem(at: exported.fileURL)
+            }
+        }
+    }
+}
+
+/// Serializes deferred `.device-proxies/` mirror uploads at `.utility` priority (`URLSessionTask.priority = 0.3`)
+/// so high-priority original media uploads always clear the uplink first.
+///
+/// Storage hygiene:
+/// - Caps in-flight sandbox temp copies (`maxInFlightTempCopies`) inside `tmp/PhotoHubWork/`.
+/// - When a compressed proxy already lives in Apple Photos (`proxyLocalIdentifier != nil`), retryable
+///   failures (`503`/offline/queue pressure) NEVER hoard multi-GB sandbox copies — only lightweight
+///   `(masterHash, proxyLocalIdentifier)` metadata is persisted and re-exported on demand on retry.
+final class DeferredDeviceProxyQueue: @unchecked Sendable {
+    static let shared = DeferredDeviceProxyQueue()
+
+    private struct PendingRetryRecord: Codable, Sendable {
+        let masterHash: String
+        let proxyLocalIdentifier: String
+        let mimeType: String
+        let filename: String
+        let enqueuedAt: Date
+    }
+
+    private static let pendingRetriesDefaultsKey = "photohub.deferredDeviceProxyRetries.v1"
+    private static let maxInFlightTempCopies = 4
+
+    private let semaphore = AsyncSemaphore(value: 1)
+    private let lock = NSLock()
+    private var activeTempPaths = Set<String>()
+    private var isDrainingRetries = false
+
+    func activeWorkFilePaths() -> Set<String> {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeTempPaths
+    }
+
+    func enqueue(
+        masterHash: String,
+        sourceFileURL: URL,
+        mimeType: String,
+        filename: String,
+        proxyLocalIdentifier: String? = nil,
+        apiClient: PhotoHubAPIClient
+    ) {
+        let normHash = masterHash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normHash.isEmpty else { return }
+
+        // If the proxy is already stored in Apple Photos and we already have several temp copies
+        // queued in sandbox, defer via lightweight metadata (0 media bytes on disk!) instead of
+        // duplicating gigabytes into `tmp/`.
+        let shouldDeferViaPhotos: Bool = {
+            lock.lock()
+            defer { lock.unlock() }
+            if let lid = proxyLocalIdentifier, !lid.isEmpty,
+               activeTempPaths.count >= Self.maxInFlightTempCopies {
+                return true
+            }
+            return false
+        }()
+
+        if shouldDeferViaPhotos, let lid = proxyLocalIdentifier, !lid.isEmpty {
+            persistPendingRetry(
+                PendingRetryRecord(
+                    masterHash: normHash,
+                    proxyLocalIdentifier: lid,
+                    mimeType: mimeType,
+                    filename: filename,
+                    enqueuedAt: Date()
+                )
+            )
+            return
+        }
+
+        let fm = FileManager.default
+        let ext = sourceFileURL.pathExtension.isEmpty ? "jpg" : sourceFileURL.pathExtension
+        let copyURL = StorageCleanupService.makeScopedTempFileURL(
+            prefix: "deferred_dp_\(normHash.prefix(12))",
+            ext: ext
+        )
+        do {
+            try? fm.removeItem(at: copyURL)
+            try fm.copyItem(at: sourceFileURL, to: copyURL)
+        } catch {
+            if let lid = proxyLocalIdentifier, !lid.isEmpty {
+                persistPendingRetry(
+                    PendingRetryRecord(
+                        masterHash: normHash,
+                        proxyLocalIdentifier: lid,
+                        mimeType: mimeType,
+                        filename: filename,
+                        enqueuedAt: Date()
+                    )
+                )
+            }
+            return
+        }
+
+        let stdPath = copyURL.standardizedFileURL.path
+        lock.lock()
+        activeTempPaths.insert(stdPath)
+        lock.unlock()
+
+        let sem = semaphore
+        Task.detached(priority: .utility) { [weak self] in
+            await sem.acquire()
+            defer {
+                try? FileManager.default.removeItem(at: copyURL)
+                self?.lock.lock()
+                self?.activeTempPaths.remove(stdPath)
+                self?.lock.unlock()
+                Task { await sem.release() }
+            }
+            do {
+                try await apiClient.uploadDeviceProxy(
+                    masterHash: normHash,
+                    fileURL: copyURL,
+                    mimeType: mimeType,
+                    filename: filename
+                )
+                self?.removePendingRetry(masterHash: normHash)
+            } catch {
+                if Self.isRetryableDeviceProxyError(error),
+                   let lid = proxyLocalIdentifier, !lid.isEmpty {
+                    self?.persistPendingRetry(
+                        PendingRetryRecord(
+                            masterHash: normHash,
+                            proxyLocalIdentifier: lid,
+                            mimeType: mimeType,
+                            filename: filename,
+                            enqueuedAt: Date()
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    /// Re-exports any deferred proxy records from Apple Photos one at a time, uploads to
+    /// `PUT /api/photo/:hash/device-proxy`, and immediately deletes the temp export in `defer`.
+    func drainPendingRetriesIfNeeded(settings: AppSettings) {
+        let records = loadPendingRetries()
+        guard !records.isEmpty else { return }
+        lock.lock()
+        if isDrainingRetries {
+            lock.unlock()
+            return
+        }
+        isDrainingRetries = true
+        lock.unlock()
+
+        let apiClient = PhotoHubAPIClient(settings: settings)
+        let sem = semaphore
+
+        Task.detached(priority: .utility) { [weak self] in
+            let photoService = PhotoLibraryService()
+            defer {
+                self?.lock.lock()
+                self?.isDrainingRetries = false
+                self?.lock.unlock()
+            }
+            for record in records {
+                if Task.isCancelled { break }
+                guard let asset = PHAsset.fetchAssets(
+                    withLocalIdentifiers: [record.proxyLocalIdentifier],
+                    options: nil
+                ).firstObject else {
+                    self?.removePendingRetry(masterHash: record.masterHash)
+                    continue
+                }
+                await sem.acquire()
+                var exportedURL: URL?
+                var exportedStdPath: String?
+                var hitTransientPause = false
+                do {
+                    let exported = try await photoService.exportOriginalMasterAsync(for: asset)
+                    exportedURL = exported.fileURL
+                    let std = exported.fileURL.standardizedFileURL.path
+                    exportedStdPath = std
+                    self?.lock.lock()
+                    self?.activeTempPaths.insert(std)
+                    self?.lock.unlock()
+
+                    try await apiClient.uploadDeviceProxy(
+                        masterHash: record.masterHash,
+                        fileURL: exported.fileURL,
+                        mimeType: record.mimeType,
+                        filename: record.filename
+                    )
+                    self?.removePendingRetry(masterHash: record.masterHash)
+                } catch {
+                    if Self.isRetryableDeviceProxyError(error) {
+                        hitTransientPause = true
+                    } else {
+                        // Non-retryable 4xx (e.g. 400 PAIRED_VIDEO_PROXY_NOT_ALLOWED / 404) — stop retrying
+                        self?.removePendingRetry(masterHash: record.masterHash)
+                    }
+                }
+                if let url = exportedURL {
+                    try? FileManager.default.removeItem(at: url)
+                }
+                if let std = exportedStdPath {
+                    self?.lock.lock()
+                    self?.activeTempPaths.remove(std)
+                    self?.lock.unlock()
+                }
+                await sem.release()
+                if hitTransientPause {
+                    break
+                }
+            }
+        }
+    }
+
+    private static func isRetryableDeviceProxyError(_ error: Error) -> Bool {
+        if let apiErr = error as? APIClientError {
+            if apiErr.isTransientPauseableStorageError { return true }
+            if case .httpError(let code, _) = apiErr {
+                return code == 408 || code == 429 || code >= 500
+            }
+            return false
+        }
+        if error is URLError { return true }
+        return false
+    }
+
+    private func loadPendingRetries() -> [PendingRetryRecord] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let data = UserDefaults.standard.data(forKey: Self.pendingRetriesDefaultsKey),
+              let decoded = try? JSONDecoder().decode([String: PendingRetryRecord].self, from: data) else {
+            return []
+        }
+        return decoded.values.sorted { $0.enqueuedAt < $1.enqueuedAt }
+    }
+
+    private func persistPendingRetry(_ record: PendingRetryRecord) {
+        lock.lock()
+        defer { lock.unlock() }
+        var map: [String: PendingRetryRecord] = [:]
+        if let data = UserDefaults.standard.data(forKey: Self.pendingRetriesDefaultsKey),
+           let decoded = try? JSONDecoder().decode([String: PendingRetryRecord].self, from: data) {
+            map = decoded
+        }
+        map[record.masterHash] = record
+        if let encoded = try? JSONEncoder().encode(map) {
+            UserDefaults.standard.set(encoded, forKey: Self.pendingRetriesDefaultsKey)
+        }
+    }
+
+    private func removePendingRetry(masterHash: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let data = UserDefaults.standard.data(forKey: Self.pendingRetriesDefaultsKey),
+              var map = try? JSONDecoder().decode([String: PendingRetryRecord].self, from: data),
+              map.removeValue(forKey: masterHash) != nil else {
+            return
+        }
+        if map.isEmpty {
+            UserDefaults.standard.removeObject(forKey: Self.pendingRetriesDefaultsKey)
+        } else if let encoded = try? JSONEncoder().encode(map) {
+            UserDefaults.standard.set(encoded, forKey: Self.pendingRetriesDefaultsKey)
+        }
+    }
+}
+
 enum PhotoBackupPipeline {
-    static let maxPhotoConcurrency: Int = 3
+    static let maxPhotoConcurrency: Int = 4
     static let maxLargeVideoConcurrency: Int = 2
     static let largeFileThresholdBytes: Int64 = PhotoHubAPIClient.s3MultipartThresholdBytes
-    private static let precheckMaxImageBytes: Int64 = 12 * 1024 * 1024
+    private static let precheckMaxImageBytes: Int64 = 16 * 1024 * 1024
 
     /// Computes a safe bounded worker pool size:
-    /// up to 3 concurrent uploads for photos, automatically throttling to 1–2 for large videos (> 50 MB).
+    /// 3–4 concurrent uploads for small photos, automatically throttling to 1–2 for large videos/RAW (>= 50 MB).
     static func recommendedConcurrency(for candidates: [PhotoCandidate]) -> Int {
         guard !candidates.isEmpty else { return 0 }
-        let largeVideos = candidates.filter { $0.isVideo && $0.estimatedBytes > largeFileThresholdBytes }
-        if !largeVideos.isEmpty && largeVideos.count == candidates.count {
-            let hasVeryLargeVideo = largeVideos.contains { $0.estimatedBytes > 250 * 1024 * 1024 }
+        let largeItems = candidates.filter { $0.estimatedBytes >= largeFileThresholdBytes }
+        if !largeItems.isEmpty && largeItems.count == candidates.count {
+            let hasVeryLargeVideo = largeItems.contains { $0.estimatedBytes > 250 * 1024 * 1024 }
             return hasVeryLargeVideo ? 1 : min(maxLargeVideoConcurrency, candidates.count)
         }
         return min(maxPhotoConcurrency, candidates.count)
     }
 
-    /// Batch pre-checks locally hashable queued items against `POST /api/upload/check-hashes` (in chunks of 100)
-    /// so already-backed-up items can skip uploading immediately.
-    static func precheckExistingHashes(
+    /// Batch pre-checks queued items against `POST /api/check` in chunks of 100 hashes,
+    /// returning rich per-hash `CheckResponse` records (`exists`, `isLivePhoto`, `pairedVideoHash`,
+    /// `isMotionPhoto`, `assetRole`, `storageState`, `safeToDeleteLocal`, `inTrash`).
+    static func precheckBatchResponses(
         for candidates: [PhotoCandidate],
         apiClient: PhotoHubAPIClient
-    ) async -> Set<String> {
-        guard !candidates.isEmpty else { return [] }
+    ) async -> [String: CheckResponse] {
+        guard !candidates.isEmpty else { return [:] }
         var hashes: [String] = []
         hashes.reserveCapacity(candidates.count)
         var seen = Set<String>()
@@ -72,8 +390,21 @@ enum PhotoBackupPipeline {
             }
         }
 
-        guard !hashes.isEmpty, !Task.isCancelled else { return [] }
-        return (try? await apiClient.checkExistingHashes(hashes)) ?? []
+        guard !hashes.isEmpty, !Task.isCancelled else { return [:] }
+        return (try? await apiClient.checkHashesBatch(hashes)) ?? [:]
+    }
+
+    /// Backward-compatible set helper built on top of `precheckBatchResponses` (`POST /api/check`).
+    static func precheckExistingHashes(
+        for candidates: [PhotoCandidate],
+        apiClient: PhotoHubAPIClient
+    ) async -> Set<String> {
+        let batch = await precheckBatchResponses(for: candidates, apiClient: apiClient)
+        var existing = Set<String>()
+        for (hash, item) in batch where item.exists && item.safeToDeleteLocal != false {
+            existing.insert(hash.lowercased())
+        }
+        return existing
     }
 
     static func sortCandidates(_ items: [PhotoCandidate], by mode: CandidateSortMode) -> [PhotoCandidate] {
@@ -118,6 +449,50 @@ enum PhotoBackupPipeline {
         }
     }
 
+    /// Maps raw compression / network / PhotoKit errors into clear, actionable user-facing reasons.
+    static func userFriendlyCompressionError(_ error: Error) -> String {
+        if let apiErr = error as? APIClientError {
+            switch apiErr {
+            case .homeNodeOffline:
+                return "Home Server offline — local original kept untouched."
+            case .stagingBufferFull:
+                return "Original not yet synced to server (staging buffer busy)."
+            case .httpError(503, _):
+                return "Home Server offline — local original kept untouched."
+            case .httpError(401, _):
+                return "Permission required — please sign in again."
+            default:
+                return apiErr.localizedDescription
+            }
+        }
+        if let libErr = error as? PhotoLibraryError {
+            switch libErr {
+            case .permissionDenied:
+                return "Permission required — allow Photos read/write access in Settings."
+            case .noOriginalResourceFound:
+                return "Waiting for iCloud/MediaStore — original resource unavailable."
+            case .livePhotoPairedVideoMissing(let msg), .proxyReplacementFailed(let msg):
+                return msg
+            }
+        }
+        if let proxyErr = error as? ProxyGeneratorError {
+            switch proxyErr {
+            case .failedToOpenSource, .failedToCreateThumbnail:
+                return "Format unsupported — could not decode original image."
+            case .failedToCreateDestination, .failedToFinalize:
+                return "Format unsupported — could not encode compressed proxy."
+            }
+        }
+        let msg = error.localizedDescription
+        if msg.localizedCaseInsensitiveContains("icloud") || msg.localizedCaseInsensitiveContains("cloud") || msg.localizedCaseInsensitiveContains("3164") {
+            return "Waiting for iCloud/Photos — try again once downloaded."
+        }
+        if msg.localizedCaseInsensitiveContains("permission") || msg.localizedCaseInsensitiveContains("denied") {
+            return "Permission required — allow Photos access in iOS Settings."
+        }
+        return msg.isEmpty ? "Format unsupported or file unreadable." : msg
+    }
+
     static func backupAndProxyAsset(
         candidate: PhotoCandidate,
         photoService: PhotoLibraryService,
@@ -134,6 +509,9 @@ enum PhotoBackupPipeline {
         photosSaveSemaphore: AsyncSemaphore,
         largeUploadSemaphore: AsyncSemaphore? = nil,
         knownExistingHashes: Set<String> = [],
+        knownCheckResponses: [String: CheckResponse] = [:],
+        prefetchedMaster: ExportedMaster? = nil,
+        allowRestoredOriginal: Bool = false,
         commitGate: OrderedCommitGate? = nil,
         commitIndex: Int? = nil,
         onStageChange: @Sendable @escaping (PhotoCompressionState) -> Void
@@ -155,18 +533,34 @@ enum PhotoBackupPipeline {
             await releaseCommitTurnIfNeeded()
             return .skippedExistingProxy(masterHash: nil)
         }
-        if tracker.isInFlightRestored(assetId: candidate.id) || tracker.isRestoredOriginal(assetId: candidate.id) {
+        if tracker.isInFlightRestored(assetId: candidate.id) {
             await releaseCommitTurnIfNeeded()
             return .skippedProtectedOriginal(masterHash: nil)
         }
-
-        // Step 1: Export full-resolution original & compute SHA-256
-        let master: ExportedMaster
-        do {
-            master = try await photoService.exportOriginalMasterAsync(for: candidate.asset)
-        } catch {
+        let isTrackedRestoredOriginal = candidate.isRestoredOriginal || tracker.isRestoredOriginal(assetId: candidate.id)
+        if isTrackedRestoredOriginal && !allowRestoredOriginal {
             await releaseCommitTurnIfNeeded()
-            throw error
+            return .skippedProtectedOriginal(masterHash: tracker.restoredMasterHash(forAssetId: candidate.id))
+        }
+
+        let isLivePhotoAsset = candidate.asset.mediaSubtypes.contains(.photoLive)
+        let savedRestoredServerHash: String? = isTrackedRestoredOriginal
+            ? (candidate.masterHash ?? tracker.restoredMasterHash(forAssetId: candidate.id))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            : nil
+
+        // Step 1: Export full-resolution original & compute SHA-256 (reusing prefetched export when available)
+        let master: ExportedMaster
+        if let prefetchedMaster {
+            master = prefetchedMaster
+        } else {
+            do {
+                master = try await photoService.exportOriginalMasterAsync(for: candidate.asset)
+            } catch {
+                await releaseCommitTurnIfNeeded()
+                throw error
+            }
         }
         defer { try? FileManager.default.removeItem(at: master.fileURL) }
 
@@ -188,9 +582,8 @@ enum PhotoBackupPipeline {
         // Fast path: if batch pre-check or local synced-hash store already confirms this hash exists on server
         // and no local proxy is required, silently record as `.backedUpOriginal` and skip uploading immediately.
         // Live Photos skip this blind fast path so `/api/check` can verify `pairedVideoHash != nil` and heal missing `.mov` pairs.
-        let isLivePhotoAsset = candidate.asset.mediaSubtypes.contains(.photoLive)
-        let normalizedMasterSha = master.sha256.lowercased()
-        if !isLivePhotoAsset && !keepLocalProxy && (knownExistingHashes.contains(normalizedMasterSha) || tracker.isKnownSyncedServerHash(normalizedMasterSha)) {
+        let normalizedMasterSha = (savedRestoredServerHash?.isEmpty == false ? savedRestoredServerHash! : master.sha256.lowercased())
+        if !isLivePhotoAsset && !keepLocalProxy && !isTrackedRestoredOriginal && (knownExistingHashes.contains(normalizedMasterSha) || tracker.isKnownSyncedServerHash(normalizedMasterSha)) {
             tracker.markUploadedOriginal(assetId: candidate.id, masterHash: master.sha256)
             tracker.markMasterHandledForPhotos(master.sha256)
             await releaseCommitTurnIfNeeded()
@@ -205,13 +598,17 @@ enum PhotoBackupPipeline {
             )
         }
 
-        // Step 2: Check server & upload original if not already verified on server
+        // Step 2: Check server using saved `serverHash` (for restored originals) or computed SHA-256
         let checkResult: CheckResponse
-        do {
-            checkResult = try await apiClient.checkHash(master.sha256)
-        } catch {
-            await releaseCommitTurnIfNeeded()
-            throw error
+        if let cachedBatchCheck = knownCheckResponses[normalizedMasterSha] {
+            checkResult = cachedBatchCheck
+        } else {
+            do {
+                checkResult = try await apiClient.checkHash(normalizedMasterSha)
+            } catch {
+                await releaseCommitTurnIfNeeded()
+                throw error
+            }
         }
         if checkResult.isProxy == true {
             tracker.markAsProxy(
@@ -224,8 +621,10 @@ enum PhotoBackupPipeline {
             return .skippedExistingProxy(masterHash: checkResult.masterHash)
         }
 
-        let resolvedMasterHash = checkResult.masterHash ?? master.sha256
-        tracker.markUploadedOriginal(assetId: candidate.id, masterHash: resolvedMasterHash)
+        let resolvedMasterHash = (savedRestoredServerHash?.isEmpty == false ? savedRestoredServerHash! : (checkResult.masterHash ?? master.sha256))
+        if !isTrackedRestoredOriginal {
+            tracker.markUploadedOriginal(assetId: candidate.id, masterHash: resolvedMasterHash)
+        }
         guard AssetUploadCoordinator.shared.tryClaimMasterHash(resolvedMasterHash) else {
             await releaseCommitTurnIfNeeded()
             return .skippedInFlight
@@ -242,16 +641,36 @@ enum PhotoBackupPipeline {
             || (checkResult.isProtectedOriginal == true)
             || tracker.isRestoredMasterHash(master.sha256)
             || tracker.isRestoredMasterHash(resolvedMasterHash)
-        if isProtectedOriginal {
+        if isProtectedOriginal && !allowRestoredOriginal {
             tracker.markRestoredOriginal(assetId: candidate.id, masterHash: resolvedMasterHash)
             await releaseCommitTurnIfNeeded()
             return .skippedProtectedOriginal(masterHash: resolvedMasterHash)
         }
 
+        // Strict verification gate when intentionally re-compressing a restored original:
+        // Reuse stored `serverHash`, skip redundant re-upload, and verify server durability
+        // (`exists == true`, `safeToDeleteLocal != false`, and `pairedVideoHash != nil` for Live Photos).
+        if isTrackedRestoredOriginal && allowRestoredOriginal {
+            guard checkResult.exists else {
+                await releaseCommitTurnIfNeeded()
+                throw PhotoLibraryError.proxyReplacementFailed("Original not yet synced to server — local original kept untouched.")
+            }
+            if checkResult.safeToDeleteLocal == false {
+                await releaseCommitTurnIfNeeded()
+                throw PhotoLibraryError.proxyReplacementFailed("Original not yet synced to server (still draining from VPS buffer) — local original kept untouched.")
+            }
+            if isLivePhotoAsset && (checkResult.pairedVideoHash ?? "").isEmpty {
+                await releaseCommitTurnIfNeeded()
+                throw PhotoLibraryError.livePhotoPairedVideoMissing("Original not yet synced to server (Live Photo motion clip missing) — local original kept untouched.")
+            }
+        }
+
         let precheckedExists = knownExistingHashes.contains(normalizedMasterSha)
-        let needsUpload = !precheckedExists && !(checkResult.exists && checkResult.isMaster == true && checkResult.canReplaceWithProxy == true)
+        let needsUpload = !isTrackedRestoredOriginal
+            && !precheckedExists
+            && !(checkResult.exists && checkResult.isMaster == true && checkResult.canReplaceWithProxy == true)
         let serverAlreadyHasPairedVideo = !(checkResult.pairedVideoHash ?? "").isEmpty
-        let needsLivePairHeal = isLivePhotoAsset && !needsUpload && checkResult.exists && !serverAlreadyHasPairedVideo
+        let needsLivePairHeal = !isTrackedRestoredOriginal && isLivePhotoAsset && !needsUpload && checkResult.exists && !serverAlreadyHasPairedVideo
         let serverHasProxy = (checkResult.hasProxy == true)
         let localProxyAlreadyExists = tracker.liveProxyAssetId(forMasterHash: resolvedMasterHash) != nil
 
@@ -470,8 +889,9 @@ enum PhotoBackupPipeline {
             }
         }
 
-        // Step 3: Create lightweight proxy (limit heavy video transcoding to 1 at a time)
+        // Step 3: Create lightweight proxy using `resolvedMasterHash` (preserves stored serverHash on restored originals)
         onStageChange(.creatingProxy)
+        let effectiveMasterHash = resolvedMasterHash
         let proxy: GeneratedProxy
         let previewFileForServer: URL?
         let previewFormatForServer: String
@@ -484,7 +904,7 @@ enum PhotoBackupPipeline {
                     from: master.fileURL,
                     maxPixelSize: maxPixelSize,
                     quality: quality,
-                    masterHash: master.sha256
+                    masterHash: effectiveMasterHash
                 )
                 await videoSemaphore.release()
             } catch {
@@ -502,7 +922,7 @@ enum PhotoBackupPipeline {
                     format: format,
                     maxPixelSize: maxPixelSize,
                     quality: quality,
-                    masterHash: master.sha256
+                    masterHash: effectiveMasterHash
                 )
             } catch {
                 await releaseCommitTurnIfNeeded()
@@ -521,7 +941,7 @@ enum PhotoBackupPipeline {
 
         // Step 4: Register proxy on server (include deviceProxySize for authoritative space-saved accounting)
         try? await apiClient.registerProxy(
-            masterHash: master.sha256,
+            masterHash: effectiveMasterHash,
             proxyHash: proxy.sha256,
             assetId: candidate.id,
             proxyFileURL: previewFileForServer,
@@ -530,9 +950,9 @@ enum PhotoBackupPipeline {
             deviceProxySize: keepLocalProxy ? proxy.sizeBytes : nil
         )
 
-        // Step 4b: Best-effort upload of the local compressed proxy to the pre-generated Device-Proxy Mirror
-        // (`PUT /api/photo/<masterHash>/device-proxy`) so wipe-recovery restores quickly without double-encoding.
-        // Never fails the original backup if offline or 503 HOME_NODE_OFFLINE.
+        // Step 4b: Prepare `.device-proxies/` MIME type (actual deferred enqueue runs after Step 5
+        // so `DeferredDeviceProxyQueue` receives the saved Apple Photos proxy `localIdentifier`
+        // and never hoards multi-GB sandbox copies on offline/`503` retries).
         let deviceProxyMime: String = {
             if candidate.mediaType == .video { return "video/mp4" }
             let ext = proxy.fileURL.pathExtension.lowercased()
@@ -541,12 +961,8 @@ enum PhotoBackupPipeline {
             if ext == "png" { return "image/png" }
             return "image/jpeg"
         }()
-        let didUploadDeviceProxy: Bool = (try? await apiClient.uploadDeviceProxy(
-            masterHash: master.sha256,
-            fileURL: proxy.fileURL,
-            mimeType: deviceProxyMime,
-            filename: proxy.fileURL.lastPathComponent
-        )) != nil
+        let shouldEnqueueDeviceProxy = !(isTrackedRestoredOriginal && checkResult.hasProxy == true)
+        let didUploadDeviceProxy = (checkResult.hasProxy == true)
 
         let tzIso = ISO8601DateFormatter()
         tzIso.timeZone = TimeZone.current
@@ -602,6 +1018,7 @@ enum PhotoBackupPipeline {
             : master.sizeBytes
 
         var savedInApplePhotos = false
+        var savedProxyAssetId: String? = nil
         if keepLocalProxy {
             onStageChange(.replacingInPhotos)
             let canCommit: Bool
@@ -616,17 +1033,18 @@ enum PhotoBackupPipeline {
             }
             await photosSaveSemaphore.acquire()
             if let existingProxyId = PhotoLibraryService.findExistingProxyAssetId(
-                forMasterHash: master.sha256,
+                forMasterHash: effectiveMasterHash,
                 nearCreationDate: candidate.creationDate
             ) {
                 tracker.markAsProxy(
                     assetId: existingProxyId,
                     proxySha256: proxy.sha256,
-                    masterHash: master.sha256,
+                    masterHash: effectiveMasterHash,
                     originalName: master.filename,
                     masterSizeBytes: master.sizeBytes,
                     localProxySizeBytes: proxy.sizeBytes
                 )
+                savedProxyAssetId = existingProxyId
                 savedInApplePhotos = true
                 await photosSaveSemaphore.release()
                 await releaseCommitTurnIfNeeded()
@@ -637,7 +1055,19 @@ enum PhotoBackupPipeline {
                         originalAsset: candidate.asset,
                         mediaType: candidate.mediaType,
                         proxyFileURL: proxy.fileURL,
-                        masterHash: master.sha256
+                        masterHash: effectiveMasterHash,
+                        beforeReleaseSuppression: { createdId in
+                            if createdId != candidate.id {
+                                tracker.markAsProxy(
+                                    assetId: createdId,
+                                    proxySha256: proxy.sha256,
+                                    masterHash: effectiveMasterHash,
+                                    originalName: master.filename,
+                                    masterSizeBytes: master.sizeBytes,
+                                    localProxySizeBytes: proxy.sizeBytes
+                                )
+                            }
+                        }
                     )
                     await photosSaveSemaphore.release()
                     await releaseCommitTurnIfNeeded()
@@ -651,17 +1081,30 @@ enum PhotoBackupPipeline {
                     tracker.markAsProxy(
                         assetId: newAssetId,
                         proxySha256: proxy.sha256,
-                        masterHash: master.sha256,
+                        masterHash: effectiveMasterHash,
                         originalName: master.filename,
                         masterSizeBytes: master.sizeBytes,
                         localProxySizeBytes: proxy.sizeBytes
                     )
+                    savedProxyAssetId = newAssetId
                     savedInApplePhotos = true
                 }
             }
         } else {
             await releaseCommitTurnIfNeeded()
             tracker.markMasterHandledForPhotos(master.sha256)
+        }
+
+        // Enqueue `.device-proxies/` upload now that we know `savedProxyAssetId` in Apple Photos.
+        if shouldEnqueueDeviceProxy {
+            DeferredDeviceProxyQueue.shared.enqueue(
+                masterHash: effectiveMasterHash,
+                sourceFileURL: proxy.fileURL,
+                mimeType: deviceProxyMime,
+                filename: proxy.fileURL.lastPathComponent,
+                proxyLocalIdentifier: savedProxyAssetId,
+                apiClient: apiClient
+            )
         }
 
         // Only write a lightweight preview to LocalProxyStore if keepLocalProxy is OFF (or Photos save failed)

@@ -184,7 +184,9 @@ data class CheckResponse(
     val isMotionPhoto: Boolean = false,
     val motionPhotoFormat: String? = null,
     val assetRole: String? = null,
-    val isTrashed: Boolean = false
+    val isTrashed: Boolean = false,
+    val storageState: String? = null,
+    val safeToDeleteLocal: Boolean = true
 )
 
 data class UploadConfirmResponse(
@@ -508,7 +510,8 @@ data class PhotoCandidate(
     val detectionSource: String? = null,
     val linkedOriginalName: String? = null,
     val linkedOriginalBytes: Long? = null,
-    val isBackedUpOnServer: Boolean = false
+    val isBackedUpOnServer: Boolean = false,
+    val isRestoredOriginal: Boolean = false
 ) {
     val contentUri: Uri get() = Uri.parse(id)
     val isDetectedProxy: Boolean get() = state is PhotoCompressionState.AlreadyProxy
@@ -730,13 +733,24 @@ data class StoragePoolInvite(
     val token: String,
     val shareUrl: String,
     val personalCapBytes: Long?,
-    val expiresAt: String?
+    val expiresAt: String?,
+    val isReusable: Boolean = true,
+    val useCount: Int = 0,
+    val revokedAt: String? = null
 ) {
     companion object {
+        fun buildStaticShareUrl(baseUrl: String, token: String): String {
+            val cleanBase = baseUrl.trim().trimEnd('/').ifEmpty { "https://page.mingchun.us.ci" }
+            val encoded = java.net.URLEncoder.encode(token.trim(), "UTF-8")
+            return "$cleanBase/join-storage?token=$encoded"
+        }
+
         fun fromJson(obj: JSONObject): StoragePoolInvite {
-            val token = obj.optString("token")
+            val token = obj.optString("inviteToken").ifBlank { obj.optString("token") }
             val shareUrl = obj.optString("shareUrl").ifBlank {
-                "https://page.mingchun.us.ci/join-storage?token=$token"
+                obj.optString("url").ifBlank {
+                    buildStaticShareUrl("https://page.mingchun.us.ci", token)
+                }
             }
             return StoragePoolInvite(
                 token = token,
@@ -744,7 +758,10 @@ data class StoragePoolInvite(
                 personalCapBytes = if (obj.has("personalCapBytes") && !obj.isNull("personalCapBytes")) {
                     obj.optLong("personalCapBytes", 0L).takeIf { it > 0L }
                 } else null,
-                expiresAt = obj.optString("expiresAt").takeIf { it.isNotBlank() }
+                expiresAt = obj.optString("expiresAt").takeIf { it.isNotBlank() && it != "null" },
+                isReusable = obj.optBoolean("isReusable", true),
+                useCount = obj.optInt("useCount", 0).coerceAtLeast(0),
+                revokedAt = obj.optString("revokedAt").takeIf { it.isNotBlank() && it != "null" }
             )
         }
     }
@@ -762,9 +779,19 @@ data class StoragePoolInfo(
     val poolFreeBytes: Long,
     val maxAllocatableCapBytes: Long,
     val personalCapBytes: Long?,
-    val members: List<StoragePoolMember>
+    val members: List<StoragePoolMember>,
+    val invite: StoragePoolInvite? = null,
+    val inviteToken: String? = null,
+    val shareUrl: String? = null
 ) {
     val isMember: Boolean get() = role.equals("member", ignoreCase = true)
+
+    val resolvedStaticShareUrl: String?
+        get() = shareUrl?.takeIf { it.isNotBlank() }
+            ?: invite?.shareUrl?.takeIf { it.isNotBlank() }
+            ?: inviteToken?.takeIf { it.isNotBlank() }?.let {
+                StoragePoolInvite.buildStaticShareUrl("https://page.mingchun.us.ci", it)
+            }
 
     companion object {
         fun fromJson(obj: JSONObject): StoragePoolInfo {
@@ -812,6 +839,11 @@ data class StoragePoolInfo(
                     obj.optLong("personal_cap_bytes", 0L).takeIf { it > 0L }
                 else -> null
             }
+            val parsedInvite = obj.optJSONObject("invite")?.let { StoragePoolInvite.fromJson(it) }
+            val parsedToken = obj.optString("inviteToken").takeIf { it.isNotBlank() && it != "null" }
+                ?: parsedInvite?.token
+            val parsedUrl = obj.optString("shareUrl").takeIf { it.isNotBlank() && it != "null" }
+                ?: parsedInvite?.shareUrl
             return StoragePoolInfo(
                 role = obj.optString("role", "owner"),
                 ownerId = obj.optString("ownerId"),
@@ -824,7 +856,10 @@ data class StoragePoolInfo(
                 poolFreeBytes = poolFree,
                 maxAllocatableCapBytes = maxAlloc,
                 personalCapBytes = capBytes,
-                members = members
+                members = members,
+                invite = parsedInvite,
+                inviteToken = parsedToken,
+                shareUrl = parsedUrl
             )
         }
     }
@@ -832,6 +867,7 @@ data class StoragePoolInfo(
 
 data class StoragePoolJoinResult(
     val joined: Boolean,
+    val alreadyMember: Boolean = false,
     val ownerName: String,
     val oldQuotaBytes: Long,
     val newQuotaBytes: Long,
@@ -841,6 +877,7 @@ data class StoragePoolJoinResult(
     companion object {
         fun fromJson(obj: JSONObject): StoragePoolJoinResult = StoragePoolJoinResult(
             joined = obj.optBoolean("joined", obj.optBoolean("success", false)),
+            alreadyMember = obj.optBoolean("alreadyMember", false),
             ownerName = obj.optString("ownerName", "Shared Storage"),
             oldQuotaBytes = obj.optLong("oldQuotaBytes", 0L).coerceAtLeast(0L),
             newQuotaBytes = obj.optLong("newQuotaBytes", 0L).coerceAtLeast(0L),

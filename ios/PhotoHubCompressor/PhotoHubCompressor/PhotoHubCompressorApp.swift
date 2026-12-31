@@ -217,6 +217,7 @@ struct PhotoHubCompressorApp: App {
         let initialSettings = AppSettings()
         _settings = StateObject(wrappedValue: initialSettings)
         BackgroundBackupManager.shared.register(settings: initialSettings)
+        StorageCleanupService.shared.runOrphanSweepIfNeeded(force: false)
     }
 
     var body: some Scene {
@@ -230,9 +231,13 @@ struct PhotoHubCompressorApp: App {
             } else if phase == .active {
                 pruneStaleTempShareDirs()
                 BackgroundUploadTransport.shared.reconcileOrphanedTasks()
+                StorageCleanupService.shared.runOrphanSweepIfNeeded(force: false)
                 LocalProxyStore.shared.pruneProxiesAlreadyInPhotos()
                 LocalProxyStore.shared.enforceCacheLimit()
                 BackgroundBackupManager.shared.pruneMissingAssetsFromStaged()
+                if settings.isSignedIn {
+                    DeferredDeviceProxyQueue.shared.drainPendingRetriesIfNeeded(settings: settings)
+                }
                 if settings.nightlyAutoBackupEnabled && settings.notifyWhenBackgroundUploadFinishes && settings.isSignedIn {
                     BackgroundBackupManager.shared.requestNotificationPermissionIfNeeded()
                 }

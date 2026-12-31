@@ -59,6 +59,12 @@ class ApiHttpException(
 ) : Exception(message) {
     val isHomeNodeOffline: Boolean
         get() = statusCode == 503 && errorCode == "HOME_NODE_OFFLINE"
+
+    val isStagingBufferFull: Boolean
+        get() = statusCode == 507 && errorCode == "STAGING_BUFFER_FULL"
+
+    val isTransientPauseableStorageError: Boolean
+        get() = isHomeNodeOffline || isStagingBufferFull || statusCode == 503
 }
 
 sealed class DeviceProxyDownloadResult {
@@ -81,7 +87,7 @@ private class StreamingFileRequestBody(
         file.source().use { source ->
             val buffer = okio.Buffer()
             while (true) {
-                val read = source.read(buffer, 64 * 1024L)
+                val read = source.read(buffer, 128 * 1024L)
                 if (read == -1L) break
                 sink.write(buffer, read)
                 uploaded += read
@@ -89,6 +95,46 @@ private class StreamingFileRequestBody(
                 if (pct != lastReportedPercent) {
                     lastReportedPercent = pct
                     onProgress?.invoke((uploaded.toDouble() / total.toDouble()).coerceIn(0.0, 1.0))
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Zero-heap-buffering RequestBody that streams raw bytes directly from Android `ContentResolver`
+ * (`openInputStream(uri)`) using a fixed 128 KB buffer — never loads full files into a ByteArray.
+ */
+class StreamingContentUriRequestBody(
+    private val contentResolver: android.content.ContentResolver,
+    private val uri: android.net.Uri,
+    private val contentSize: Long,
+    private val mediaType: okhttp3.MediaType?,
+    private val bufferSizeBytes: Int = 128 * 1024,
+    private val onProgress: ((Double) -> Unit)? = null
+) : RequestBody() {
+    override fun contentType(): okhttp3.MediaType? = mediaType
+    override fun contentLength(): Long = if (contentSize > 0L) contentSize else -1L
+
+    override fun writeTo(sink: BufferedSink) {
+        val total = contentSize.coerceAtLeast(1L)
+        val buf = ByteArray(bufferSizeBytes.coerceIn(64 * 1024, 256 * 1024))
+        var uploaded = 0L
+        var lastReportedPercent = -1
+        val stream = contentResolver.openInputStream(uri)
+            ?: throw IOException("Unable to open ContentResolver InputStream for $uri")
+        stream.use { input ->
+            while (true) {
+                val read = input.read(buf)
+                if (read == -1) break
+                sink.write(buf, 0, read)
+                uploaded += read.toLong()
+                if (contentSize > 0L) {
+                    val pct = ((uploaded.toDouble() / total.toDouble()) * 100.0).toInt()
+                    if (pct != lastReportedPercent) {
+                        lastReportedPercent = pct
+                        onProgress?.invoke((uploaded.toDouble() / total.toDouble()).coerceIn(0.0, 1.0))
+                    }
                 }
             }
         }
@@ -573,7 +619,9 @@ class PhotoHubApiClient(
         isMotionPhoto = json.optBoolean("isMotionPhoto", false),
         motionPhotoFormat = json.optString("motionPhotoFormat").takeIf { it.isNotBlank() && !json.isNull("motionPhotoFormat") },
         assetRole = json.optString("assetRole").takeIf { it.isNotBlank() && !json.isNull("assetRole") },
-        isTrashed = json.optBoolean("isTrashed", false)
+        isTrashed = json.optBoolean("isTrashed", json.optBoolean("inTrash", false)),
+        storageState = json.optString("storageState").takeIf { it.isNotBlank() && !json.isNull("storageState") },
+        safeToDeleteLocal = json.optBoolean("safeToDeleteLocal", json.optBoolean("canDelete", true))
     )
 
     suspend fun checkHash(sha256: String): CheckResponse = withContext(Dispatchers.IO) {
@@ -669,36 +717,56 @@ class PhotoHubApiClient(
         existingSet
     }
 
-    suspend fun checkHashesBatch(hashes: List<String>): Map<String, CheckResponse> = withContext(Dispatchers.IO) {
-        val cleaned = hashes
-            .map { it.trim().lowercase() }
-            .filter { it.isNotEmpty() }
-            .distinct()
-        if (cleaned.isEmpty()) return@withContext emptyMap()
+    suspend fun checkHashesBatch(
+        hashes: List<String>,
+        batchSize: Int = DEFAULT_CHECK_BATCH_SIZE
+    ): Map<String, CheckResponse> = withContext(Dispatchers.IO) {
+        val chunks = chunkHashesForBatchCheck(hashes, batchSize)
+        if (chunks.isEmpty()) return@withContext emptyMap()
 
         val merged = mutableMapOf<String, CheckResponse>()
-        for (chunk in cleaned.chunked(500)) {
+        val jsonMediaType = "application/json; charset=utf-8".toMediaTypeOrNull()
+        for (chunk in chunks) {
+            currentCoroutineContext().ensureActive()
             val payload = JSONObject().apply {
                 val arr = org.json.JSONArray()
                 chunk.forEach { arr.put(it) }
                 put("hashes", arr)
             }.toString()
-            val req = Request.Builder()
-                .url(makeUrl("/api/check/batch"))
-                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
+            val primaryReq = Request.Builder()
+                .url(makeUrl("/api/check"))
+                .post(payload.toRequestBody(jsonMediaType))
                 .applyAuth()
                 .build()
-            client.newCall(req).execute().use { resp ->
-                val text = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
-                val json = JSONObject(text)
-                val resultsObj = json.optJSONObject("results") ?: continue
-                val keys = resultsObj.keys()
-                while (keys.hasNext()) {
-                    val key = keys.next()
-                    val itemObj = resultsObj.optJSONObject(key) ?: continue
-                    merged[key.lowercase()] = parseCheckResponse(itemObj)
+            val text = client.newCall(primaryReq).execute().use { resp ->
+                val bodyText = resp.body?.string().orEmpty()
+                if (resp.isSuccessful) {
+                    bodyText
+                } else if (resp.code == 400 || resp.code == 404) {
+                    // Older backend fallback (`/api/check/batch`)
+                    val fallbackReq = Request.Builder()
+                        .url(makeUrl("/api/check/batch"))
+                        .post(payload.toRequestBody(jsonMediaType))
+                        .applyAuth()
+                        .build()
+                    client.newCall(fallbackReq).execute().use { fbResp ->
+                        val fbText = fbResp.body?.string().orEmpty()
+                        if (!fbResp.isSuccessful) {
+                            throw ApiHttpException(fbResp.code, parseErrorMessage(fbResp.code, fbText), parseErrorCode(fbText))
+                        }
+                        fbText
+                    }
+                } else {
+                    throw ApiHttpException(resp.code, parseErrorMessage(resp.code, bodyText), parseErrorCode(bodyText))
                 }
+            }
+            val json = JSONObject(text)
+            val resultsObj = json.optJSONObject("results") ?: continue
+            val keys = resultsObj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val itemObj = resultsObj.optJSONObject(key) ?: continue
+                merged[key.lowercase(Locale.US)] = parseCheckResponse(itemObj)
             }
         }
         merged
@@ -1998,11 +2066,28 @@ class PhotoHubApiClient(
         private const val PROGRESS_STEP_BYTES = 128L * 1024L
         private const val CHUNK_RESUME_PREFS = "photohub_android_chunked_resume_v1"
         private const val CHUNKED_UPLOAD_THRESHOLD_BYTES = 16L * 1024L * 1024L
-        private const val CHUNKED_UPLOAD_PART_BYTES = 5 * 1024 * 1024
+        private const val CHUNKED_UPLOAD_PART_BYTES = 8 * 1024 * 1024
         const val S3_MULTIPART_THRESHOLD_BYTES = 50L * 1024L * 1024L
         private const val S3_MULTIPART_PART_BYTES = 16 * 1024 * 1024
         private const val S3_MULTIPART_MAX_CONCURRENT_PARTS = 3
+        const val DEFAULT_CHECK_BATCH_SIZE = 100
         private val RETRY_BACKOFF_MS = longArrayOf(2_000L, 4_000L, 8_000L)
+
+        /**
+         * Normalizes, deduplicates, and splits SHA-256 hashes into batches of 50..100 for `POST /api/check`.
+         */
+        fun chunkHashesForBatchCheck(
+            hashes: List<String>,
+            batchSize: Int = DEFAULT_CHECK_BATCH_SIZE
+        ): List<List<String>> {
+            val safeSize = batchSize.coerceIn(1, 100)
+            val cleaned = hashes
+                .map { it.trim().lowercase(Locale.US) }
+                .filter { it.isNotEmpty() }
+                .distinct()
+            if (cleaned.isEmpty()) return emptyList()
+            return cleaned.chunked(safeSize)
+        }
 
         // Hybrid S3 streaming fallback state: after 2 consecutive direct-S3 failures,
         // route media requests through VPS (?proxy=1) for 10 minutes before probing direct S3 again.
@@ -2804,9 +2889,45 @@ class PhotoHubApiClient(
         }
     }
 
+    suspend fun getOrCreateStoragePoolInvite(): StoragePoolInvite = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url(makeUrl("/api/storage-pool/invite"))
+            .applyAuth()
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text), parseErrorCode(text))
+            val json = JSONObject(text)
+            StoragePoolInvite.fromJson(json.optJSONObject("invite") ?: json)
+        }
+    }
+
+    suspend fun rotateStoragePoolInvite(
+        personalCapBytes: Long? = null
+    ): Pair<StoragePoolInvite, StoragePoolInfo?> = withContext(Dispatchers.IO) {
+        val payload = JSONObject().apply {
+            if (personalCapBytes != null && personalCapBytes > 0L) {
+                put("personalCapBytes", personalCapBytes)
+            }
+        }
+        val req = Request.Builder()
+            .url(makeUrl("/api/storage-pool/invite/rotate"))
+            .applyAuth()
+            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text), parseErrorCode(text))
+            val json = JSONObject(text)
+            val inv = StoragePoolInvite.fromJson(json.optJSONObject("invite") ?: json)
+            val updatedPool = json.optJSONObject("pool")?.let { StoragePoolInfo.fromJson(it) }
+            inv to updatedPool
+        }
+    }
+
     suspend fun createStoragePoolInvite(
-        personalCapBytes: Long? = null,
-        expiresInHours: Int = 48
+        personalCapBytes: Long? = null
     ): StoragePoolInvite = withContext(Dispatchers.IO) {
         val payload = JSONObject().apply {
             if (personalCapBytes != null && personalCapBytes > 0L) {
@@ -2814,7 +2935,6 @@ class PhotoHubApiClient(
             } else {
                 put("personalCapBytes", JSONObject.NULL)
             }
-            put("expiresInHours", expiresInHours)
         }
         val req = Request.Builder()
             .url(makeUrl("/api/storage-pool/invites"))
@@ -2823,7 +2943,7 @@ class PhotoHubApiClient(
             .build()
         client.newCall(req).execute().use { resp ->
             val text = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text))
+            if (!resp.isSuccessful) throw ApiHttpException(resp.code, parseErrorMessage(resp.code, text), parseErrorCode(text))
             val json = JSONObject(text)
             StoragePoolInvite.fromJson(json.optJSONObject("invite") ?: json)
         }

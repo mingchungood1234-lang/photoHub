@@ -8,7 +8,11 @@ import com.photohub.compressor.sync.LocalProxyStore
 import com.photohub.compressor.sync.LocalProxyTracker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -155,27 +159,126 @@ object PhotoBackupPipeline {
             compareDatesAsc(lhs.parsedCreationDateMs, rhs.parsedCreationDateMs, lhs.hash, rhs.hash)
         }
 
-    const val MAX_PHOTO_CONCURRENCY = 3
+    const val MAX_PHOTO_CONCURRENCY = 4
     const val MAX_LARGE_VIDEO_CONCURRENCY = 2
     const val LARGE_FILE_THRESHOLD_BYTES = PhotoHubApiClient.S3_MULTIPART_THRESHOLD_BYTES
     private const val PRECHECK_MAX_IMAGE_BYTES = 16L * 1024L * 1024L
 
+    /**
+     * Separate bounded semaphore lanes:
+     * - Small photos (< 50 MB): 3–4 concurrent uploads
+     * - Large videos / RAW (>= 50 MB): 1–2 concurrent chunked/multipart uploads
+     * - Device proxies (`.device-proxies/`): deferred low-priority single-slot background lane
+     */
+    class UploadLaneCoordinator(
+        smallPhotoPermits: Int = MAX_PHOTO_CONCURRENCY,
+        largeFilePermits: Int = MAX_LARGE_VIDEO_CONCURRENCY,
+        val largeThresholdBytes: Long = LARGE_FILE_THRESHOLD_BYTES
+    ) {
+        val smallPhotoSemaphore = Semaphore(smallPhotoPermits.coerceIn(1, 4))
+        val largeFileSemaphore = Semaphore(largeFilePermits.coerceIn(1, 2))
+        val deviceProxySemaphore = Semaphore(1)
+
+        suspend fun <T> withOriginalLane(fileSizeBytes: Long, block: suspend () -> T): T {
+            return if (fileSizeBytes >= largeThresholdBytes) {
+                largeFileSemaphore.withPermit { block() }
+            } else {
+                smallPhotoSemaphore.withPermit { block() }
+            }
+        }
+    }
+
+    enum class UploadErrorAction {
+        PAUSE_AND_BACKOFF,
+        PERMANENT_FAILURE
+    }
+
+    data class UploadErrorDisposition(
+        val action: UploadErrorAction,
+        val backoffDelayMs: Long,
+        val keepLocalOriginalUntouched: Boolean
+    )
+
+    /**
+     * Classifies upload HTTP failures so `503 HOME_NODE_OFFLINE` and `507 STAGING_BUFFER_FULL`
+     * pause the queue with exponential backoff and NEVER mark originals permanently failed or delete them.
+     */
+    fun classifyUploadError(
+        statusCode: Int,
+        errorCode: String? = null,
+        attempt: Int = 0
+    ): UploadErrorDisposition {
+        val isPauseable = statusCode == 503 ||
+            (statusCode == 507 && errorCode == "STAGING_BUFFER_FULL")
+        if (isPauseable) {
+            val schedule = longArrayOf(5_000L, 15_000L, 45_000L, 120_000L, 300_000L)
+            val delayMs = schedule[attempt.coerceIn(0, schedule.lastIndex)]
+            return UploadErrorDisposition(
+                action = UploadErrorAction.PAUSE_AND_BACKOFF,
+                backoffDelayMs = delayMs,
+                keepLocalOriginalUntouched = true
+            )
+        }
+        return UploadErrorDisposition(
+            action = UploadErrorAction.PERMANENT_FAILURE,
+            backoffDelayMs = 0L,
+            keepLocalOriginalUntouched = true
+        )
+    }
+
+    private val deferredProxyScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val deferredProxySemaphore = Semaphore(1)
+
+    fun enqueueDeferredDeviceProxyUpload(
+        context: Context,
+        masterHash: String,
+        sourceProxyFile: File,
+        mimeType: String,
+        filename: String,
+        apiClient: PhotoHubApiClient
+    ) {
+        val ext = sourceProxyFile.extension.ifBlank { "jpg" }
+        val copyFile = File(context.cacheDir, "deferred_dp_${masterHash.take(12)}_${System.nanoTime()}.$ext")
+        val copied = runCatching {
+            sourceProxyFile.copyTo(copyFile, overwrite = true)
+            true
+        }.getOrDefault(false)
+        if (!copied) return
+
+        deferredProxyScope.launch {
+            deferredProxySemaphore.withPermit {
+                try {
+                    runCatching {
+                        apiClient.uploadDeviceProxy(
+                            masterHash = masterHash,
+                            file = copyFile,
+                            mimeType = mimeType,
+                            filename = filename
+                        )
+                    }
+                } finally {
+                    copyFile.delete()
+                }
+            }
+        }
+    }
+
     fun recommendedLargeVideoPermits(candidates: List<PhotoCandidate>): Int {
-        val hasVeryLargeVideo = candidates.any { it.isVideo && it.estimatedBytes > 250L * 1024L * 1024L }
+        val hasVeryLargeVideo = candidates.any { it.estimatedBytes > 250L * 1024L * 1024L }
         return if (hasVeryLargeVideo) 1 else MAX_LARGE_VIDEO_CONCURRENCY
     }
 
     /**
-     * Batch pre-checks queued items against `POST /api/upload/check-hashes` in chunks of 100
-     * (streaming SHA-256 via InputStream with zero full-file RAM buffering) so already-backed-up
-     * items skip uploading immediately.
+     * Batch pre-checks queued items against `POST /api/check` in chunks of 100 hashes
+     * (streaming SHA-256 via InputStream with zero full-file RAM buffering) so workers
+     * avoid firing 1 HTTP pre-check per file.
      */
-    suspend fun precheckExistingHashes(
+    suspend fun precheckBatchResponses(
         context: Context,
         candidates: List<PhotoCandidate>,
         apiClient: PhotoHubApiClient
-    ): Set<String> {
-        if (candidates.isEmpty()) return emptySet()
+    ): Map<String, CheckResponse> {
+        if (candidates.isEmpty()) return emptyMap()
         val hashes = ArrayList<String>(candidates.size)
         val seen = HashSet<String>(candidates.size)
         val resolver = context.contentResolver
@@ -200,8 +303,87 @@ object PhotoBackupPipeline {
             }
         }
 
-        if (hashes.isEmpty()) return emptySet()
-        return runCatching { apiClient.checkExistingHashes(hashes) }.getOrDefault(emptySet())
+        if (hashes.isEmpty()) return emptyMap()
+        return runCatching { apiClient.checkHashesBatch(hashes, PhotoHubApiClient.DEFAULT_CHECK_BATCH_SIZE) }
+            .getOrDefault(emptyMap())
+    }
+
+    /**
+     * Backward-compatible existing hash set built on top of `precheckBatchResponses` (`POST /api/check`).
+     */
+    suspend fun precheckExistingHashes(
+        context: Context,
+        candidates: List<PhotoCandidate>,
+        apiClient: PhotoHubApiClient
+    ): Set<String> {
+        val batch = precheckBatchResponses(context, candidates, apiClient)
+        return batch.entries
+            .filter { (_, resp) -> resp.exists && resp.safeToDeleteLocal }
+            .map { it.key.lowercase(Locale.US) }
+            .toSet()
+    }
+
+    /**
+     * Pre-compression verification gate for restored originals:
+     * Reuses the stored `serverHash` against `/api/check` (no re-upload), and blocks safely
+     * if the item is missing on server or `safeToDeleteLocal == false` (still draining from VPS buffer).
+     */
+    sealed class RestoredVerifyResult {
+        data class Ready(val serverHash: String, val skipDeviceProxyUpload: Boolean) : RestoredVerifyResult()
+        data class Blocked(val reason: String) : RestoredVerifyResult()
+    }
+
+    fun verifyRestoredOriginalBeforeCompression(
+        savedServerHash: String?,
+        checkResponse: CheckResponse?
+    ): RestoredVerifyResult {
+        val normHash = savedServerHash?.trim()?.lowercase(Locale.US).orEmpty()
+        if (normHash.isEmpty()) {
+            return RestoredVerifyResult.Blocked("Original not yet synced to server — missing server hash.")
+        }
+        if (checkResponse == null || !checkResponse.exists) {
+            return RestoredVerifyResult.Blocked("Original not yet synced to server — local original kept untouched.")
+        }
+        if (!checkResponse.safeToDeleteLocal) {
+            return RestoredVerifyResult.Blocked("Original not yet synced to server (still draining from VPS buffer) — local original kept untouched.")
+        }
+        return RestoredVerifyResult.Ready(
+            serverHash = normHash,
+            skipDeviceProxyUpload = checkResponse.hasProxy
+        )
+    }
+
+    /**
+     * Maps raw compression / network / MediaStore exceptions to clear, user-readable reasons.
+     */
+    fun userFriendlyCompressionError(err: Throwable): String {
+        if (err is com.photohub.compressor.network.ApiHttpException) {
+            return when {
+                err.isHomeNodeOffline || err.statusCode == 503 ->
+                    "Home Server offline — local original kept untouched."
+                err.isStagingBufferFull ->
+                    "Original not yet synced to server (staging buffer busy)."
+                err.statusCode == 401 ->
+                    "Permission required — please sign in again."
+                else -> err.message
+            }
+        }
+        val msg = err.localizedMessage.orEmpty()
+        return when {
+            err is SecurityException || msg.contains("permission", ignoreCase = true) ->
+                "Permission required — grant Photos & Videos access in Android Settings."
+            msg.contains("Original not yet synced", ignoreCase = true) ||
+                msg.contains("Home Server offline", ignoreCase = true) ||
+                msg.contains("Already a proxy", ignoreCase = true) ||
+                msg.contains("Format unsupported", ignoreCase = true) ||
+                msg.contains("Waiting for MediaStore", ignoreCase = true) -> msg
+            msg.contains("decode", ignoreCase = true) || msg.contains("downsample", ignoreCase = true) ->
+                "Format unsupported — could not decode original image."
+            msg.contains("MediaStore", ignoreCase = true) || msg.contains("openInputStream", ignoreCase = true) ->
+                "Waiting for MediaStore — try again in a moment."
+            msg.isNotBlank() -> msg
+            else -> "Format unsupported or file unreadable."
+        }
     }
 
     suspend fun backupAndProxyAsset(
@@ -221,6 +403,8 @@ object PhotoBackupPipeline {
         gallerySaveSemaphore: Semaphore,
         largeUploadSemaphore: Semaphore? = null,
         knownExistingHashes: Set<String> = emptySet(),
+        knownCheckResponses: Map<String, CheckResponse> = emptyMap(),
+        allowRestoredOriginal: Boolean = false,
         commitGate: OrderedCommitGate? = null,
         commitIndex: Int? = null,
         onStageChange: (PhotoCompressionState) -> Unit
@@ -250,6 +434,8 @@ object PhotoBackupPipeline {
                 gallerySaveSemaphore = gallerySaveSemaphore,
                 largeUploadSemaphore = largeUploadSemaphore,
                 knownExistingHashes = knownExistingHashes,
+                knownCheckResponses = knownCheckResponses,
+                allowRestoredOriginal = allowRestoredOriginal,
                 commitGate = commitGate,
                 commitIndex = commitIndex,
                 markCommitTurnCompleted = { didCompleteCommitTurn = true },
@@ -277,6 +463,8 @@ object PhotoBackupPipeline {
         gallerySaveSemaphore: Semaphore,
         largeUploadSemaphore: Semaphore?,
         knownExistingHashes: Set<String>,
+        knownCheckResponses: Map<String, CheckResponse>,
+        allowRestoredOriginal: Boolean,
         commitGate: OrderedCommitGate?,
         commitIndex: Int?,
         markCommitTurnCompleted: () -> Unit,
@@ -292,8 +480,20 @@ object PhotoBackupPipeline {
             )
             return BackupPipelineResult.SkippedExistingProxy(null)
         }
-        if (tracker.isInFlightSuppressed(candidate.id) || tracker.isRestoredOriginal(candidate.id)) {
+        if (tracker.isInFlightSuppressed(candidate.id)) {
             return BackupPipelineResult.SkippedProtectedOriginal(null)
+        }
+        val isTrackedRestoredOriginal = candidate.isRestoredOriginal || tracker.isRestoredOriginal(candidate.id)
+        if (isTrackedRestoredOriginal && !allowRestoredOriginal) {
+            return BackupPipelineResult.SkippedProtectedOriginal(tracker.restoredMasterHash(candidate.id))
+        }
+        val savedRestoredServerHash = if (isTrackedRestoredOriginal) {
+            (candidate.masterHash ?: tracker.restoredMasterHash(candidate.id))
+                ?.trim()
+                ?.lowercase(Locale.US)
+                ?.takeIf { it.isNotEmpty() }
+        } else {
+            null
         }
 
         val master = mediaService.exportOriginalMaster(candidate)
@@ -310,8 +510,8 @@ object PhotoBackupPipeline {
                 return BackupPipelineResult.SkippedExistingProxy(embeddedHash)
             }
 
-            val normalizedMasterSha = master.sha256.lowercase(Locale.US)
-            if (!keepLocalProxy && (normalizedMasterSha in knownExistingHashes || tracker.isKnownSyncedServerHash(normalizedMasterSha))) {
+            val normalizedMasterSha = savedRestoredServerHash ?: master.sha256.lowercase(Locale.US)
+            if (!keepLocalProxy && !isTrackedRestoredOriginal && (normalizedMasterSha in knownExistingHashes || tracker.isKnownSyncedServerHash(normalizedMasterSha))) {
                 tracker.markUploadedOriginal(candidate.id, master.sha256)
                 tracker.markMasterHandledForPhotos(master.sha256)
                 return BackupPipelineResult.BackedUp(
@@ -325,7 +525,7 @@ object PhotoBackupPipeline {
                 )
             }
 
-            val check = apiClient.checkHash(master.sha256)
+            val check = knownCheckResponses[normalizedMasterSha] ?: apiClient.checkHash(normalizedMasterSha)
             if (check.isProxy) {
                 tracker.markAsProxy(
                     assetId = candidate.id,
@@ -336,7 +536,7 @@ object PhotoBackupPipeline {
                 return BackupPipelineResult.SkippedExistingProxy(check.masterHash)
             }
 
-            val resolvedMasterHash = check.masterHash ?: master.sha256
+            val resolvedMasterHash = savedRestoredServerHash ?: (check.masterHash ?: master.sha256)
             if (!AssetUploadCoordinator.tryClaimMasterHash(resolvedMasterHash)) {
                 return BackupPipelineResult.SkippedInFlight
             }
@@ -349,15 +549,29 @@ object PhotoBackupPipeline {
                     check.isProtectedOriginal ||
                     tracker.isRestoredMasterHash(master.sha256) ||
                     tracker.isRestoredMasterHash(resolvedMasterHash)
-                if (isProtected) {
+                if (isProtected && !allowRestoredOriginal) {
                     tracker.markRestoredOriginal(candidate.id, resolvedMasterHash)
                     return BackupPipelineResult.SkippedProtectedOriginal(resolvedMasterHash)
                 }
 
-                tracker.markUploadedOriginal(candidate.id, resolvedMasterHash)
+                // When intentionally re-compressing a restored original, trust the stored `serverHash`
+                // and verify server durability without re-uploading bytes.
+                var skipDeviceProxyPush = false
+                if (isTrackedRestoredOriginal && allowRestoredOriginal) {
+                    when (val verify = verifyRestoredOriginalBeforeCompression(savedRestoredServerHash ?: resolvedMasterHash, check)) {
+                        is RestoredVerifyResult.Blocked -> throw java.io.IOException(verify.reason)
+                        is RestoredVerifyResult.Ready -> {
+                            skipDeviceProxyPush = verify.skipDeviceProxyUpload
+                        }
+                    }
+                } else {
+                    tracker.markUploadedOriginal(candidate.id, resolvedMasterHash)
+                }
 
                 val precheckedExists = normalizedMasterSha in knownExistingHashes
-                val needsUpload = !precheckedExists && !(check.exists && check.isMaster && check.canReplaceWithProxy)
+                val needsUpload = !isTrackedRestoredOriginal &&
+                    !precheckedExists &&
+                    !(check.exists && check.isMaster && check.canReplaceWithProxy)
                 val serverHasProxy = check.hasProxy
                 val localProxyPresent = tracker.liveProxyAssetId(resolvedMasterHash) != null ||
                     tracker.isMasterHandledForPhotos(resolvedMasterHash)
@@ -507,6 +721,7 @@ object PhotoBackupPipeline {
                 }
 
                 onStageChange(PhotoCompressionState.CreatingProxy)
+                val effectiveMasterHash = resolvedMasterHash
                 val proxy: GeneratedProxy
                 val previewFileForServer: File?
                 val previewFmtForServer: String
@@ -519,7 +734,7 @@ object PhotoBackupPipeline {
                             masterFile = master.file,
                             maxPixelSize = maxPixelSize,
                             quality = quality,
-                            masterHash = master.sha256
+                            masterHash = effectiveMasterHash
                         )
                     }
                     previewFileForServer = proxy.posterFile
@@ -532,7 +747,7 @@ object PhotoBackupPipeline {
                         format = format,
                         maxPixelSize = maxPixelSize,
                         quality = quality,
-                        masterHash = master.sha256
+                        masterHash = effectiveMasterHash
                     )
                     previewFileForServer = proxy.file
                     previewFmtForServer = "jpeg"
@@ -545,7 +760,7 @@ object PhotoBackupPipeline {
                 try {
                     runCatching {
                         apiClient.registerProxy(
-                            masterHash = master.sha256,
+                            masterHash = effectiveMasterHash,
                             proxyHash = proxy.sha256,
                             assetId = candidate.id,
                             proxyFile = previewFileForServer,
@@ -554,8 +769,8 @@ object PhotoBackupPipeline {
                         )
                     }
 
-                    // Best-effort push of the local compressed proxy to the Device-Proxy Mirror
-                    // (`PUT /api/photo/<hash>/device-proxy`) without failing the original backup if offline/503.
+                    // Defer `.device-proxies/` mirror upload onto a lower-priority single-slot background lane
+                    // (skipping redundant re-push if server already holds a proxy for this restored original).
                     val deviceProxyMime = if (candidate.isVideo) {
                         "video/mp4"
                     } else {
@@ -567,18 +782,21 @@ object PhotoBackupPipeline {
                             else -> "image/jpeg"
                         }
                     }
-                    val didUploadDeviceProxy = runCatching {
-                        apiClient.uploadDeviceProxy(
-                            masterHash = master.sha256,
-                            file = proxy.file,
+                    if (!skipDeviceProxyPush) {
+                        enqueueDeferredDeviceProxyUpload(
+                            context = context,
+                            masterHash = effectiveMasterHash,
+                            sourceProxyFile = proxy.file,
                             mimeType = deviceProxyMime,
-                            filename = proxy.file.name
+                            filename = proxy.file.name,
+                            apiClient = apiClient
                         )
-                    }.getOrDefault(false)
+                    }
+                    val didUploadDeviceProxy = skipDeviceProxyPush
 
                     val store = LocalProxyStore.getInstance(context)
-                    if (previewFileForServer != null) store.copyPreviewFile(previewFileForServer, master.sha256)
-                    if (candidate.isVideo) store.copyVideoProxy(proxy.file, master.sha256)
+                    if (previewFileForServer != null) store.copyPreviewFile(previewFileForServer, effectiveMasterHash)
+                    if (candidate.isVideo) store.copyVideoProxy(proxy.file, effectiveMasterHash)
 
                     val nowIso = DateTimeFormatter.ISO_INSTANT.format(Instant.now())
                     val photoIso = candidate.creationDateMs?.let {
@@ -588,7 +806,7 @@ object PhotoBackupPipeline {
 
                     com.photohub.compressor.sync.LocalProxySyncManager.getInstance(context).ingestConfirmedUpload(
                         photo = ServerPhoto(
-                            hash = master.sha256,
+                            hash = effectiveMasterHash,
                             originalName = master.filename,
                             size = master.sizeBytes,
                             photoDate = photoIso,
@@ -621,7 +839,7 @@ object PhotoBackupPipeline {
                     }
 
                     if (keepLocalProxy) {
-                        val existingPrefix = ProxyGenerator.proxyPrefixTag(master.sha256)
+                        val existingPrefix = ProxyGenerator.proxyPrefixTag(effectiveMasterHash)
                         onStageChange(PhotoCompressionState.ReplacingInPhotos)
                         if (commitGate != null && commitIndex != null) {
                             val canCommit = commitGate.waitForTurn(commitIndex)
@@ -631,22 +849,36 @@ object PhotoBackupPipeline {
                         }
                         try {
                             gallerySaveSemaphore.withPermit {
-                                val alreadyHasProxyInGallery = tracker.liveProxyAssetId(master.sha256) != null ||
+                                val alreadyHasProxyInGallery = tracker.liveProxyAssetId(effectiveMasterHash) != null ||
                                     mediaService.scanExistingProxyPrefixesInGallery()[existingPrefix] != null
                                 if (alreadyHasProxyInGallery) {
-                                    tracker.markMasterHandledForPhotos(master.sha256)
+                                    tracker.markMasterHandledForPhotos(effectiveMasterHash)
                                 } else {
                                     val newAssetId = mediaService.saveCompressedProxyToGallery(
                                         originalCandidate = candidate,
                                         proxyFile = proxy.file,
-                                        masterHash = master.sha256
+                                        masterHash = effectiveMasterHash,
+                                        beforePublishPending = { pendingUri ->
+                                            if (pendingUri != candidate.id) {
+                                                tracker.markAsProxy(
+                                                    assetId = pendingUri,
+                                                    proxySha256 = proxy.sha256,
+                                                    masterHash = effectiveMasterHash,
+                                                    originalName = master.filename,
+                                                    masterSizeBytes = master.sizeBytes,
+                                                    localProxySizeBytes = proxy.sizeBytes
+                                                )
+                                            }
+                                        }
                                     )
                                     if (newAssetId != candidate.id) {
                                         tracker.markAsProxy(
                                             assetId = newAssetId,
                                             proxySha256 = proxy.sha256,
-                                            masterHash = master.sha256,
-                                            originalName = master.filename
+                                            masterHash = effectiveMasterHash,
+                                            originalName = master.filename,
+                                            masterSizeBytes = master.sizeBytes,
+                                            localProxySizeBytes = proxy.sizeBytes
                                         )
                                     }
                                 }

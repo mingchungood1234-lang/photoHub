@@ -16,9 +16,16 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import com.photohub.compressor.network.ContentRangeInfo
 import com.photohub.compressor.network.DownloadRangePlanner
+import com.photohub.compressor.network.PhotoHubApiClient
+import java.util.concurrent.atomic.AtomicInteger
 import com.photohub.compressor.provider.PhotoHubDocumentIdParser
+import com.photohub.compressor.sync.CoexistingAssetTrackerIndex
+import com.photohub.compressor.sync.ScannerPolicy
 import com.photohub.compressor.sync.SpaceSavedCalculator
+import com.photohub.compressor.sync.TrackedAssetOrigin
+import com.photohub.compressor.sync.TrackedLocalAssetRow
 import com.photohub.compressor.sync.TrackedProxySizeEntry
+import com.photohub.compressor.sync.evaluateScannerSkip
 import com.photohub.compressor.viewmodel.BatchRestoreExecutor
 import com.photohub.compressor.viewmodel.BatchRestorePlanner
 import com.photohub.compressor.viewmodel.OrderedRestorePipelineBuffer
@@ -629,5 +636,171 @@ class PhotoHubUnitTest {
             excludedIds = setOf("content://media/external/images/media/1")
         ).map { it.assetId }
         assertEquals(listOf("content://media/external/images/media/2"), eligible)
+    }
+
+    @Test
+    fun `batch api check chunks more than 100 hashes into 50 to 100 hash batches with dedup`() {
+        val rawHashes = (0 until 235).map { i -> String.format("%064x", i) } +
+            listOf(String.format("%064X", 0), "   ", String.format("%064X", 5))
+        val chunks100 = PhotoHubApiClient.chunkHashesForBatchCheck(rawHashes, batchSize = 100)
+        assertEquals(3, chunks100.size)
+        assertEquals(listOf(100, 100, 35), chunks100.map { it.size })
+        assertEquals(235, chunks100.flatten().distinct().size)
+
+        val chunks50 = PhotoHubApiClient.chunkHashesForBatchCheck(rawHashes.take(120), batchSize = 50)
+        assertEquals(listOf(50, 50, 20), chunks50.map { it.size })
+    }
+
+    @Test
+    fun `upload lane coordinator enforces small photo vs large video semaphore concurrency limits`() = runBlocking {
+        val coordinator = PhotoBackupPipeline.UploadLaneCoordinator(
+            smallPhotoPermits = 4,
+            largeFilePermits = 2,
+            largeThresholdBytes = 50L * 1024L * 1024L
+        )
+
+        val activeSmall = AtomicInteger(0)
+        val peakSmall = AtomicInteger(0)
+        val smallJobs = (1..10).map {
+            launch {
+                coordinator.withOriginalLane(fileSizeBytes = 4L * 1024L * 1024L) {
+                    val cur = activeSmall.incrementAndGet()
+                    peakSmall.updateAndGet { maxOf(it, cur) }
+                    delay(20)
+                    activeSmall.decrementAndGet()
+                }
+            }
+        }
+        smallJobs.joinAll()
+        assertTrue("Small photo lane must stay <= 4 (peak=${peakSmall.get()})", peakSmall.get() <= 4)
+        assertTrue("Small photo lane should run concurrently (peak=${peakSmall.get()})", peakSmall.get() >= 2)
+
+        val activeLarge = AtomicInteger(0)
+        val peakLarge = AtomicInteger(0)
+        val largeJobs = (1..6).map {
+            launch {
+                coordinator.withOriginalLane(fileSizeBytes = 80L * 1024L * 1024L) {
+                    val cur = activeLarge.incrementAndGet()
+                    peakLarge.updateAndGet { maxOf(it, cur) }
+                    delay(20)
+                    activeLarge.decrementAndGet()
+                }
+            }
+        }
+        largeJobs.joinAll()
+        assertTrue("Large file lane must stay <= 2 (peak=${peakLarge.get()})", peakLarge.get() <= 2)
+    }
+
+    @Test
+    fun `503 home node offline and 507 staging buffer full pause with backoff without deleting local files`() {
+        val d503a0 = PhotoBackupPipeline.classifyUploadError(503, "HOME_NODE_OFFLINE", attempt = 0)
+        val d503a2 = PhotoBackupPipeline.classifyUploadError(503, "HOME_NODE_OFFLINE", attempt = 2)
+        assertEquals(PhotoBackupPipeline.UploadErrorAction.PAUSE_AND_BACKOFF, d503a0.action)
+        assertTrue(d503a0.keepLocalOriginalUntouched)
+        assertTrue(d503a2.backoffDelayMs > d503a0.backoffDelayMs)
+
+        val d507Buffer = PhotoBackupPipeline.classifyUploadError(507, "STAGING_BUFFER_FULL", attempt = 1)
+        assertEquals(PhotoBackupPipeline.UploadErrorAction.PAUSE_AND_BACKOFF, d507Buffer.action)
+        assertTrue(d507Buffer.keepLocalOriginalUntouched)
+        assertTrue(d507Buffer.backoffDelayMs >= 15_000L)
+
+        val d400 = PhotoBackupPipeline.classifyUploadError(400, null, attempt = 0)
+        assertEquals(PhotoBackupPipeline.UploadErrorAction.PERMANENT_FAILURE, d400.action)
+        assertTrue(d400.keepLocalOriginalUntouched)
+    }
+
+    @Test
+    fun `shared storage static link copy helper builds expected reusable URL`() {
+        val url = StoragePoolInvite.buildStaticShareUrl(
+            baseUrl = "https://page.mingchun.us.ci/",
+            token = "staticToken_abc-123"
+        )
+        assertEquals("https://page.mingchun.us.ci/join-storage?token=staticToken_abc-123", url)
+    }
+
+    @Test
+    fun `scanner policies skip restored originals on auto flows but allow manual compress when opted in`() {
+        // Auto-backup skips backedUpOriginal, restoredOriginal, and generatedProxy
+        assertTrue(evaluateScannerSkip(TrackedAssetOrigin.BACKED_UP_ORIGINAL, false, ScannerPolicy.AutoBackup))
+        assertTrue(evaluateScannerSkip(TrackedAssetOrigin.RESTORED_ORIGINAL, false, ScannerPolicy.AutoBackup))
+        assertTrue(evaluateScannerSkip(TrackedAssetOrigin.GENERATED_PROXY, false, ScannerPolicy.AutoBackup))
+        assertFalse(evaluateScannerSkip(null, false, ScannerPolicy.AutoBackup))
+
+        // Auto-compress skips restoredOriginal and generatedProxy (prevents silent downgrades)
+        assertTrue(evaluateScannerSkip(TrackedAssetOrigin.RESTORED_ORIGINAL, false, ScannerPolicy.AutoCompress))
+        assertTrue(evaluateScannerSkip(TrackedAssetOrigin.GENERATED_PROXY, false, ScannerPolicy.AutoCompress))
+        assertFalse(evaluateScannerSkip(null, false, ScannerPolicy.AutoCompress))
+
+        // Manual Compress / Proxy All: default OFF skips restoredOriginal; toggled ON allows restoredOriginal, still skips generatedProxy
+        assertTrue(evaluateScannerSkip(TrackedAssetOrigin.RESTORED_ORIGINAL, false, ScannerPolicy.ManualCompress(includeRestoredOriginals = false)))
+        assertFalse(evaluateScannerSkip(TrackedAssetOrigin.RESTORED_ORIGINAL, false, ScannerPolicy.ManualCompress(includeRestoredOriginals = true)))
+        assertTrue(evaluateScannerSkip(TrackedAssetOrigin.GENERATED_PROXY, false, ScannerPolicy.ManualCompress(includeRestoredOriginals = true)))
+        assertTrue(evaluateScannerSkip(TrackedAssetOrigin.RESTORED_ORIGINAL, true, ScannerPolicy.ManualCompress(includeRestoredOriginals = true)))
+    }
+
+    @Test
+    fun `coexisting asset tracker keys by mediaStoreId so restored original and new proxy share serverHash cleanly`() {
+        val index = CoexistingAssetTrackerIndex()
+        val hash = "a".repeat(64)
+
+        index.upsert(TrackedLocalAssetRow("content://media/external/images/media/101", hash, TrackedAssetOrigin.RESTORED_ORIGINAL))
+        index.upsert(TrackedLocalAssetRow("content://media/external/images/media/202", hash, TrackedAssetOrigin.GENERATED_PROXY))
+
+        val rows = index.rowsForServerHash(hash)
+        assertEquals(2, rows.size)
+        assertEquals(
+            TrackedAssetOrigin.RESTORED_ORIGINAL,
+            index.getByMediaStoreId("content://media/external/images/media/101")?.origin
+        )
+        assertEquals(
+            TrackedAssetOrigin.GENERATED_PROXY,
+            index.getByMediaStoreId("content://media/external/images/media/202")?.origin
+        )
+
+        // Removing the restored original after user confirmation preserves the new proxy row
+        index.remove("content://media/external/images/media/101")
+        val remaining = index.rowsForServerHash(hash)
+        assertEquals(1, remaining.size)
+        assertEquals(TrackedAssetOrigin.GENERATED_PROXY, remaining.first().origin)
+    }
+
+    @Test
+    fun `restored original pre-compress check reuses stored serverHash and blocks on offline or unsynced state`() {
+        val storedHash = "b".repeat(64)
+        val syncedCheck = CheckResponse(
+            success = true,
+            exists = true,
+            isMaster = true,
+            isProxy = false,
+            hasProxy = true,
+            proxySize = 150_000L,
+            isProtectedOriginal = true,
+            keepOriginalOnDevice = true,
+            canReplaceWithProxy = true,
+            masterHash = storedHash,
+            savedPath = "mingchun/2026/2026-12-31/PXL_MP.jpg",
+            storageState = "synced",
+            safeToDeleteLocal = true
+        )
+        val ready = PhotoBackupPipeline.verifyRestoredOriginalBeforeCompression(storedHash, syncedCheck)
+        assertTrue(ready is PhotoBackupPipeline.RestoredVerifyResult.Ready)
+        assertEquals(storedHash, (ready as PhotoBackupPipeline.RestoredVerifyResult.Ready).serverHash)
+        assertTrue(ready.skipDeviceProxyUpload)
+
+        // safeToDeleteLocal == false (staged on VPS SSD, not yet synced to Garage) must block safely
+        val stagedCheck = syncedCheck.copy(storageState = "staged", safeToDeleteLocal = false)
+        val blockedStaged = PhotoBackupPipeline.verifyRestoredOriginalBeforeCompression(storedHash, stagedCheck)
+        assertTrue(blockedStaged is PhotoBackupPipeline.RestoredVerifyResult.Blocked)
+
+        // Missing on server must block safely without staging deletion
+        val missingCheck = syncedCheck.copy(exists = false)
+        val blockedMissing = PhotoBackupPipeline.verifyRestoredOriginalBeforeCompression(storedHash, missingCheck)
+        assertTrue(blockedMissing is PhotoBackupPipeline.RestoredVerifyResult.Blocked)
+
+        // 503 HOME_NODE_OFFLINE produces clear user-facing error message
+        val offlineMsg = PhotoBackupPipeline.userFriendlyCompressionError(
+            com.photohub.compressor.network.ApiHttpException(503, "Node down", "HOME_NODE_OFFLINE")
+        )
+        assertTrue(offlineMsg.contains("Home Server offline", ignoreCase = true))
     }
 }

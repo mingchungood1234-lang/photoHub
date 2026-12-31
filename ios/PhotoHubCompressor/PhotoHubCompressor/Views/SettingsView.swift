@@ -18,7 +18,9 @@ struct SettingsView: View {
     @State private var connectionStatus: String?
     @State private var isTesting: Bool = false
     @State private var photosAuthText: String = PhotoLibraryService.currentReadWriteAuthLabel()
-    @State private var localProxyCacheBytes: Int64 = LocalProxyStore.shared.totalStorageBytes()
+    @State private var storageBreakdown: AppStorageBreakdown = .empty
+    @State private var isLoadingStorageBreakdown: Bool = false
+    @State private var isCleaningStorage: Bool = false
     @State private var showAdvancedCompression: Bool = false
     @State private var showClearCacheConfirm: Bool = false
     @State private var showDeleteAccountConfirm: Bool = false
@@ -67,7 +69,7 @@ struct SettingsView: View {
             }
             .onAppear {
                 photosAuthText = PhotoLibraryService.currentReadWriteAuthLabel()
-                localProxyCacheBytes = LocalProxyStore.shared.totalStorageBytes()
+                Task { await refreshStorageBreakdown() }
                 bgManager.refreshNotificationPermissionLabel()
                 if settings.isSignedIn {
                     Task { await refreshAccountAndStorage() }
@@ -93,7 +95,7 @@ struct SettingsView: View {
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: .localProxyStoreDidChange)) { _ in
-                localProxyCacheBytes = LocalProxyStore.shared.totalStorageBytes()
+                Task { await refreshStorageBreakdown() }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .navigationTitle("Settings")
@@ -475,37 +477,62 @@ struct SettingsView: View {
     // MARK: - 3. App Storage & About
 
     private var appStorageAndAboutSection: some View {
-        sectionCard(title: "App Storage & About", icon: "internaldrive.fill") {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("App Cache")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(PhotoHubPalette.ink)
-                    Text("Auto-managed temporary preview & video cache")
-                        .font(.caption2)
-                        .foregroundColor(PhotoHubPalette.muted)
-                }
-                Spacer()
-                Text(formatBytes(localProxyCacheBytes))
-                    .font(.subheadline.weight(.bold).monospacedDigit())
-                    .foregroundColor(PhotoHubPalette.orange)
+        sectionCard(title: "App Storage", icon: "internaldrive.fill") {
+            VStack(spacing: 8) {
+                storageBucketRow(
+                    title: "Temp / Orphaned Exports & Proxies",
+                    subtitle: "Ephemeral work files & orphaned staging",
+                    valueText: formatBytes(storageBreakdown.tempOrphanBytes),
+                    valueColor: storageBreakdown.tempOrphanBytes > 0 ? PhotoHubPalette.orange : PhotoHubPalette.muted
+                )
+
+                storageBucketRow(
+                    title: "Active Upload Staging",
+                    subtitle: storageBreakdown.activeStagingFileCount == 0
+                        ? "Protected queued or paused uploads (read-only)"
+                        : "\(storageBreakdown.activeStagingFileCount) protected file(s) waiting to finish (read-only)",
+                    valueText: formatBytes(storageBreakdown.activeStagingBytes),
+                    valueColor: PhotoHubPalette.ink
+                )
+
+                storageBucketRow(
+                    title: "Thumbnail / URLCache",
+                    subtitle: "Bounded gallery previews & media cache",
+                    valueText: formatBytes(storageBreakdown.thumbnailAndURLCacheBytes),
+                    valueColor: PhotoHubPalette.ink
+                )
+
+                storageBucketRow(
+                    title: "Tracker Database & Logs",
+                    subtitle: "Synced asset index & rotated logs (protected)",
+                    valueText: formatBytes(storageBreakdown.trackerAndLogsBytes),
+                    valueColor: PhotoHubPalette.muted
+                )
             }
 
+            let canClean = !isCleaningStorage && storageBreakdown.cleanableBytes > 0
             Button {
                 showClearCacheConfirm = true
             } label: {
-                Text("Clear Cache")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundColor(localProxyCacheBytes > 0 ? PhotoHubPalette.rose : PhotoHubPalette.muted)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 11)
-                    .background(
-                        PhotoHubPalette.rose.opacity(localProxyCacheBytes > 0 ? 0.11 : 0.05),
-                        in: Capsule()
-                    )
+                HStack(spacing: 8) {
+                    if isCleaningStorage {
+                        ProgressView()
+                            .scaleEffect(0.85)
+                            .tint(PhotoHubPalette.rose)
+                    }
+                    Text(isCleaningStorage ? "Cleaning Temp & Cache…" : "Clean Temp & Cache")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(canClean ? PhotoHubPalette.rose : PhotoHubPalette.muted)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 11)
+                .background(
+                    PhotoHubPalette.rose.opacity(canClean ? 0.11 : 0.05),
+                    in: Capsule()
+                )
             }
             .buttonStyle(.plain)
-            .disabled(localProxyCacheBytes == 0)
+            .disabled(!canClean)
 
             Divider()
 
@@ -535,16 +562,49 @@ struct SettingsView: View {
                 }
             }
         }
-        .alert("Clear App Cache?", isPresented: $showClearCacheConfirm) {
-            Button("Clear Cache", role: .destructive) {
-                LocalProxySyncManager.shared.cancel()
-                LocalProxyStore.shared.clearMediaCache()
-                localProxyCacheBytes = LocalProxyStore.shared.totalStorageBytes()
+        .alert("Clean Temp & Cache?", isPresented: $showClearCacheConfirm) {
+            Button("Clean Temp & Cache", role: .destructive) {
+                Task {
+                    isCleaningStorage = true
+                    LocalProxySyncManager.shared.cancel()
+                    let updated = await StorageCleanupService.shared.cleanTempAndCache()
+                    storageBreakdown = updated
+                    isCleaningStorage = false
+                }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Removes regenerable cloud thumbnails and cached video proxies from PhotoHub. Your Apple Photos library and login session are never affected.")
+            Text("Removes orphaned temporary exports, stale proxies, and regenerable thumbnail/media caches. Active upload staging, your asset tracker database, Apple Photos library, and login session are never touched.")
         }
+    }
+
+    private func storageBucketRow(
+        title: String,
+        subtitle: String,
+        valueText: String,
+        valueColor: Color
+    ) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(PhotoHubPalette.ink)
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundColor(PhotoHubPalette.muted)
+            }
+            Spacer(minLength: 8)
+            Text(isLoadingStorageBreakdown && storageBreakdown == .empty ? "…" : valueText)
+                .font(.subheadline.weight(.bold).monospacedDigit())
+                .foregroundColor(valueColor)
+        }
+    }
+
+    private func refreshStorageBreakdown() async {
+        isLoadingStorageBreakdown = true
+        let breakdown = await StorageCleanupService.shared.calculateStorageBreakdown()
+        storageBreakdown = breakdown
+        isLoadingStorageBreakdown = false
     }
 
     @ViewBuilder

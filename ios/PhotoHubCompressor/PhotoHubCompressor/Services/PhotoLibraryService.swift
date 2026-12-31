@@ -755,8 +755,10 @@ final class PhotoLibraryService {
         maxResults: Int? = nil,
         maxInspect: Int? = nil,
         oldestFirst: Bool = false,
-        skipBackedUpOriginals: Bool = false
+        skipBackedUpOriginals: Bool = false,
+        policy: ScannerPolicy? = nil
     ) -> [PhotoCandidate] {
+        let effectivePolicy = policy ?? (skipBackedUpOriginals ? .autoBackup : .autoCompress)
         let fetchOptions = PHFetchOptions()
         fetchOptions.predicate = NSPredicate(
             format: "mediaType == %d OR mediaType == %d",
@@ -806,10 +808,16 @@ final class PhotoLibraryService {
                 let shortId = String(localId.prefix(prefixLen))
                 let prefixLabel = asset.mediaType == .video ? "Video" : "Photo"
 
-                // 1. In-flight restore, tracked proxy, restored original, or (in Backup Only mode) already-backed-up original
-                if tracker.shouldSkipAutoBackup(assetId: localId, skipBackedUpOriginals: skipBackedUpOriginals) {
+                // 1. Apply explicit scanner policy (autoBackup / autoCompress / manualCompress)
+                if tracker.shouldSkipAsset(
+                    assetId: localId,
+                    policy: effectivePolicy,
+                    skipBackedUpOriginals: skipBackedUpOriginals
+                ) {
                     return
                 }
+                let isRestoredOrig = tracker.isRestoredOriginal(assetId: localId)
+                let restoredHash = isRestoredOrig ? tracker.restoredMasterHash(forAssetId: localId) : nil
 
                 inspectedNonTracked += 1
 
@@ -857,7 +865,10 @@ final class PhotoLibraryService {
                         creationDate: asset.creationDate,
                         estimatedBytes: Self.estimateBytes(for: asset),
                         state: .pending,
-                        isSelected: false
+                        isSelected: false,
+                        masterHash: restoredHash,
+                        isBackedUpOnServer: isRestoredOrig,
+                        isRestoredOriginal: isRestoredOrig
                     )
                 )
             }
@@ -933,8 +944,10 @@ final class PhotoLibraryService {
 
         let ext = (resource.originalFilename as NSString).pathExtension
         let safeExt = ext.isEmpty ? (asset.mediaType == .video ? "mov" : "heic") : ext
-        let tempURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("master_\(UUID().uuidString).\(safeExt)")
+        let tempURL = StorageCleanupService.makeScopedTempFileURL(
+            prefix: "master",
+            ext: safeExt
+        )
 
         let options = PHAssetResourceRequestOptions()
         options.isNetworkAccessAllowed = true
@@ -979,11 +992,23 @@ final class PhotoLibraryService {
     }
 
     func exportOriginalMasterAsync(for asset: PHAsset) async throws -> ExportedMaster {
-        try await withCheckedThrowingContinuation { continuation in
-            exportOriginalMaster(for: asset) { result in
-                continuation.resume(with: result)
+        let delaysNs: [UInt64] = [400_000_000, 1_000_000_000]
+        var lastError: Error?
+        for attempt in 0...delaysNs.count {
+            do {
+                return try await withCheckedThrowingContinuation { continuation in
+                    exportOriginalMaster(for: asset) { result in
+                        continuation.resume(with: result)
+                    }
+                }
+            } catch {
+                lastError = error
+                if attempt < delaysNs.count {
+                    try? await Task.sleep(nanoseconds: delaysNs[attempt])
+                }
             }
         }
+        throw lastError ?? PhotoLibraryError.noOriginalResourceFound
     }
 
     /// Reads Apple's Live Photo `ContentIdentifier` from MakerApple key `"17"` on an image URL.
@@ -1057,8 +1082,10 @@ final class PhotoLibraryService {
 
         let ext = (pairedRes.originalFilename as NSString).pathExtension
         let safeExt = ext.isEmpty ? "mov" : ext
-        let tempURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("live_paired_\(UUID().uuidString).\(safeExt)")
+        let tempURL = StorageCleanupService.makeScopedTempFileURL(
+            prefix: "live_paired",
+            ext: safeExt
+        )
 
         let options = PHAssetResourceRequestOptions()
         options.isNetworkAccessAllowed = true
@@ -1167,12 +1194,15 @@ final class PhotoLibraryService {
         originalAsset: PHAsset,
         mediaType: PHAssetMediaType,
         proxyFileURL: URL,
+        beforeReleaseSuppression: ((String) -> Void)? = nil,
         completion: @escaping (Result<String, Error>) -> Void
     ) {
         let originalId = originalAsset.localIdentifier
         let originalDate = originalAsset.creationDate
         let originalLocation = originalAsset.location
         let originalFavorite = originalAsset.isFavorite
+        let tracker = LocalProxyTracker.shared
+        tracker.beginInFlightRestore()
 
         var createdLocalIdentifier: String?
         var createRequestWasNil = false
@@ -1193,24 +1223,32 @@ final class PhotoLibraryService {
                 createRequest.creationDate = originalDate
                 createRequest.location = originalLocation
                 createRequest.isFavorite = originalFavorite
-                createdLocalIdentifier = createRequest.placeholderForCreatedAsset?.localIdentifier
+                if let placeholderId = createRequest.placeholderForCreatedAsset?.localIdentifier {
+                    createdLocalIdentifier = placeholderId
+                    tracker.trackInFlightRestoredLocalId(placeholderId)
+                }
             } else {
                 createRequestWasNil = true
             }
         }, completionHandler: { saveSuccess, saveError in
+            let validId = createdLocalIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if saveSuccess, !createRequestWasNil, !validId.isEmpty, validId != originalId {
+                beforeReleaseSuppression?(validId)
+            }
+            tracker.endInFlightRestore(localIdentifier: validId.isEmpty ? nil : validId)
+
             DispatchQueue.main.async {
-                let validId = createdLocalIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 if saveSuccess, !createRequestWasNil, !validId.isEmpty, validId != originalId {
                     completion(.success(validId))
                 } else {
                     let nsErr = saveError as NSError?
                     let detail: String
                     if let nsErr {
-                        detail = "Could not save proxy: \(nsErr.localizedDescription) [\(nsErr.domain):\(nsErr.code)]"
+                        detail = "Permission required or Photos rejected proxy save: \(nsErr.localizedDescription) [\(nsErr.domain):\(nsErr.code)]"
                     } else if createRequestWasNil {
-                        detail = "Could not create PHAssetChangeRequest for compressed proxy file (\(proxyFileURL.lastPathComponent))."
+                        detail = "Format unsupported — could not create Photos proxy for \(proxyFileURL.lastPathComponent)."
                     } else {
-                        detail = "Could not obtain created localIdentifier for compressed proxy in Photos."
+                        detail = "Waiting for iCloud/Photos — could not obtain localIdentifier for saved proxy."
                     }
                     completion(.failure(PhotoLibraryError.proxyReplacementFailed(detail)))
                 }
@@ -1222,7 +1260,8 @@ final class PhotoLibraryService {
         originalAsset: PHAsset,
         mediaType: PHAssetMediaType,
         proxyFileURL: URL,
-        masterHash: String? = nil
+        masterHash: String? = nil,
+        beforeReleaseSuppression: ((String) -> Void)? = nil
     ) async throws -> String {
         await Self.galleryWriteSemaphore.acquire()
         do {
@@ -1239,7 +1278,8 @@ final class PhotoLibraryService {
                 saveCompressedProxyToPhotos(
                     originalAsset: originalAsset,
                     mediaType: mediaType,
-                    proxyFileURL: proxyFileURL
+                    proxyFileURL: proxyFileURL,
+                    beforeReleaseSuppression: beforeReleaseSuppression
                 ) { result in
                     continuation.resume(with: result)
                 }
@@ -2293,7 +2333,7 @@ private struct SendableClientBox: @unchecked Sendable {
 final class OriginalDownloadCache: @unchecked Sendable {
     static let shared = OriginalDownloadCache()
 
-    private static let maxCacheBytes: Int64 = 400 * 1024 * 1024
+    private static let maxCacheBytes: Int64 = 100 * 1024 * 1024
     private static let cacheFolderName = "photohub_originals_cache"
 
     private final class InFlightEntry: @unchecked Sendable {
@@ -2388,6 +2428,44 @@ final class OriginalDownloadCache: @unchecked Sendable {
         }
     }
 
+    func totalCacheBytes() -> Int64 {
+        let fm = FileManager.default
+        let root = cacheRootDirectory
+        guard fm.fileExists(atPath: root.path),
+              let enumerator = fm.enumerator(
+                  at: root,
+                  includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+                  options: []
+              ) else {
+            return 0
+        }
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            if let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+               vals.isRegularFile == true,
+               let sz = vals.fileSize {
+                total += Int64(sz)
+            }
+        }
+        return total
+    }
+
+    func clearAll() {
+        var tasksToCancel: [Task<URL, Error>] = []
+        lock.lock()
+        for entry in inFlight.values {
+            tasksToCancel.append(entry.task)
+        }
+        inFlight.removeAll()
+        entryCallbacks.removeAll()
+        lock.unlock()
+
+        for t in tasksToCancel {
+            t.cancel()
+        }
+        try? FileManager.default.removeItem(at: cacheRootDirectory)
+    }
+
     func getOrFetchOriginal(
         hash: String,
         preferredFilename: String? = nil,
@@ -2449,11 +2527,7 @@ final class OriginalDownloadCache: @unchecked Sendable {
         )
 
         let fm = FileManager.default
-        let shareDir = fm.temporaryDirectory.appendingPathComponent(
-            "photohub_share_\(UUID().uuidString)",
-            isDirectory: true
-        )
-        try fm.createDirectory(at: shareDir, withIntermediateDirectories: true)
+        let shareDir = StorageCleanupService.makeScopedTempDirectory(prefix: "photohub_share")
         let targetURL = shareDir.appendingPathComponent(cachedURL.lastPathComponent)
         if fm.fileExists(atPath: targetURL.path) {
             try? fm.removeItem(at: targetURL)

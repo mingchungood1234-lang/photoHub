@@ -27,6 +27,7 @@ targets:
         BGTaskSchedulerPermittedIdentifiers:
           - com.photohub.compressor.nightlyBackup
           - com.photohub.compressor.autoUploadRefresh
+          - com.photohub.compressor.continuedUpload
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
           UISceneConfigurations: {}

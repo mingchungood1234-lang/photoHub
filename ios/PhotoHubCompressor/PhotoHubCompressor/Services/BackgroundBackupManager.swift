@@ -65,6 +65,7 @@ final class BackgroundBackupManager: NSObject, ObservableObject, UNUserNotificat
     static let shared = BackgroundBackupManager()
     static let taskIdentifier = "com.photohub.compressor.nightlyBackup"
     static let refreshTaskIdentifier = "com.photohub.compressor.autoUploadRefresh"
+    static let continuedUploadTaskIdentifier = "com.photohub.compressor.continuedUpload"
     static let morningNotificationIdentifier = "com.photohub.compressor.morningFreeUp"
     static let deleteReadyNotificationIdentifier = "com.photohub.compressor.uploadFinishedDeleteOriginals"
     static let backupCompletedNotificationIdentifier = "com.photohub.compressor.uploadFinishedBackupOnly"
@@ -217,6 +218,88 @@ final class BackgroundBackupManager: NSObject, ObservableObject, UNUserNotificat
                 self?.handleBackgroundRefreshTask(refreshTask)
             }
         }
+
+        registerContinuedProcessingTaskIfSupported()
+    }
+
+    #if compiler(>=6.2)
+    private var activeContinuedTaskRef: AnyObject?
+    #endif
+    private var activeContinuedProgress: Progress?
+
+    private func registerContinuedProcessingTaskIfSupported() {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            _ = BGTaskScheduler.shared.register(
+                forTaskWithIdentifier: Self.continuedUploadTaskIdentifier,
+                using: nil
+            ) { [weak self] task in
+                guard let continuedTask = task as? BGContinuedProcessingTask else {
+                    task.setTaskCompleted(success: false)
+                    return
+                }
+                Task { @MainActor [weak self] in
+                    guard let self else {
+                        continuedTask.setTaskCompleted(success: false)
+                        return
+                    }
+                    self.activeContinuedTaskRef = continuedTask
+                    self.activeContinuedProgress = continuedTask.progress
+                    continuedTask.expirationHandler = { [weak self] in
+                        Task { @MainActor in
+                            self?.activeContinuedTaskRef = nil
+                            self?.activeContinuedProgress = nil
+                        }
+                        continuedTask.setTaskCompleted(success: false)
+                    }
+                }
+            }
+        }
+        #endif
+    }
+
+    /// On iOS 26+, submits a `BGContinuedProcessingTaskRequest` (`.queue`) so user-initiated upload batches
+    /// continue smoothly with live OS progress if the user locks their phone or switches apps.
+    /// Older iOS versions rely on file-backed background `URLSession` + `BGProcessingTask`.
+    func beginUserInitiatedContinuedUpload(totalCount: Int, title: String = "Backing up to photoHub") {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            let req = BGContinuedProcessingTaskRequest(
+                identifier: Self.continuedUploadTaskIdentifier,
+                title: title,
+                subtitle: "Uploading \(totalCount) item\(totalCount == 1 ? "" : "s")"
+            )
+            req.strategy = .queue
+            try? BGTaskScheduler.shared.submit(req)
+            if let prog = activeContinuedProgress {
+                prog.totalUnitCount = Int64(max(1, totalCount))
+                prog.completedUnitCount = 0
+            }
+        }
+        #endif
+    }
+
+    func updateUserInitiatedContinuedUploadProgress(completed: Int, total: Int) {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            if let prog = activeContinuedProgress {
+                prog.totalUnitCount = Int64(max(1, total))
+                prog.completedUnitCount = Int64(max(0, min(completed, total)))
+            }
+        }
+        #endif
+    }
+
+    func finishUserInitiatedContinuedUpload(success: Bool) {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            if let task = activeContinuedTaskRef as? BGContinuedProcessingTask {
+                task.setTaskCompleted(success: success)
+            }
+            activeContinuedTaskRef = nil
+            activeContinuedProgress = nil
+        }
+        #endif
     }
 
     func ensurePhotoObserverIfAuthorized() {

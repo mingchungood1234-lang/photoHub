@@ -110,7 +110,7 @@ class ShareStore {
     ownerName = null,
     title = '',
     hashes = [],
-    expiresInHours = DEFAULT_EXPIRY_HOURS,
+    expiresInHours = null,
     passcode = '',
     allowDownload = true,
     maxViews = null,
@@ -139,11 +139,19 @@ class ShareStore {
       throw err;
     }
 
-    const hoursRaw = Number(expiresInHours);
+    const rawExp = expiresInHours;
+    const isNeverExpire =
+      rawExp === null ||
+      rawExp === undefined ||
+      rawExp === '' ||
+      rawExp === 0 ||
+      String(rawExp).trim().toLowerCase() === 'never' ||
+      String(rawExp).trim() === '0';
+    const hoursRaw = Number(rawExp);
     const safeHours =
-      Number.isFinite(hoursRaw) && hoursRaw > 0
+      !isNeverExpire && Number.isFinite(hoursRaw) && hoursRaw > 0
         ? Math.min(MAX_EXPIRY_HOURS, Math.max(1, Math.round(hoursRaw)))
-        : DEFAULT_EXPIRY_HOURS;
+        : null;
 
     const maxViewsNum = Number(maxViews);
     const safeMaxViews =
@@ -172,12 +180,13 @@ class ShareStore {
       title: String(title || '').trim().slice(0, 120) || (cleanHashes.length === 1 ? 'Shared Photo' : `${cleanHashes.length} Shared Photos`),
       hashes: cleanHashes,
       allowDownload: allowDownload !== false,
+      isReusable: true,
       maxViews: safeMaxViews,
       viewCount: 0,
       lastViewedAt: null,
       albumId: albumId ? String(albumId).trim() : null,
       createdAt: new Date(now).toISOString(),
-      expiresAt: new Date(now + safeHours * 3600 * 1000).toISOString(),
+      expiresAt: safeHours !== null ? new Date(now + safeHours * 3600 * 1000).toISOString() : null,
       expiresInHours: safeHours,
       passcodeSalt,
       passcodeHash,
@@ -228,11 +237,16 @@ class ShareStore {
       rec.allowDownload = Boolean(allowDownload);
     }
     if (expiresInHours !== undefined) {
-      const h = Number(expiresInHours);
-      if (Number.isFinite(h) && h > 0) {
-        const safeH = Math.min(MAX_EXPIRY_HOURS, Math.max(1, Math.round(h)));
-        rec.expiresInHours = safeH;
-        rec.expiresAt = new Date(Date.now() + safeH * 3600 * 1000).toISOString();
+      if (expiresInHours === null || expiresInHours === 0 || String(expiresInHours).trim() === '0' || String(expiresInHours).trim().toLowerCase() === 'never') {
+        rec.expiresInHours = null;
+        rec.expiresAt = null;
+      } else {
+        const h = Number(expiresInHours);
+        if (Number.isFinite(h) && h > 0) {
+          const safeH = Math.min(MAX_EXPIRY_HOURS, Math.max(1, Math.round(h)));
+          rec.expiresInHours = safeH;
+          rec.expiresAt = new Date(Date.now() + safeH * 3600 * 1000).toISOString();
+        }
       }
     }
     if (maxViews !== undefined) {
@@ -299,6 +313,25 @@ class ShareStore {
     return out;
   }
 
+  async rotateShare(token, folderName) {
+    const oldToken = String(token || '').trim();
+    const rec = this.shares.get(oldToken);
+    if (!rec) return null;
+    if ((rec.folderName || null) !== (folderName || null)) {
+      return null;
+    }
+    const rawToken = crypto.randomBytes(18).toString('base64url');
+    const sepIdx = oldToken.indexOf('~');
+    const nodePrefix = sepIdx > 0 ? oldToken.slice(0, sepIdx) : null;
+    const newToken = nodePrefix ? `${nodePrefix}~${rawToken}` : rawToken;
+    this.shares.delete(oldToken);
+    rec.token = newToken;
+    rec.rotatedAt = new Date().toISOString();
+    this.shares.set(newToken, rec);
+    await this._persist();
+    return this.formatPublicMeta(rec);
+  }
+
   async revokeShare(token, folderName) {
     const rec = this.shares.get(String(token || '').trim());
     if (!rec) return false;
@@ -326,13 +359,14 @@ class ShareStore {
       hashes: rec.hashes,
       hasPasscode: Boolean(rec.passcodeHash),
       allowDownload: rec.allowDownload !== false,
+      isReusable: rec.isReusable !== false,
       maxViews: rec.maxViews || null,
       viewCount: Number(rec.viewCount) || 0,
       lastViewedAt: rec.lastViewedAt || null,
       albumId: rec.albumId || null,
       createdAt: rec.createdAt,
-      expiresAt: rec.expiresAt,
-      expiresInHours: rec.expiresInHours,
+      expiresAt: rec.expiresAt ?? null,
+      expiresInHours: rec.expiresInHours ?? null,
       ownerName: rec.ownerName || null,
     };
   }

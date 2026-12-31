@@ -1486,7 +1486,7 @@ struct ServerGalleryView: View {
                         preferredFilename: photo.originalName
                     )
                     defer {
-                        try? FileManager.default.removeItem(at: tempURL)
+                        cleanupTempShareURL(tempURL)
                     }
                     let savedAssetId = try await PhotoLibraryService.saveRestoredOriginalToPhotosAsync(
                         photo: photo,
@@ -4020,7 +4020,7 @@ private struct ServerPhotoDetailView: View {
                 var tempDownloadURL: URL?
                 defer {
                     if let tempDownloadURL {
-                        try? FileManager.default.removeItem(at: tempDownloadURL)
+                        cleanupTempShareURL(tempDownloadURL)
                     }
                 }
 

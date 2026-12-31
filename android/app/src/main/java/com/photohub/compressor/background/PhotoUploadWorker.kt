@@ -1,8 +1,16 @@
 package com.photohub.compressor.background
 
+import android.app.ForegroundServiceStartNotAllowedException
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
+import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
+import com.photohub.compressor.MainActivity
 import com.photohub.compressor.data.AppSettings
 import com.photohub.compressor.data.CandidateSortMode
 import com.photohub.compressor.data.StagedCleanupItem
@@ -23,6 +31,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import java.util.Collections
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -31,6 +40,72 @@ class PhotoUploadWorker(
     appContext: Context,
     params: WorkerParameters
 ) : CoroutineWorker(appContext, params) {
+
+    private fun buildProgressForegroundInfo(
+        completed: Int,
+        total: Int,
+        mbPerSec: Double = 0.0
+    ): ForegroundInfo {
+        val openIntent = Intent(applicationContext, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            applicationContext,
+            FOREGROUND_NOTIFICATION_ID,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val speedSuffix = if (mbPerSec >= 0.05) {
+            String.format(Locale.US, " • %.1f MB/s", mbPerSec)
+        } else {
+            ""
+        }
+        val text = if (total > 0) {
+            "Uploading $completed / $total$speedSuffix"
+        } else {
+            "Preparing backup…"
+        }
+        val notification = NotificationCompat.Builder(
+            applicationContext,
+            BackgroundBackupManager.CHANNEL_UPLOAD_PROGRESS
+        )
+            .setSmallIcon(android.R.drawable.stat_sys_upload)
+            .setContentTitle("photoHub Backup")
+            .setContentText(text)
+            .setProgress(total.coerceAtLeast(1), completed.coerceIn(0, total.coerceAtLeast(1)), total <= 0)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(pendingIntent)
+            .build()
+
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ForegroundInfo(
+                FOREGROUND_NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            )
+        } else {
+            ForegroundInfo(FOREGROUND_NOTIFICATION_ID, notification)
+        }
+    }
+
+    override suspend fun getForegroundInfo(): ForegroundInfo =
+        buildProgressForegroundInfo(completed = 0, total = 0)
+
+    private suspend fun setForegroundSafe(info: ForegroundInfo) {
+        try {
+            setForeground(info)
+        } catch (err: Exception) {
+            // Android 15+ cumulative 6h/24h `dataSync` FGS quota or background FGS start restriction:
+            // fall back cleanly to non-foreground execution without crashing the worker.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && err is ForegroundServiceStartNotAllowedException) {
+                return
+            }
+            if (err is IllegalStateException || err is SecurityException) {
+                return
+            }
+        }
+    }
 
     override suspend fun doWork(): Result {
         val context = applicationContext
@@ -89,12 +164,20 @@ class PhotoUploadWorker(
         val hasMoreBatches = allEligible.size > maxItems
         val prioritized = allEligible.take(maxItems)
 
-        // Batch pre-check queued items against POST /api/upload/check-hashes (chunks of 100) before uploading
-        val knownExistingHashes = PhotoBackupPipeline.precheckExistingHashes(
+        if (prioritized.isNotEmpty()) {
+            setForegroundSafe(buildProgressForegroundInfo(completed = 0, total = prioritized.size))
+        }
+
+        // Batch pre-check queued items against POST /api/check in chunks of 100 before uploading
+        val knownCheckResponses = PhotoBackupPipeline.precheckBatchResponses(
             context = context,
             candidates = prioritized,
             apiClient = apiClient
         )
+        val knownExistingHashes = knownCheckResponses.entries
+            .filter { (_, resp) -> resp.exists && resp.safeToDeleteLocal }
+            .map { it.key }
+            .toSet()
 
         val uploadSem = Semaphore(PhotoBackupPipeline.MAX_PHOTO_CONCURRENCY)
         val largeUploadSem = Semaphore(PhotoBackupPipeline.recommendedLargeVideoPermits(prioritized))
@@ -109,14 +192,18 @@ class PhotoUploadWorker(
         val backedUpOnlyCount = AtomicInteger(0)
         val silentDeletedCount = AtomicInteger(0)
         val silentDeletedBytes = AtomicLong(0L)
+        val completedCount = AtomicInteger(0)
+        val uploadedBytesTotal = AtomicLong(0L)
+        val batchStartMs = System.currentTimeMillis()
         val quotaHit = AtomicBoolean(false)
+        val transientStoragePause = AtomicBoolean(false)
 
         try {
             coroutineScope {
                 val jobs = prioritized.mapIndexed { workIndex, candidate ->
                     launch(Dispatchers.IO) {
                         uploadSem.withPermit {
-                            if (isStopped || !isActive || quotaHit.get() || bgManager.isPausedForRestore()) {
+                            if (isStopped || !isActive || quotaHit.get() || transientStoragePause.get() || bgManager.isPausedForRestore()) {
                                 commitGate?.cancelAll()
                                 return@withPermit
                             }
@@ -142,11 +229,13 @@ class PhotoUploadWorker(
                                     gallerySaveSemaphore = gallerySem,
                                     largeUploadSemaphore = largeUploadSem,
                                     knownExistingHashes = knownExistingHashes,
+                                    knownCheckResponses = knownCheckResponses,
                                     commitGate = commitGate,
                                     commitIndex = workIndex,
                                     onStageChange = {}
                                 )
                                 if (res is BackupPipelineResult.BackedUp) {
+                                    uploadedBytesTotal.addAndGet(res.outcome.masterBytes.coerceAtLeast(0L))
                                     if (backupOnly) {
                                         backedUpOnlyCount.incrementAndGet()
                                     } else {
@@ -173,8 +262,27 @@ class PhotoUploadWorker(
                                         }
                                     }
                                 }
+                                val done = completedCount.incrementAndGet()
+                                val elapsedSec = ((System.currentTimeMillis() - batchStartMs).coerceAtLeast(250L)) / 1000.0
+                                val mbPerSec = (uploadedBytesTotal.get().toDouble() / (1024.0 * 1024.0)) / elapsedSec
+                                setForegroundSafe(
+                                    buildProgressForegroundInfo(
+                                        completed = done,
+                                        total = prioritized.size,
+                                        mbPerSec = mbPerSec
+                                    )
+                                )
                             } catch (err: ApiHttpException) {
-                                if (err.statusCode == 507) {
+                                val disposition = PhotoBackupPipeline.classifyUploadError(
+                                    statusCode = err.statusCode,
+                                    errorCode = err.errorCode
+                                )
+                                if (disposition.action == PhotoBackupPipeline.UploadErrorAction.PAUSE_AND_BACKOFF) {
+                                    // 503 HOME_NODE_OFFLINE or 507 STAGING_BUFFER_FULL: pause & retry with backoff,
+                                    // leaving local originals untouched.
+                                    transientStoragePause.set(true)
+                                    commitGate?.cancelAll()
+                                } else if (err.statusCode == 507) {
                                     quotaHit.set(true)
                                     commitGate?.cancelAll()
                                 }
@@ -190,6 +298,11 @@ class PhotoUploadWorker(
                 jobs.joinAll()
             }
             commitGate?.cancelAll()
+
+            if (transientStoragePause.get()) {
+                bgManager.updateSummary("Storage temporarily busy/offline — retrying automatically")
+                return Result.retry()
+            }
 
             if (!isStopped) {
                 LocalProxySyncManager.getInstance(context).syncFromServerOnLaunch()
@@ -250,5 +363,6 @@ class PhotoUploadWorker(
 
     companion object {
         const val KEY_IS_OVERNIGHT = "is_overnight"
+        private const val FOREGROUND_NOTIFICATION_ID = 4105
     }
 }

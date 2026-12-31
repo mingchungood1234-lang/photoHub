@@ -24,8 +24,11 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
@@ -82,10 +85,13 @@ fun SharedStorageSheet(
     onJoinedUpgrade: (oldQuotaBytes: Long, newQuotaBytes: Long, usedBytes: Long, ownerName: String) -> Unit
 ) {
     val context = LocalContext.current
+    val clipboardManager = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     val apiClient = remember { PhotoHubApiClient(context, settings) }
 
     var pool by remember { mutableStateOf<StoragePoolInfo?>(null) }
+    var staticShareUrl by remember { mutableStateOf<String?>(null) }
+    var showResetLinkConfirm by remember { mutableStateOf(false) }
     var isLoading by remember { mutableStateOf(true) }
     var isBusy by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -111,7 +117,18 @@ fun SharedStorageSheet(
             isLoading = true
             errorMessage = null
             try {
-                pool = apiClient.getStoragePool()
+                val loaded = apiClient.getStoragePool()
+                pool = loaded
+                if (!loaded.isMember) {
+                    val existingUrl = loaded.resolvedStaticShareUrl
+                    if (existingUrl != null) {
+                        staticShareUrl = existingUrl
+                    } else {
+                        runCatching { apiClient.getOrCreateStoragePoolInvite() }.getOrNull()?.let { inv ->
+                            staticShareUrl = inv.shareUrl
+                        }
+                    }
+                }
             } catch (err: Exception) {
                 // Fallback to live /api/whoami quota if no pool exists yet
                 val me = runCatching { apiClient.whoami() }.getOrNull()
@@ -317,33 +334,155 @@ fun SharedStorageSheet(
                         }
 
                         if (!activePool.isMember) {
-                            // OWNER VIEW
-                            GradientPrimaryButton(
-                                text = "Invite Friend",
-                                icon = Icons.Rounded.PersonAdd,
-                                enabled = !isBusy,
-                                onClick = {
-                                    selectedCapPresetGb = null
-                                    customCapGbInput = ""
-                                    showInviteCapDialog = true
-                                },
+                            // OWNER VIEW: persistent static invite link with 1-tap Copy Link + secondary Reset Link
+                            val resolvedUrl = staticShareUrl ?: activePool.resolvedStaticShareUrl
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = PhotoHubOrange.copy(alpha = 0.08f),
+                                border = BorderStroke(1.dp, PhotoHubOrange.copy(alpha = 0.28f)),
                                 modifier = Modifier.fillMaxWidth()
-                            )
-
-                            OutlinedButton(
-                                onClick = {
-                                    manualInviteInput = ""
-                                    showManualJoinDialog = true
-                                },
-                                enabled = !isBusy,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 46.dp),
-                                shape = CircleShape
                             ) {
-                                Icon(Icons.Rounded.Link, null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("Have an invite link? Join Pool", fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Column(
+                                    modifier = Modifier.padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "Static Pool Invite Link",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.ExtraBold
+                                            )
+                                            Text(
+                                                text = "Reusable — stays valid until you reset it",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        TextButton(
+                                            onClick = { showResetLinkConfirm = true },
+                                            enabled = !isBusy
+                                        ) {
+                                            Text("Reset Link", color = PhotoHubRed, fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
+
+                                    if (resolvedUrl != null) {
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = MaterialTheme.colorScheme.surface,
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Text(
+                                                text = resolvedUrl,
+                                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                            )
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            GradientPrimaryButton(
+                                                text = "Copy Link",
+                                                icon = Icons.Rounded.ContentCopy,
+                                                enabled = !isBusy,
+                                                onClick = {
+                                                    clipboardManager.setText(AnnotatedString(resolvedUrl))
+                                                    infoMessage = "Link copied"
+                                                },
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            OutlinedButton(
+                                                onClick = {
+                                                    val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                                        type = "text/plain"
+                                                        putExtra(Intent.EXTRA_SUBJECT, "Join my photoHub Shared Storage")
+                                                        putExtra(
+                                                            Intent.EXTRA_TEXT,
+                                                            "Join my photoHub shared storage pool (your photos stay 100% private):\n$resolvedUrl"
+                                                        )
+                                                    }
+                                                    context.startActivity(Intent.createChooser(sendIntent, "Share Storage Invite"))
+                                                },
+                                                enabled = !isBusy,
+                                                modifier = Modifier.heightIn(min = 48.dp),
+                                                shape = CircleShape
+                                            ) {
+                                                Icon(Icons.Rounded.Share, contentDescription = "Share Link", modifier = Modifier.size(18.dp))
+                                            }
+                                        }
+                                    } else {
+                                        OutlinedButton(
+                                            onClick = {
+                                                isBusy = true
+                                                errorMessage = null
+                                                scope.launch {
+                                                    try {
+                                                        val inv = apiClient.getOrCreateStoragePoolInvite()
+                                                        staticShareUrl = inv.shareUrl
+                                                    } catch (err: Exception) {
+                                                        errorMessage = err.localizedMessage ?: "Could not load invite link."
+                                                    } finally {
+                                                        isBusy = false
+                                                    }
+                                                }
+                                            },
+                                            enabled = !isBusy,
+                                            modifier = Modifier.fillMaxWidth(),
+                                            shape = CircleShape
+                                        ) {
+                                            Icon(Icons.Rounded.Link, null, modifier = Modifier.size(18.dp))
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Text("Load Static Invite Link", fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        selectedCapPresetGb = null
+                                        customCapGbInput = ""
+                                        showInviteCapDialog = true
+                                    },
+                                    enabled = !isBusy,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 46.dp),
+                                    shape = CircleShape
+                                ) {
+                                    Icon(Icons.Rounded.Tune, null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Custom Cap", fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+
+                                OutlinedButton(
+                                    onClick = {
+                                        manualInviteInput = ""
+                                        showManualJoinDialog = true
+                                    },
+                                    enabled = !isBusy,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 46.dp),
+                                    shape = CircleShape
+                                ) {
+                                    Icon(Icons.Rounded.Link, null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Join Pool", fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
                             }
 
                             Text(
@@ -561,18 +700,16 @@ fun SharedStorageSheet(
                         scope.launch {
                             try {
                                 val invite = apiClient.createStoragePoolInvite(personalCapBytes = candidateCapBytes)
-                                val shareUrl = "https://page.mingchun.us.ci/join-storage?token=${Uri.encode(invite.token)}"
-                                showInviteCapDialog = false
-                                infoMessage = "Invite link created! Share it with your friend."
-                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "text/plain"
-                                    putExtra(Intent.EXTRA_SUBJECT, "Join my photoHub Shared Storage")
-                                    putExtra(
-                                        Intent.EXTRA_TEXT,
-                                        "Join my photoHub shared storage pool (your photos stay 100% private):\n$shareUrl"
+                                val shareUrl = invite.shareUrl.ifBlank {
+                                    StoragePoolInvite.buildStaticShareUrl(
+                                        settings.current.normalizedBaseUrl ?: "https://page.mingchun.us.ci",
+                                        invite.token
                                     )
                                 }
-                                context.startActivity(Intent.createChooser(sendIntent, "Share Storage Invite"))
+                                staticShareUrl = shareUrl
+                                clipboardManager.setText(AnnotatedString(shareUrl))
+                                showInviteCapDialog = false
+                                infoMessage = "Link copied"
                                 refreshPool()
                             } catch (err: Exception) {
                                 errorMessage = err.localizedMessage ?: "Could not create invite."
@@ -587,6 +724,49 @@ fun SharedStorageSheet(
             },
             dismissButton = {
                 TextButton(onClick = { showInviteCapDialog = false }, enabled = !isBusy) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    // Reset Static Invite Link confirmation dialog
+    if (showResetLinkConfirm) {
+        AlertDialog(
+            onDismissRequest = { if (!isBusy) showResetLinkConfirm = false },
+            title = { Text("Reset Static Invite Link?", fontWeight = FontWeight.ExtraBold) },
+            text = {
+                Text(
+                    "Resetting generates a brand-new static link and immediately invalidates the old link for anyone who hasn't joined yet. Current members are unaffected."
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = !isBusy,
+                    colors = ButtonDefaults.buttonColors(containerColor = PhotoHubRed),
+                    onClick = {
+                        isBusy = true
+                        errorMessage = null
+                        scope.launch {
+                            try {
+                                val (newInvite, updatedPool) = apiClient.rotateStoragePoolInvite()
+                                staticShareUrl = newInvite.shareUrl
+                                if (updatedPool != null) pool = updatedPool
+                                showResetLinkConfirm = false
+                                infoMessage = "Static link reset. Old link revoked."
+                            } catch (err: Exception) {
+                                errorMessage = err.localizedMessage ?: "Could not reset invite link."
+                            } finally {
+                                isBusy = false
+                            }
+                        }
+                    }
+                ) {
+                    Text(if (isBusy) "Resetting…" else "Reset Link", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetLinkConfirm = false }, enabled = !isBusy) {
                     Text("Cancel")
                 }
             }

@@ -74,11 +74,11 @@ final class ThumbnailMemoryCache {
 final class LocalProxyStore {
     static let shared = LocalProxyStore()
 
-    /// Hard LRU byte caps for regenerable cloud-only media blobs (80% hysteresis trim target).
-    static let maxImageCacheBytes: Int64 = 150 * 1024 * 1024  // 150 MB
-    static let maxVideoCacheBytes: Int64 = 100 * 1024 * 1024  // 100 MB
-    private static let imageTrimTargetBytes: Int64 = 120 * 1024 * 1024 // 80% of 150 MB
-    private static let videoTrimTargetBytes: Int64 = 80 * 1024 * 1024  // 80% of 100 MB
+    /// Hard LRU byte caps for regenerable cloud-only media blobs (~150 MB total, 80% hysteresis trim target).
+    static let maxImageCacheBytes: Int64 = 100 * 1024 * 1024  // 100 MB
+    static let maxVideoCacheBytes: Int64 = 50 * 1024 * 1024   // 50 MB
+    private static let imageTrimTargetBytes: Int64 = 80 * 1024 * 1024 // 80% of 100 MB
+    private static let videoTrimTargetBytes: Int64 = 40 * 1024 * 1024 // 80% of 50 MB
 
     private let lock = NSLock()
     private let fm = FileManager.default
@@ -610,6 +610,38 @@ final class LocalProxyStore {
         return total
     }
 
+    /// Disk bytes currently occupied by the regenerable `Library/Caches/PhotoHubMediaCache` LRU store.
+    func mediaCacheDiskBytes() -> Int64 {
+        lock.lock()
+        let dir = mediaCacheRootDir
+        lock.unlock()
+        return directorySizeBytes(dir)
+    }
+
+    /// Disk bytes occupied by lightweight JSON gallery index files in `Application Support/PhotoHubLocalProxies`
+    /// (excluding legacy `previews/` and `videos/` media subdirectories).
+    func indexMetadataDiskBytes() -> Int64 {
+        lock.lock()
+        let dir = rootDir
+        lock.unlock()
+        guard let items = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+        var total: Int64 = 0
+        for item in items {
+            if let vals = try? item.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+               vals.isRegularFile == true,
+               let sz = vals.fileSize {
+                total += Int64(sz)
+            }
+        }
+        return total
+    }
+
     /// Returns total disk bytes used by PhotoHub's regenerable media caches (`LocalProxyStore` media cache,
     /// legacy Application Support media dirs, and stale temp/upload staging caches).
     func totalStorageBytes() -> Int64 {
@@ -627,7 +659,7 @@ final class LocalProxyStore {
         }
     }
 
-    /// Wipes all regenerable cached media blobs and stale temp files immediately without clearing
+    /// Wipes all regenerable cached media blobs immediately without clearing
     /// `LocalProxyTracker` mappings, auth tokens, Apple Photos, or the lightweight gallery JSON index.
     func clearMediaCache() {
         ThumbnailMemoryCache.shared.removeAll()
@@ -637,17 +669,6 @@ final class LocalProxyStore {
         try? fm.removeItem(at: legacyVideosDir)
         ensureDirectoriesExistLocked()
         lock.unlock()
-
-        // Also sweep temporary share/export directories in `tmp`
-        let tmpDir = fm.temporaryDirectory
-        if let items = try? fm.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil, options: []) {
-            for item in items {
-                let name = item.lastPathComponent
-                if name.hasPrefix("photohub_") || name.hasPrefix("PhotoHub") || name.hasSuffix(".tmp") {
-                    try? fm.removeItem(at: item)
-                }
-            }
-        }
 
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: .localProxyStoreDidChange, object: nil)

@@ -573,6 +573,23 @@ struct LibraryView: View {
                         Text(viewModel.isScanning ? "Scanning library…" : "Everything is backed up")
                             .font(.headline.weight(.bold))
                             .foregroundColor(PhotoHubPalette.ink)
+                        if !isBackupOnlyMode && (viewModel.restoredOriginalsCount > 0 || viewModel.includeRestoredOriginals) {
+                            Toggle(isOn: Binding(
+                                get: { viewModel.includeRestoredOriginals },
+                                set: { newValue in
+                                    viewModel.includeRestoredOriginals = newValue
+                                    viewModel.scanLibrary()
+                                }
+                            )) {
+                                Text("Include restored originals (\(viewModel.restoredOriginalsCount))")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(PhotoHubPalette.ink)
+                            }
+                            .tint(PhotoHubPalette.orange)
+                            .disabled(viewModel.isScanning || viewModel.isProcessing)
+                            .padding(.horizontal, 28)
+                            .padding(.top, 6)
+                        }
                         Spacer()
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -717,6 +734,29 @@ struct LibraryView: View {
                     Text("Delete Only").tag(false)
                 }
                 .pickerStyle(.segmented)
+
+                if viewModel.restoredOriginalsCount > 0 || viewModel.includeRestoredOriginals {
+                    Toggle(isOn: Binding(
+                        get: { viewModel.includeRestoredOriginals },
+                        set: { newValue in
+                            viewModel.includeRestoredOriginals = newValue
+                            viewModel.scanLibrary()
+                        }
+                    )) {
+                        HStack(spacing: 6) {
+                            Text("Include restored originals")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(PhotoHubPalette.ink)
+                            if viewModel.restoredOriginalsCount > 0 {
+                                Text("(\(viewModel.restoredOriginalsCount))")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundColor(PhotoHubPalette.orange)
+                            }
+                        }
+                    }
+                    .tint(PhotoHubPalette.orange)
+                    .disabled(viewModel.isScanning || viewModel.isProcessing)
+                }
             }
         }
         .padding(.horizontal, 14)

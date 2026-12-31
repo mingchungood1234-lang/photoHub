@@ -350,13 +350,14 @@ class BackgroundBackupManager private constructor(context: Context) {
             return
         }
 
-        // If moving to background, enqueue a silent WorkManager task so OS finishes uploads even if killed
+        // If moving to background, enqueue an expedited WorkManager task so OS finishes uploads even if locked/backgrounded
         if (isMovingToBackground) {
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(if (cur.wifiOnlyBackup) NetworkType.UNMETERED else NetworkType.CONNECTED)
                 .build()
             val oneTime = OneTimeWorkRequestBuilder<PhotoUploadWorker>()
                 .setConstraints(constraints)
+                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                 .setInputData(workDataOf(PhotoUploadWorker.KEY_IS_OVERNIGHT to false))
                 .build()
@@ -792,6 +793,55 @@ class BackgroundBackupManager private constructor(context: Context) {
         }.getOrNull()
     }
 
+    /**
+     * Schedules an immediate expedited WorkManager upload batch (and on Android 14+ optionally
+     * leverages `UserInitiatedUploadJobService` for multi-hour bulk transfers).
+     */
+    fun enqueueExpeditedUploadBatch(estimatedBytes: Long = 0L) {
+        val cur = settings.current
+        if (isPausedForRestore() || !cur.isSignedIn) return
+        if (estimatedBytes >= 250L * 1024L * 1024L &&
+            UserInitiatedUploadJobService.scheduleIfSupported(appContext, estimatedBytes, cur.wifiOnlyBackup)
+        ) {
+            return
+        }
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(if (cur.wifiOnlyBackup) NetworkType.UNMETERED else NetworkType.CONNECTED)
+            .build()
+        val req = OneTimeWorkRequestBuilder<PhotoUploadWorker>()
+            .setConstraints(constraints)
+            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+            .setInputData(workDataOf(PhotoUploadWorker.KEY_IS_OVERNIGHT to false))
+            .build()
+        WorkManager.getInstance(appContext).enqueueUniqueWork(
+            UNIQUE_IMMEDIATE_BG_WORK,
+            ExistingWorkPolicy.REPLACE,
+            req
+        )
+    }
+
+    /**
+     * Opens the system Battery / App Info screen so users on aggressive OEM skins
+     * (Samsung, Xiaomi, OPPO, OnePlus) can switch photoHub battery usage to Unrestricted.
+     */
+    fun openBatteryOptimizationSettings(context: Context) {
+        val intents = listOf(
+            Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+            Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = android.net.Uri.fromParts("package", context.packageName, null)
+            }
+        )
+        for (intent in intents) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val launched = runCatching {
+                context.startActivity(intent)
+                true
+            }.getOrDefault(false)
+            if (launched) return
+        }
+    }
+
     private fun ensureNotificationChannel() {
         val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(
@@ -802,10 +852,21 @@ class BackgroundBackupManager private constructor(context: Context) {
             description = "Notifies once backed-up photos & videos are SHA-256 verified and ready to remove from phone."
         }
         nm.createNotificationChannel(channel)
+
+        val progressChannel = NotificationChannel(
+            CHANNEL_UPLOAD_PROGRESS,
+            "Active Backup Uploads",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = "Shows live upload speed and progress while photoHub backs up media in the background."
+            setShowBadge(false)
+        }
+        nm.createNotificationChannel(progressChannel)
     }
 
     companion object {
         private const val CHANNEL_ID = "photohub_delete_ready"
+        const val CHANNEL_UPLOAD_PROGRESS = "photohub_upload_progress"
         private const val NOTIFICATION_ACCENT_COLOR = 0xFFF97316.toInt()
         private const val NOTIFICATION_ID_DELETE_READY = 4101
         private const val NOTIFICATION_ID_TEST = 4102

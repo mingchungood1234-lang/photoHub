@@ -110,7 +110,35 @@ function createCheckController() {
       return checkSingleHash(req, res, req.params.hash);
     },
 
-    checkByBody(req, res) {
+    async checkByBody(req, res) {
+      if (req.body && Array.isArray(req.body.hashes)) {
+        const hashes = req.body.hashes;
+        if (hashes.length > 100) {
+          return res.status(400).json({
+            success: false,
+            error: 'Maximum 100 hashes per POST /api/check batch request',
+          });
+        }
+        try {
+          const { hashIndex } = req.userContext;
+          const results = {};
+          for (const rawHash of hashes) {
+            if (typeof rawHash !== 'string' || !rawHash.trim()) continue;
+            const normalized = rawHash.trim().toLowerCase();
+            const { lookupResult, trashedLookup } = await lookupWithTrashFallback(hashIndex, normalized);
+            results[normalized] = formatCheckPayload(lookupResult, undefined, undefined, { trashedLookup, hashIndex });
+          }
+          return res.json({
+            success: true,
+            results,
+          });
+        } catch (err) {
+          return res.status(500).json({
+            success: false,
+            error: err.message,
+          });
+        }
+      }
       const hash = req.body && (req.body.hash || req.body.sha256);
       if (!hash || typeof hash !== 'string') {
         return res.status(400).json({
@@ -118,7 +146,7 @@ function createCheckController() {
           exists: false,
           canDelete: false,
           canReplaceWithProxy: false,
-          error: 'Missing "hash" field in JSON body',
+          error: 'Missing "hash" or "hashes" field in JSON body',
         });
       }
       return checkSingleHash(req, res, hash);

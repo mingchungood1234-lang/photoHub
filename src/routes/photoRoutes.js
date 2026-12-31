@@ -67,6 +67,7 @@ function createPhotoRoutes({ photoController, shareController, albumController, 
     router.get('/shares', shareController.listShares);
     router.put('/shares/:token', shareController.updateShare);
     router.patch('/shares/:token', shareController.updateShare);
+    router.post('/shares/:token/rotate', shareController.rotateShare);
     router.delete('/shares/:token', shareController.revokeShare);
   }
 

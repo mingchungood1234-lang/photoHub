@@ -7,8 +7,20 @@ enum APIClientError: LocalizedError {
     case invalidServerURL
     case httpError(Int, String)
     case homeNodeOffline(String)
+    case stagingBufferFull(String)
     case checksumNotConfirmed(String)
     case invalidResponse
+
+    var isTransientPauseableStorageError: Bool {
+        switch self {
+        case .homeNodeOffline, .stagingBufferFull:
+            return true
+        case .httpError(let code, _):
+            return code == 503 || code == 507
+        default:
+            return false
+        }
+    }
 
     var errorDescription: String? {
         switch self {
@@ -18,6 +30,8 @@ enum APIClientError: LocalizedError {
             return "Server returned HTTP \(code): \(message)"
         case .homeNodeOffline(let message):
             return message.isEmpty ? "Home storage node is offline." : message
+        case .stagingBufferFull(let message):
+            return message.isEmpty ? "Server staging buffer is temporarily full. Retrying with backoff." : message
         case .checksumNotConfirmed(let detail):
             return "Backend did not confirm master checksum: \(detail)"
         case .invalidResponse:
@@ -693,7 +707,7 @@ private struct CreateShareResponse: Decodable {
 }
 
 struct CheckResponse: Decodable {
-    let success: Bool
+    let success: Bool?
     let exists: Bool
     let isMaster: Bool?
     let isProxy: Bool?
@@ -702,6 +716,8 @@ struct CheckResponse: Decodable {
     let isProtectedOriginal: Bool?
     let keepOriginalOnDevice: Bool?
     let canReplaceWithProxy: Bool?
+    let storageState: String?
+    let safeToDeleteLocal: Bool?
     let masterHash: String?
     let savedPath: String?
     let originalName: String?
@@ -716,6 +732,7 @@ struct CheckResponse: Decodable {
     let liveGroupId: String?
     let contentIdentifier: String?
     let isTrashed: Bool?
+    let inTrash: Bool?
 }
 
 private struct BatchCheckResponse: Decodable {
@@ -995,6 +1012,18 @@ struct PhotoMapResponse: Codable, Sendable {
 final class PhotoHubAPIClient: @unchecked Sendable {
     private static let sharedStandardSession: URLSession = makeSharedSession(allowSelfSigned: false)
     private static let sharedSelfSignedSession: URLSession = makeSharedSession(allowSelfSigned: true)
+    private static let sharedThumbnailCache: URLCache = URLCache(
+        memoryCapacity: 20 * 1024 * 1024,
+        diskCapacity: 100 * 1024 * 1024,
+        directory: StorageCleanupService.thumbURLCacheDirectory
+    )
+    private static let sharedThumbnailSession: URLSession = makeThumbnailSession(allowSelfSigned: false)
+
+    /// Clears the bounded thumbnail/preview `URLCache` and any stray responses in `URLCache.shared`.
+    static func clearThumbnailURLCache() {
+        sharedThumbnailCache.removeAllCachedResponses()
+        URLCache.shared.removeAllCachedResponses()
+    }
     private static let warmLock = NSLock()
     private static var lastWarmTimestamps: [String: Date] = [:]
 
@@ -1139,10 +1168,32 @@ final class PhotoHubAPIClient: @unchecked Sendable {
 
     private static func makeSharedSession(allowSelfSigned: Bool) -> URLSession {
         let config = URLSessionConfiguration.default
+        // Disable URLCache on API, upload, restore, and full-original sessions so `/api/photos`,
+        // `/api/check`, and `?download=1` originals/videos NEVER duplicate onto disk inside URLCache.
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.httpMaximumConnectionsPerHost = 16
         config.waitsForConnectivity = true
         config.timeoutIntervalForRequest = 600
         config.timeoutIntervalForResource = 3600
+        return URLSession(
+            configuration: config,
+            delegate: SessionTrustDelegate(
+                allowSelfSignedHTTPS: allowSelfSigned,
+                pinnedHashes: AppSettings.buildPinnedCertHashes
+            ),
+            delegateQueue: nil
+        )
+    }
+
+    private static func makeThumbnailSession(allowSelfSigned: Bool) -> URLSession {
+        let config = URLSessionConfiguration.default
+        config.urlCache = sharedThumbnailCache
+        config.requestCachePolicy = .useProtocolCachePolicy
+        config.httpMaximumConnectionsPerHost = 12
+        config.waitsForConnectivity = true
+        config.timeoutIntervalForRequest = 60
+        config.timeoutIntervalForResource = 180
         return URLSession(
             configuration: config,
             delegate: SessionTrustDelegate(
@@ -1562,10 +1613,8 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         }
 
         defer {
-            try? FileManager.default.removeItem(at: proxy.fileURL)
-            if let posterURL = proxy.posterFileURL {
-                try? FileManager.default.removeItem(at: posterURL)
-            }
+            ProxyGenerator.cleanupTempFile(proxy.fileURL)
+            ProxyGenerator.cleanupTempFile(proxy.posterFileURL)
         }
         cleanupTempShareURL(masterURL)
 
@@ -1667,7 +1716,7 @@ final class PhotoHubAPIClient: @unchecked Sendable {
                 applyAuth(to: &request)
 
                 do {
-                    let (data, response) = try await pooledSession.data(for: request)
+                    let (data, response) = try await Self.sharedThumbnailSession.data(for: request)
                     if let http = response as? HTTPURLResponse,
                        (http.statusCode == 502 || http.statusCode == 503 || http.statusCode == 504),
                        attempt < maxRetries {
@@ -2297,8 +2346,7 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         allowParallelRanges: Bool = true,
         onProgress: (@Sendable (Int64, Int64?) -> Void)? = nil
     ) async throws -> URL {
-        let shareDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("photohub_share_\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let shareDir = StorageCleanupService.makeScopedTempDirectory(prefix: "photohub_share")
         return try await downloadMasterToDirectory(
             hash: hash,
             destinationDir: shareDir,
@@ -2395,8 +2443,7 @@ final class PhotoHubAPIClient: @unchecked Sendable {
     }
 
     func downloadVideoProxyToTempFile(hash: String) async throws -> URL {
-        let shareDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("photohub_share_\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let shareDir = StorageCleanupService.makeScopedTempDirectory(prefix: "photohub_share")
         return try await downloadToDirectory(
             path: "/api/photo/\(hash)/video-proxy",
             destinationDir: shareDir,
@@ -2901,6 +2948,9 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         return existingSet
     }
 
+    /// Batch pre-check against `POST /api/check` in chunks of 100 hashes (falling back to `/api/check/batch`
+    /// for older servers), returning full per-hash metadata (`exists`, `isLivePhoto`, `pairedVideoHash`,
+    /// `isMotionPhoto`, `assetRole`, `storageState`, `safeToDeleteLocal`, `inTrash`).
     func checkHashesBatch(_ hashes: [String]) async throws -> [String: CheckResponse] {
         var seen = Set<String>()
         let cleaned: [String] = hashes.compactMap { raw in
@@ -2913,18 +2963,26 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         var merged: [String: CheckResponse] = [:]
         var idx = 0
         while idx < cleaned.count {
-            let end = min(cleaned.count, idx + 500)
+            try Task.checkCancellation()
+            let end = min(cleaned.count, idx + 100)
             let chunk = Array(cleaned[idx..<end])
             idx = end
 
-            let url = try makeURL("/api/check/batch")
-            var request = URLRequest(url: url)
+            let primaryURL = try makeURL("/api/check")
+            var request = URLRequest(url: primaryURL)
             request.httpMethod = "POST"
+            request.timeoutInterval = 30
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             applyAuth(to: &request)
             request.httpBody = try JSONSerialization.data(withJSONObject: ["hashes": chunk])
 
-            let (data, response) = try await pooledSession.data(for: request)
+            var (data, response) = try await performRequestWithBackoff(request)
+            if let http = response as? HTTPURLResponse, http.statusCode == 400 || http.statusCode == 404 {
+                let fallbackURL = try makeURL("/api/check/batch")
+                var fallbackReq = request
+                fallbackReq.url = fallbackURL
+                (data, response) = try await performRequestWithBackoff(fallbackReq)
+            }
             try validateHTTP(response: response, data: data)
             let decoded = try JSONDecoder().decode(BatchCheckResponse.self, from: data)
             if let results = decoded.results {
@@ -4564,7 +4622,10 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         let token: String
         let shareUrl: String?
         let personalCapBytes: Int64?
+        let isReusable: Bool?
+        let useCount: Int?
         let expiresAt: String?
+        let revokedAt: String?
         let createdAt: String?
 
         var id: String { token }
@@ -4586,6 +4647,9 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         let remainingFriendSlots: Int?
         let personalCapBytes: Int64?
         let members: [StoragePoolMember]?
+        let invite: StoragePoolInvite?
+        let inviteToken: String?
+        let shareUrl: String?
         let activeInvites: [StoragePoolInvite]?
 
         var effectiveSelfUsedBytes: Int64 { max(0, selfUsedBytes ?? 0) }
@@ -4601,11 +4665,20 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         var effectiveRemainingSlots: Int {
             max(0, remainingFriendSlots ?? (effectiveMaxFriends - effectiveFriendCount))
         }
+        var resolvedStaticShareUrl: String? {
+            if let s = shareUrl, !s.isEmpty { return s }
+            if let s = invite?.shareUrl, !s.isEmpty { return s }
+            if let t = inviteToken ?? invite?.token, !t.isEmpty {
+                return "https://page.mingchun.us.ci/join-storage?token=\(t)"
+            }
+            return nil
+        }
     }
 
     struct StoragePoolJoinResult: Codable, Equatable {
         let success: Bool
         let joined: Bool?
+        let alreadyMember: Bool?
         let ownerName: String?
         let oldQuotaBytes: Int64?
         let newQuotaBytes: Int64?
@@ -4621,6 +4694,7 @@ final class PhotoHubAPIClient: @unchecked Sendable {
     private struct StoragePoolInviteEnvelope: Decodable {
         let success: Bool?
         let invite: StoragePoolInvite?
+        let pool: StoragePoolInfo?
     }
 
     func fetchStoragePool() async throws -> StoragePoolInfo {
@@ -4638,14 +4712,52 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         return pool
     }
 
-    func createStoragePoolInvite(personalCapBytes: Int64?, expiresInHours: Int = 48) async throws -> StoragePoolInvite {
+    /// Idempotent fetch of the pool's persistent reusable static invite link (`GET /api/storage-pool/invite`).
+    func fetchStoragePoolInvite() async throws -> StoragePoolInvite {
+        let url = try makeURL("/api/storage-pool/invite")
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 20
+        applyAuth(to: &request)
+        let (data, response) = try await pooledSession.data(for: request)
+        try validateHTTP(response: response, data: data)
+        let decoded = try JSONDecoder().decode(StoragePoolInviteEnvelope.self, from: data)
+        guard let invite = decoded.invite else {
+            throw APIClientError.invalidResponse
+        }
+        return invite
+    }
+
+    /// Explicitly resets/rotates the pool's static invite link (`POST /api/storage-pool/invite/rotate`).
+    func rotateStoragePoolInvite(personalCapBytes: Int64? = nil) async throws -> (invite: StoragePoolInvite, pool: StoragePoolInfo?) {
+        let url = try makeURL("/api/storage-pool/invite/rotate")
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 20
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        applyAuth(to: &request)
+        var payload: [String: Any] = [:]
+        if let cap = personalCapBytes, cap > 0 {
+            payload["personalCapBytes"] = cap
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (data, response) = try await pooledSession.data(for: request)
+        try validateHTTP(response: response, data: data)
+        let decoded = try JSONDecoder().decode(StoragePoolInviteEnvelope.self, from: data)
+        guard let invite = decoded.invite else {
+            throw APIClientError.invalidResponse
+        }
+        return (invite, decoded.pool)
+    }
+
+    func createStoragePoolInvite(personalCapBytes: Int64?) async throws -> StoragePoolInvite {
         let url = try makeURL("/api/storage-pool/invites")
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 20
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         applyAuth(to: &request)
-        var payload: [String: Any] = ["expiresInHours": expiresInHours]
+        var payload: [String: Any] = [:]
         if let cap = personalCapBytes, cap > 0 {
             payload["personalCapBytes"] = cap
         } else {
@@ -4759,7 +4871,22 @@ final class PhotoHubAPIClient: @unchecked Sendable {
             )
         }
         applyAuth(to: &request)
-        let (data, response) = try await pooledSession.upload(for: request, fromFile: fileURL)
+        let (data, response): (Data, URLResponse) = try await withCheckedThrowingContinuation { cont in
+            let task = pooledSession.uploadTask(with: request, fromFile: fileURL) { respData, resp, err in
+                if let err {
+                    cont.resume(throwing: err)
+                    return
+                }
+                guard let resp else {
+                    cont.resume(throwing: APIClientError.invalidResponse)
+                    return
+                }
+                cont.resume(returning: (respData ?? Data(), resp))
+            }
+            // Lower priority than original media uploads (1.0) so originals clear the uplink first
+            task.priority = 0.3
+            task.resume()
+        }
         try validateHTTP(response: response, data: data)
     }
 
@@ -4817,8 +4944,10 @@ final class PhotoHubAPIClient: @unchecked Sendable {
         default: ext = "jpg"
         }
 
-        let destURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("devproxy_\(cleanHash.prefix(12))_\(UUID().uuidString.prefix(8)).\(ext)")
+        let destURL = StorageCleanupService.makeScopedTempFileURL(
+            prefix: "devproxy_\(cleanHash.prefix(12))",
+            ext: ext
+        )
         try? FileManager.default.removeItem(at: destURL)
         try FileManager.default.moveItem(at: tempDownloadURL, to: destURL)
         return .downloaded(destURL, contentType)
@@ -4842,6 +4971,9 @@ final class PhotoHubAPIClient: @unchecked Sendable {
                 ?? "Unknown error"
             if http.statusCode == 503 && payload?.code == "HOME_NODE_OFFLINE" {
                 throw APIClientError.homeNodeOffline(msg)
+            }
+            if http.statusCode == 507 && payload?.code == "STAGING_BUFFER_FULL" {
+                throw APIClientError.stagingBufferFull(msg)
             }
             throw APIClientError.httpError(http.statusCode, msg)
         }

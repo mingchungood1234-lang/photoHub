@@ -126,6 +126,7 @@ struct PhotoCandidate: Identifiable {
     var linkedOriginalName: String? = nil
     var linkedOriginalBytes: Int64? = nil
     var isBackedUpOnServer: Bool = false
+    var isRestoredOriginal: Bool = false
 
     var isVideo: Bool {
         mediaType == .video
