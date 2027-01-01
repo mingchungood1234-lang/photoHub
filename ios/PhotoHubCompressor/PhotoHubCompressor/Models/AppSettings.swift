@@ -228,6 +228,10 @@ final class AppSettings: ObservableObject {
     @AppStorage("keepLocalProxyInPhotos") var keepLocalProxyInPhotos: Bool = true
     @AppStorage("nightlyAutoBackupEnabled") var nightlyAutoBackupEnabled: Bool = true
     @AppStorage("wifiOnlyBackup") var wifiOnlyBackup: Bool = false
+    @AppStorage("nightBackupWifiOnly") var nightBackupWifiOnly: Bool = true
+    @AppStorage("nightBackupRequireCharging") var nightBackupRequireCharging: Bool = true
+    @AppStorage("nightBackupWindowLimitMB") var nightBackupWindowLimitMB: Int = 750
+    @AppStorage("nightBackupBatterySaverDiscretionary") var nightBackupBatterySaverDiscretionary: Bool = false
     @AppStorage("notifyWhenBackgroundUploadFinishes") var notifyWhenBackgroundUploadFinishes: Bool = true
     @AppStorage("candidateSortMode") var candidateSortModeRaw: String = CandidateSortMode.largestVideosFirst.rawValue
     @AppStorage("cachedServerProxiedCount") var cachedServerProxiedCount: Int = 0

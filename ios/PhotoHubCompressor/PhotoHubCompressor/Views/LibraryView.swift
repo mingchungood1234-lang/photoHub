@@ -6,9 +6,11 @@ struct LibraryView: View {
     @ObservedObject var viewModel: CompressorViewModel
     @ObservedObject private var settings: AppSettings
     @ObservedObject private var bgManager: BackgroundBackupManager
+    @ObservedObject private var nightCoordinator: NightBackupCoordinator
     @AppStorage("keepLocalProxyInPhotos") private var keepLocalProxyInPhotos: Bool = true
     @AppStorage("backupStorageMode") private var backupStorageModeRaw: String = BackupStorageMode.optimizeStorage.rawValue
     @State private var showingMoreToolsSheet: Bool = false
+    @State private var showingNightBackupSheet: Bool = false
     @State private var showingManualPickerSheet: Bool = false
     @State private var showingProxyDetectorPicker: Bool = false
     @State private var showingCleanupPreviewSheet: Bool = false
@@ -23,6 +25,7 @@ struct LibraryView: View {
         self.viewModel = viewModel
         self._settings = ObservedObject(wrappedValue: viewModel.settings)
         self._bgManager = ObservedObject(wrappedValue: BackgroundBackupManager.shared)
+        self._nightCoordinator = ObservedObject(wrappedValue: NightBackupCoordinator.shared)
     }
 
     private var activeBgCount: Int {
@@ -124,7 +127,11 @@ struct LibraryView: View {
                     // 2. Compact Read-Only Status Summary Card (2–3 calm metrics + live progress only while running)
                     statusSummaryCard
 
-                    Spacer(minLength: 28)
+                    // 2b. Compact Night Backup Entry Card (rolling overnight upload mode)
+                    nightBackupCard
+                        .padding(.top, 12)
+
+                    Spacer(minLength: 20)
 
                     // 3. Single Primary Action Button ("Auto Backup") anchored in the thumb zone
                     primaryAutoBackupButton
@@ -167,6 +174,9 @@ struct LibraryView: View {
             }
             .sheet(isPresented: $showingMoreToolsSheet) {
                 moreToolsSheet
+            }
+            .sheet(isPresented: $showingNightBackupSheet) {
+                NightBackupSheet(settings: settings)
             }
             .sheet(isPresented: $showingManualPickerSheet) {
                 manualPickerSheet
@@ -359,6 +369,64 @@ struct LibraryView: View {
             RoundedRectangle(cornerRadius: 22, style: .continuous)
                 .stroke(PhotoHubPalette.cardBorder, lineWidth: 1)
         )
+    }
+
+    private var nightBackupCard: some View {
+        let cp = nightCoordinator.checkpoint
+        let subtitle: String = {
+            if cp.isActive {
+                let done = min(max(1, cp.totalCandidates), cp.processedCount)
+                let stagedStr = ByteCountFormatter.string(
+                    fromByteCount: max(cp.currentStagedBytes, nightCoordinator.currentStagingDiskBytes),
+                    countStyle: .file
+                )
+                if let pause = cp.pauseReason {
+                    return "\(pause.displayTitle) · \(done)/\(max(1, cp.totalCandidates))"
+                }
+                return "\(done)/\(max(1, cp.totalCandidates)) · Staging \(stagedStr)"
+            }
+            if cp.sessionFinishedAt != nil && cp.totalCandidates > 0 {
+                return "Last run: \(cp.completedCount) uploaded · 0 MB staging"
+            }
+            return "Plug in on Wi-Fi · bounded \(settings.nightBackupWindowLimitMB >= 1024 ? "1 GB" : "\(settings.nightBackupWindowLimitMB) MB") staging"
+        }()
+
+        return Button {
+            showingNightBackupSheet = true
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: cp.isActive ? "moon.stars.fill" : "moon.zzz.fill")
+                    .font(.title3.weight(.bold))
+                    .foregroundColor(PhotoHubPalette.orange)
+                    .frame(width: 38, height: 38)
+                    .background(PhotoHubPalette.orange.opacity(0.13), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(cp.isActive ? "Night Backup Active" : "Start Night Backup")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundColor(PhotoHubPalette.ink)
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundColor(PhotoHubPalette.muted)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundColor(PhotoHubPalette.muted)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity)
+            .background(PhotoHubPalette.card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .stroke(cp.isActive ? PhotoHubPalette.orange.opacity(0.55) : PhotoHubPalette.cardBorder, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
     }
 
     private func metricColumn(value: String, label: String, color: Color) -> some View {

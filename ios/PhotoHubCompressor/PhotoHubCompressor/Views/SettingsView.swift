@@ -421,6 +421,31 @@ struct SettingsView: View {
             Toggle("Wi-Fi Only", isOn: $settings.wifiOnlyBackup)
                 .tint(PhotoHubPalette.orange)
 
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Night Backup Defaults")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(PhotoHubPalette.ink)
+
+                pickerRow("Rolling Staging Cap") {
+                    Picker("Rolling Staging Cap", selection: $settings.nightBackupWindowLimitMB) {
+                        Text("500 MB").tag(500)
+                        Text("750 MB").tag(750)
+                        Text("1 GB").tag(1024)
+                    }
+                    .labelsHidden()
+                }
+
+                Toggle("Night Backup Wi-Fi Only", isOn: $settings.nightBackupWifiOnly)
+                    .tint(PhotoHubPalette.orange)
+
+                Toggle("Night Backup Require Charging", isOn: $settings.nightBackupRequireCharging)
+                    .tint(PhotoHubPalette.orange)
+            }
+
+            Divider()
+
             Toggle("Upload Notifications", isOn: $settings.notifyWhenBackgroundUploadFinishes)
                 .tint(PhotoHubPalette.orange)
 

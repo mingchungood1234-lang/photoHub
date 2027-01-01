@@ -93,6 +93,8 @@
 		<string>com.photohub.compressor.nightlyBackup</string>
 		<string>com.photohub.compressor.autoUploadRefresh</string>
 		<string>com.photohub.compressor.continuedUpload</string>
+		<string>$(PRODUCT_BUNDLE_IDENTIFIER).night-backup</string>
+		<string>$(PRODUCT_BUNDLE_IDENTIFIER).night-backup-processing</string>
 	</array>
 	<key>UILaunchScreen</key>
 	<dict/>

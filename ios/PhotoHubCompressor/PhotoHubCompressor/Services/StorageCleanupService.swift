@@ -236,9 +236,9 @@ final class StorageCleanupService: @unchecked Sendable {
             }
         }
 
-        // 4. Sweep unreferenced files in `PhotoHubStaging/` and legacy `PhotoHubPendingBgUploads/`
+        // 4. Sweep unreferenced files in `PhotoHubStaging/`, `PhotoHubNightStaging/`, and legacy `PhotoHubPendingBgUploads/`
         //    ONLY if older than `stagingMinAge` (default 2 hours) and NOT in `protectedStaging`.
-        let allStagingDirs = [Self.stagingDirectory] + Self.legacyStagingDirectories
+        let allStagingDirs = [Self.stagingDirectory, NightBackupCoordinator.nightStagingDirectory] + Self.legacyStagingDirectories
         for dir in allStagingDirs where fm.fileExists(atPath: dir.path) {
             guard let items = try? fm.contentsOfDirectory(
                 at: dir,
@@ -305,7 +305,7 @@ final class StorageCleanupService: @unchecked Sendable {
             // Bucket 2: Active Upload Staging (protected) vs Orphaned Staging (unreferenced -> Bucket 1)
             var activeStagingBytes: Int64 = 0
             var activeStagingFileCount = 0
-            let allStagingDirs = [Self.stagingDirectory] + Self.legacyStagingDirectories
+            let allStagingDirs = [Self.stagingDirectory, NightBackupCoordinator.nightStagingDirectory] + Self.legacyStagingDirectories
             for dir in allStagingDirs where fm.fileExists(atPath: dir.path) {
                 guard let items = try? fm.contentsOfDirectory(
                     at: dir,

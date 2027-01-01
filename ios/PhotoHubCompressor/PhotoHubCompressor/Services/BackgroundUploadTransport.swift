@@ -275,9 +275,65 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
                     paths.insert(URL(fileURLWithPath: paused.stagedFilePath).standardizedFileURL.path)
                 }
                 self.lock.unlock()
+                paths.formUnion(NightBackupCoordinator.shared.protectedStagingFilePaths())
                 continuation.resume(returning: paths)
             }
         }
+    }
+
+    // MARK: - Night Backup Shared-Session Bridge (Single Background URLSession)
+
+    func submitNightBackupUploadTask(
+        request: URLRequest,
+        stagedURL: URL,
+        entryId: String,
+        batterySaverDiscretionary: Bool
+    ) -> Int {
+        let task = backgroundSession.uploadTask(with: request, fromFile: stagedURL)
+        task.taskDescription = "\(NightBackupCoordinator.taskDescriptionPrefix)\(entryId)"
+        task.priority = batterySaverDiscretionary ? URLSessionTask.lowPriority : URLSessionTask.highPriority
+        if batterySaverDiscretionary {
+            task.earliestBeginDate = Date(timeIntervalSinceNow: 30)
+        }
+        task.resume()
+        return task.taskIdentifier
+    }
+
+    func cancelNightBackupTasks(entryIds: Set<String>) {
+        guard !entryIds.isEmpty else { return }
+        let prefix = NightBackupCoordinator.taskDescriptionPrefix
+        backgroundSession.getAllTasks { tasks in
+            for task in tasks {
+                guard let desc = task.taskDescription, desc.hasPrefix(prefix) else { continue }
+                let id = String(desc.dropFirst(prefix.count))
+                if entryIds.contains(id) {
+                    task.cancel()
+                }
+            }
+        }
+    }
+
+    func liveNightBackupEntryIds() async -> Set<String> {
+        let prefix = NightBackupCoordinator.taskDescriptionPrefix
+        return await withCheckedContinuation { continuation in
+            backgroundSession.getAllTasks { tasks in
+                var ids = Set<String>()
+                for task in tasks where task.state == .running || task.state == .suspended {
+                    if let desc = task.taskDescription, desc.hasPrefix(prefix) {
+                        ids.insert(String(desc.dropFirst(prefix.count)))
+                    }
+                }
+                continuation.resume(returning: ids)
+            }
+        }
+    }
+
+    private func nightEntryId(for task: URLSessionTask) -> String? {
+        guard let desc = task.taskDescription,
+              desc.hasPrefix(NightBackupCoordinator.taskDescriptionPrefix) else {
+            return nil
+        }
+        return String(desc.dropFirst(NightBackupCoordinator.taskDescriptionPrefix.count))
     }
 
     /// Cancels and removes a queued or paused upload job and immediately deletes its staged file.
@@ -695,6 +751,10 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        if let entryId = nightEntryId(for: dataTask) {
+            NightBackupCoordinator.shared.handleBackgroundUploadData(entryId: entryId, data: data)
+            return
+        }
         lock.lock()
         var existing = responseDataByTaskId[dataTask.taskIdentifier] ?? Data()
         existing.append(data)
@@ -709,6 +769,10 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
         totalBytesSent: Int64,
         totalBytesExpectedToSend: Int64
     ) {
+        if let entryId = nightEntryId(for: task) {
+            NightBackupCoordinator.shared.handleBackgroundUploadProgress(entryId: entryId, totalBytesSent: totalBytesSent)
+            return
+        }
         lock.lock()
         let fallbackExpected = jobsByTaskId[task.taskIdentifier]?.masterBytes ?? totalBytesSent
         let expected = totalBytesExpectedToSend > 0 ? totalBytesExpectedToSend : max(1, fallbackExpected)
@@ -718,6 +782,21 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let entryId = nightEntryId(for: task) {
+            lock.lock()
+            pendingFinalizationCount += 1
+            lock.unlock()
+            NightBackupCoordinator.shared.handleBackgroundUploadCompleted(
+                entryId: entryId,
+                response: task.response,
+                error: error
+            )
+            // Brief yield to allow immediate rolling-window refill before releasing session completion handler
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.finishOnePendingFinalization()
+            }
+            return
+        }
         lock.lock()
         let job = jobsByTaskId.removeValue(forKey: task.taskIdentifier)
         let responseData = responseDataByTaskId.removeValue(forKey: task.taskIdentifier)
@@ -827,6 +906,7 @@ final class BackgroundUploadTransport: NSObject, URLSessionDataDelegate, @unchec
     }
 
     func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        NightBackupCoordinator.shared.handleBackgroundSessionDidFinishEvents()
         lock.lock()
         didReceiveFinishEvents = true
         let handler = (pendingFinalizationCount == 0) ? sessionCompletionHandler : nil

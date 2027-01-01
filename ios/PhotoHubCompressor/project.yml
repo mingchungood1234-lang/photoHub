@@ -28,6 +28,8 @@ targets:
           - com.photohub.compressor.nightlyBackup
           - com.photohub.compressor.autoUploadRefresh
           - com.photohub.compressor.continuedUpload
+          - $(PRODUCT_BUNDLE_IDENTIFIER).night-backup
+          - $(PRODUCT_BUNDLE_IDENTIFIER).night-backup-processing
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
           UISceneConfigurations: {}

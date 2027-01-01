@@ -10,6 +10,14 @@ import UniformTypeIdentifiers
 final class PhotoHubAppDelegate: NSObject, UIApplicationDelegate {
     func application(
         _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        NightBackupCoordinator.shared.registerBackgroundTasksOnce()
+        return true
+    }
+
+    func application(
+        _ application: UIApplication,
         handleEventsForBackgroundURLSession identifier: String,
         completionHandler: @escaping () -> Void
     ) {
@@ -216,6 +224,7 @@ struct PhotoHubCompressorApp: App {
     init() {
         let initialSettings = AppSettings()
         _settings = StateObject(wrappedValue: initialSettings)
+        NightBackupCoordinator.shared.registerBackgroundTasksOnce()
         BackgroundBackupManager.shared.register(settings: initialSettings)
         StorageCleanupService.shared.runOrphanSweepIfNeeded(force: false)
     }
@@ -231,6 +240,7 @@ struct PhotoHubCompressorApp: App {
             } else if phase == .active {
                 pruneStaleTempShareDirs()
                 BackgroundUploadTransport.shared.reconcileOrphanedTasks()
+                NightBackupCoordinator.shared.onAppBecameActive()
                 StorageCleanupService.shared.runOrphanSweepIfNeeded(force: false)
                 LocalProxyStore.shared.pruneProxiesAlreadyInPhotos()
                 LocalProxyStore.shared.enforceCacheLimit()
