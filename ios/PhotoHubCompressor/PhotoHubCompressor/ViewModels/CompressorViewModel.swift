@@ -105,6 +105,7 @@ final class CompressorViewModel: ObservableObject {
                     apiKey: self.settings.apiKey
                 )
                 let includeRestored = self.includeRestoredOriginals
+                let nightFailedCount = NightBackupCoordinator.shared.checkpoint.failedCount
                 Task.detached(priority: .userInitiated) { [weak self] in
                     // Sync protected/allow-reproxy changes from webpage BEFORE scanning Apple Photos
                     // so items unlocked on webpage immediately appear ready for re-proxying!
@@ -124,7 +125,7 @@ final class CompressorViewModel: ObservableObject {
                     let breakdown = service.buildBackupReconciliationBreakdown(
                         tracker: tracker,
                         knownServerPhotos: cachedServerPhotos,
-                        failedCount: NightBackupCoordinator.shared.checkpoint.failedCount
+                        failedCount: nightFailedCount
                     )
                     let sorted = PhotoBackupPipeline.sortCandidates(raw, by: mode)
                     let eligibleCount = sorted.filter { !$0.state.isFinished }.count
@@ -181,6 +182,7 @@ final class CompressorViewModel: ObservableObject {
                     baseURL: self.settings.normalizedBaseURL,
                     apiKey: self.settings.apiKey
                 )
+                let nightFailedCount = NightBackupCoordinator.shared.checkpoint.failedCount
                 Task.detached(priority: .userInitiated) { [weak self] in
                     if isSignedIn {
                         await apiClient.flushPendingProtectionUploads()
@@ -201,7 +203,7 @@ final class CompressorViewModel: ObservableObject {
                     let breakdown = service.buildBackupReconciliationBreakdown(
                         tracker: tracker,
                         knownServerPhotos: cachedServerPhotos,
-                        failedCount: NightBackupCoordinator.shared.checkpoint.failedCount
+                        failedCount: nightFailedCount
                     )
                     var sorted = PhotoBackupPipeline.sortCandidates(raw, by: mode)
                     if isSignedIn && sorted.contains(where: { $0.state == .pending }) {
@@ -258,6 +260,7 @@ final class CompressorViewModel: ObservableObject {
             baseURL: settings.normalizedBaseURL,
             apiKey: settings.apiKey
         )
+        let nightFailedCount = NightBackupCoordinator.shared.checkpoint.failedCount
 
         Task.detached(priority: .userInitiated) { [weak self] in
             let mappings = tracker.allBackedUpAndRestoredAssetMappings()
@@ -265,7 +268,7 @@ final class CompressorViewModel: ObservableObject {
                 let breakdown = service.buildBackupReconciliationBreakdown(
                     tracker: tracker,
                     knownServerPhotos: cachedServerPhotos,
-                    failedCount: NightBackupCoordinator.shared.checkpoint.failedCount
+                    failedCount: nightFailedCount
                 )
                 await MainActor.run {
                     guard let self else { return }
@@ -321,7 +324,7 @@ final class CompressorViewModel: ObservableObject {
             let breakdown = service.buildBackupReconciliationBreakdown(
                 tracker: tracker,
                 knownServerPhotos: cachedServerPhotos,
-                failedCount: NightBackupCoordinator.shared.checkpoint.failedCount
+                failedCount: nightFailedCount
             )
             await MainActor.run {
                 guard let self else { return }

@@ -716,6 +716,54 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
         }
     }
 
+    /// Batches all locally tracked `backedUpOriginal` / `restoredOriginal` server hashes through
+    /// `POST /api/check`, clears stale backed-up marks for missing/trashed items, refreshes pre-flight,
+    /// and returns a plain-language summary string for the UI.
+    func reverifyAgainstCloud(settings: AppSettings) async -> String {
+        let (isSignedIn, baseURL, apiClient) = await MainActor.run { () -> (Bool, URL?, PhotoHubAPIClient) in
+            (settings.isSignedIn, settings.normalizedBaseURL, PhotoHubAPIClient(settings: settings))
+        }
+        guard isSignedIn, baseURL != nil else {
+            return "Sign in to PhotoHub Cloud first."
+        }
+
+        let tracker = LocalProxyTracker.shared
+        let mappings = tracker.allBackedUpAndRestoredAssetMappings()
+        guard !mappings.isEmpty else {
+            _ = await refreshPreFlightSummary(settings: settings)
+            return "No tracked backups to re-verify yet."
+        }
+
+        let uniqueHashes = Array(Set(mappings.map { $0.serverHash }))
+        var results: [String: CheckResponse] = [:]
+        do {
+            var idx = 0
+            while idx < uniqueHashes.count {
+                let end = min(uniqueHashes.count, idx + 100)
+                let batch = Array(uniqueHashes[idx..<end])
+                let res = try await apiClient.checkHashesBatch(batch)
+                for (k, v) in res {
+                    results[k.lowercased()] = v
+                }
+                idx = end
+            }
+        } catch {
+            return PlainLanguageErrorMapper.format(error.localizedDescription).title
+        }
+
+        let missingIds = mappings.compactMap { row -> String? in
+            guard let resp = results[row.serverHash] else { return row.assetId }
+            return (!resp.exists || resp.inTrash == true) ? row.assetId : nil
+        }
+        if !missingIds.isEmpty {
+            tracker.clearStaleBackupMarks(assetIds: missingIds)
+        }
+        _ = await refreshPreFlightSummary(settings: settings)
+        return missingIds.isEmpty
+            ? "All \(mappings.count) tracked items confirmed in Cloud."
+            : "Found \(missingIds.count) item\(missingIds.count == 1 ? "" : "s") missing from Cloud — added back to queue."
+    }
+
     @MainActor
     func triggerStart(settings: AppSettings, scope: NightBackupScope) {
         lock.lock()
