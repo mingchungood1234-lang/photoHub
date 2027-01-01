@@ -570,7 +570,7 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
                 return .empty
             }
             let service = PhotoLibraryService()
-            let cachedServer = LocalProxyStore.shared.loadIndex(baseURL: baseURL, apiKey: apiKey)
+            let cachedServer = LocalProxyStore.shared.cachedPhotos(baseURL: baseURL, apiKey: apiKey)
             let candidates = service.scanCandidates(
                 tracker: LocalProxyTracker.shared,
                 knownServerPhotos: cachedServer,
