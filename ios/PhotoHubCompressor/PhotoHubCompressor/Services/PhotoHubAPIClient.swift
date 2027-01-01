@@ -781,14 +781,38 @@ struct DeletePhotosResult: Decodable, Sendable {
 struct UploadConfirmResponse: Decodable, Sendable {
     let success: Bool
     let canDelete: Bool?
-    let safeToDeleteLocal: Bool?
-    let storageState: String?
     let checksumVerified: Bool?
     let canReplaceWithProxy: Bool?
     let serverSha256: String?
     let hash: String?
     let savedPath: String?
     let error: String?
+    let safeToDeleteLocal: Bool?
+    let storageState: String?
+
+    init(
+        success: Bool,
+        canDelete: Bool?,
+        checksumVerified: Bool?,
+        canReplaceWithProxy: Bool?,
+        serverSha256: String?,
+        hash: String?,
+        savedPath: String?,
+        error: String?,
+        safeToDeleteLocal: Bool? = nil,
+        storageState: String? = nil
+    ) {
+        self.success = success
+        self.canDelete = canDelete
+        self.checksumVerified = checksumVerified
+        self.canReplaceWithProxy = canReplaceWithProxy
+        self.serverSha256 = serverSha256
+        self.hash = hash
+        self.savedPath = savedPath
+        self.error = error
+        self.safeToDeleteLocal = safeToDeleteLocal
+        self.storageState = storageState
+    }
 }
 
 private struct PresignResponse: Decodable {
