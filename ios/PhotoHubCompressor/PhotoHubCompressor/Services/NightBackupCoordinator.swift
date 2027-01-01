@@ -5,42 +5,102 @@ import Network
 import Photos
 import UIKit
 
-/// Centralized background task identifiers for Night Backup, derived from `Bundle.main.bundleIdentifier`
-/// so sideloaded or re-signed builds stay aligned with `$(PRODUCT_BUNDLE_IDENTIFIER)` in `Info.plist`.
+/// Centralized background task identifiers for Night Backup, resolved from the actual
+/// `BGTaskSchedulerPermittedIdentifiers` array inside `Bundle.main`'s `Info.plist`.
+///
+/// - `BGProcessingTask` (`processing`): Does NOT require matching the active bundle ID prefix, so it
+///   matches `<bundleID>.night-backup-processing` first and falls back to any exact `Info.plist`
+///   entry ending in `.night-backup-processing` (handling SideStore team-ID bundle rewrites cleanly).
+/// - `BGContinuedProcessingTask` (`continued`, iOS 26+): Apple requires an exact match starting with
+///   `<bundleID>.`. If absent (e.g. SideStore issue #1475), `continued` resolves to `nil` and Night
+///   Backup falls back cleanly to `BGProcessingTask` + Background `URLSession`.
 enum NightBackupTaskIDs {
+    struct Resolution: Equatable, Sendable {
+        let bundleIdentifier: String
+        let permittedIdentifiers: [String]
+        let processingIdentifier: String?
+        let continuedIdentifier: String?
+        let diagnosticNote: String?
+
+        var expectedContinuedIdentifier: String {
+            "\(bundleIdentifier).night-backup"
+        }
+
+        var expectedProcessingIdentifier: String {
+            "\(bundleIdentifier).night-backup-processing"
+        }
+    }
+
     static var bundleIdentifier: String {
         let raw = (Bundle.main.bundleIdentifier ?? "com.photohub.compressor")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return raw.isEmpty ? "com.photohub.compressor" : raw
     }
 
-    /// Exact `BGContinuedProcessingTaskRequest` identifier (iOS 26+).
-    static var continued: String {
-        "\(bundleIdentifier).night-backup"
-    }
-
-    /// Exact `BGProcessingTaskRequest` identifier (iOS < 26 & overnight resume wakes).
-    static var processing: String {
-        "\(bundleIdentifier).night-backup-processing"
-    }
-
     static func permittedIdentifiersInInfoPlist() -> [String] {
         (Bundle.main.object(forInfoDictionaryKey: "BGTaskSchedulerPermittedIdentifiers") as? [String]) ?? []
     }
 
-    /// Verifies both identifiers exist in the built bundle's `Info.plist` and logs a clear warning
-    /// if a sideloading tool rewrote the bundle ID without updating `BGTaskSchedulerPermittedIdentifiers`.
-    @discardableResult
-    static func validateAgainstInfoPlist() -> (continuedPermitted: Bool, processingPermitted: Bool, warning: String?) {
-        let permitted = Set(permittedIdentifiersInInfoPlist())
-        let hasContinued = permitted.contains(continued)
-        let hasProcessing = permitted.contains(processing)
-        if !hasContinued || !hasProcessing {
-            let msg = "BGTaskSchedulerPermittedIdentifiers mismatch for bundle \(bundleIdentifier) (continued=\(hasContinued), processing=\(hasProcessing)). Falling back safely to Background URLSession + foreground queue."
-            NSLog("[NightBackup] Warning: %@", msg)
-            return (hasContinued, hasProcessing, msg)
+    /// Resolves exact task identifiers from `Info.plist` at runtime.
+    static func resolve() -> Resolution {
+        let bundleId = bundleIdentifier
+        let permitted = permittedIdentifiersInInfoPlist()
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        let expectedProcessing = "\(bundleId).night-backup-processing"
+        let expectedContinued = "\(bundleId).night-backup"
+
+        // 1. BGProcessingTask does NOT require matching the active bundle ID prefix.
+        let matchedProcessing: String? = {
+            if permitted.contains(expectedProcessing) {
+                return expectedProcessing
+            }
+            return permitted.first(where: { $0.hasSuffix(".night-backup-processing") })
+        }()
+
+        // 2. BGContinuedProcessingTask (iOS 26+) MUST start with `<bundleId>.` and match Info.plist exactly.
+        let matchedContinued: String? = {
+            if permitted.contains(where: { $0 == expectedContinued && $0.hasPrefix("\(bundleId).") }) {
+                return expectedContinued
+            }
+            return nil
+        }()
+
+        var notes: [String] = []
+        if matchedProcessing == nil {
+            notes.append("No `.night-backup-processing` entry found in Info.plist `BGTaskSchedulerPermittedIdentifiers`.")
         }
-        return (true, true, nil)
+        if matchedContinued == nil {
+            let hasUnrewrittenContinued = permitted.contains(where: { $0.hasSuffix(".night-backup") })
+            if hasUnrewrittenContinued {
+                notes.append("iOS 26+ Continuous Background requires `\(expectedContinued)` in `BGTaskSchedulerPermittedIdentifiers` (SideStore issue #1475 leaves it unrewritten; using Background URLSession + BGProcessingTask instead, or add `\(expectedContinued)` to Info.plist for personal builds).")
+            } else {
+                notes.append("`\(expectedContinued)` missing from Info.plist `BGTaskSchedulerPermittedIdentifiers`.")
+            }
+        }
+
+        let note = notes.isEmpty ? nil : notes.joined(separator: " ")
+        if let note {
+            NSLog("[NightBackup] BGTask resolution (bundle=%@ processing=%@ continued=%@): %@", bundleId, matchedProcessing ?? "nil", matchedContinued ?? "nil", note)
+        }
+        return Resolution(
+            bundleIdentifier: bundleId,
+            permittedIdentifiers: permitted,
+            processingIdentifier: matchedProcessing,
+            continuedIdentifier: matchedContinued,
+            diagnosticNote: note
+        )
+    }
+
+    /// Exact matched `BGContinuedProcessingTask` identifier from `Info.plist` (or `nil` if unpermitted for this bundle ID).
+    static var continued: String? {
+        resolve().continuedIdentifier
+    }
+
+    /// Exact matched `BGProcessingTask` identifier from `Info.plist` (or `nil` if absent).
+    static var processing: String? {
+        resolve().processingIdentifier
     }
 }
 
@@ -243,6 +303,8 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
     @MainActor @Published private(set) var activeEngine: NightBackupEngine = .idle
     @MainActor @Published private(set) var currentStagingDiskBytes: Int64 = 0
     @MainActor @Published private(set) var statusBanner: String? = nil
+    @MainActor @Published private(set) var schedulerDiagnosticNote: String? = nil
+    @MainActor @Published private(set) var taskIdResolution: NightBackupTaskIDs.Resolution = NightBackupTaskIDs.resolve()
     @MainActor @Published private(set) var isOnWifi: Bool = true
     @MainActor @Published private(set) var isChargingOrFull: Bool = false
 
@@ -255,11 +317,15 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
     private var isRefillingWindow: Bool = false
     private var shouldStopStagingNewFiles: Bool = false
     private var didRegisterBGTasks: Bool = false
+    private var registeredProcessingTaskID: String? = nil
+    private var registeredContinuedTaskID: String? = nil
     private var continuedTaskRegistered: Bool = false
     private var processingTaskRegistered: Bool = false
     private var registrationWarning: String? = nil
     private var consecutiveTransientBackoffCount: Int = 0
     private var retryBackoffWorkItem: DispatchWorkItem? = nil
+    /// Coordinator-owned lifecycle task (never tied to SwiftUI modal sheet lifetime).
+    private var lifecycleTask: Task<Void, Never>? = nil
 
     // Active BGTask handles & wake continuations
     #if compiler(>=6.2)
@@ -397,7 +463,8 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
     // MARK: - Part 1: BGTaskScheduler Registration (Called Before Launch Finishes)
 
     /// Registers both `BGContinuedProcessingTask` (iOS 26+) and `BGProcessingTask` handlers
-    /// safely before app launch finishes. Never crashes on registration errors (e.g. LiveContainer).
+    /// using the exact strings resolved from `Info.plist` before app launch finishes.
+    /// Never crashes on registration errors (e.g. LiveContainer / SideStore).
     func registerBackgroundTasksOnce() {
         lock.lock()
         if didRegisterBGTasks {
@@ -407,35 +474,41 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
         didRegisterBGTasks = true
         lock.unlock()
 
-        let validation = NightBackupTaskIDs.validateAgainstInfoPlist()
-        var warnings: [String] = []
-        if let w = validation.warning {
-            warnings.append(w)
+        let resolution = NightBackupTaskIDs.resolve()
+        var notes: [String] = []
+        if let diag = resolution.diagnosticNote {
+            notes.append(diag)
         }
 
-        // 1. Register BGProcessingTask unconditionally (iOS < 26 & overnight resume wakes)
-        let procId = NightBackupTaskIDs.processing
-        let procOk = BGTaskScheduler.shared.register(
-            forTaskWithIdentifier: procId,
-            using: nil
-        ) { [weak self] task in
-            guard let bgTask = task as? BGProcessingTask else {
-                task.setTaskCompleted(success: false)
-                return
+        // 1. Register BGProcessingTask using exact matched Info.plist identifier
+        //    (BGProcessingTask does NOT require matching the active CFBundleIdentifier prefix).
+        var procOk = false
+        var matchedProcId: String? = nil
+        if let procId = resolution.processingIdentifier {
+            procOk = BGTaskScheduler.shared.register(
+                forTaskWithIdentifier: procId,
+                using: nil
+            ) { [weak self] task in
+                guard let bgTask = task as? BGProcessingTask else {
+                    task.setTaskCompleted(success: false)
+                    return
+                }
+                self?.handleProcessingTaskWake(bgTask)
             }
-            self?.handleProcessingTaskWake(bgTask)
-        }
-        if !procOk {
-            let msg = "BGProcessingTask registration returned false for \(procId)."
-            NSLog("[NightBackup] Warning: %@", msg)
-            warnings.append(msg)
+            if procOk {
+                matchedProcId = procId
+            } else {
+                let msg = "BGProcessingTask registration returned false for `\(procId)`."
+                NSLog("[NightBackup] Warning: %@", msg)
+                notes.append(msg)
+            }
         }
 
-        // 2. Register BGContinuedProcessingTask on iOS 26+ (compiled when SDK >= iOS 26 / Swift 6.2)
+        // 2. Register BGContinuedProcessingTask on iOS 26+ ONLY if exact `<bundleID>.night-backup` is in Info.plist
         var contOk = false
+        var matchedContId: String? = nil
         #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            let contId = NightBackupTaskIDs.continued
+        if #available(iOS 26.0, *), let contId = resolution.continuedIdentifier {
             contOk = BGTaskScheduler.shared.register(
                 forTaskWithIdentifier: contId,
                 using: nil
@@ -446,19 +519,30 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
                 }
                 self?.handleContinuedProcessingTaskLaunch(continuedTask)
             }
-            if !contOk {
-                let msg = "BGContinuedProcessingTask registration returned false for \(contId)."
+            if contOk {
+                matchedContId = contId
+            } else {
+                let msg = "BGContinuedProcessingTask registration returned false for `\(contId)`."
                 NSLog("[NightBackup] Warning: %@", msg)
-                warnings.append(msg)
+                notes.append(msg)
             }
         }
         #endif
 
+        let combinedNote = notes.isEmpty ? nil : notes.joined(separator: " ")
         lock.lock()
         processingTaskRegistered = procOk
+        registeredProcessingTaskID = matchedProcId
         continuedTaskRegistered = contOk
-        registrationWarning = warnings.isEmpty ? nil : warnings.joined(separator: " ")
+        registeredContinuedTaskID = matchedContId
+        registrationWarning = combinedNote
         lock.unlock()
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.taskIdResolution = resolution
+            self.schedulerDiagnosticNote = combinedNote
+        }
     }
 
     // MARK: - Environment Monitors (Wi-Fi & Charging)
@@ -602,6 +686,51 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
         return summary
     }
 
+    // MARK: - Singleton-Owned Sheet Triggers (Immune to View Dismissal Cancellation)
+
+    @MainActor
+    func triggerPreFlightRefresh(settings: AppSettings) {
+        Task.detached(priority: .userInitiated) { [weak self] in
+            _ = await self?.refreshPreFlightSummary(settings: settings)
+        }
+    }
+
+    @MainActor
+    func triggerStart(settings: AppSettings, scope: NightBackupScope) {
+        lock.lock()
+        lifecycleTask = Task.detached(priority: .userInitiated) { [weak self] in
+            await self?.startNightBackup(settings: settings, scope: scope)
+        }
+        lock.unlock()
+    }
+
+    @MainActor
+    func triggerPause() {
+        lock.lock()
+        lifecycleTask = Task.detached(priority: .userInitiated) { [weak self] in
+            await self?.pauseNightBackup()
+        }
+        lock.unlock()
+    }
+
+    @MainActor
+    func triggerResume(settings: AppSettings) {
+        lock.lock()
+        lifecycleTask = Task.detached(priority: .userInitiated) { [weak self] in
+            await self?.resumeNightBackup(settings: settings)
+        }
+        lock.unlock()
+    }
+
+    @MainActor
+    func triggerCancelAndCleanStaging() {
+        lock.lock()
+        lifecycleTask = Task.detached(priority: .userInitiated) { [weak self] in
+            await self?.cancelAndCleanStaging()
+        }
+        lock.unlock()
+    }
+
     // MARK: - Foreground Start, Pause, Resume, Cancel
 
     /// Starts an overnight Night Backup session from the user's foreground button tap.
@@ -683,18 +812,24 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
     }
 
     func pauseNightBackup() async {
+        let taskIDs = currentRegisteredTaskIDs()
         lock.lock()
         cancelRetryBackoffLocked()
         shouldStopStagingNewFiles = true
         state.pauseReason = .userPaused
+        state.lastErrorMessage = nil
         persistStateLocked()
         lock.unlock()
 
         // Cancel only active BGTask requests; keep already-staged files intact so Resume continues immediately
-        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: NightBackupTaskIDs.processing)
+        if let procId = taskIDs.processing {
+            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: procId)
+        }
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
-            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: NightBackupTaskIDs.continued)
+            if let contId = taskIDs.continued {
+                BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: contId)
+            }
             finishActiveContinuedTask(success: false)
         }
         #endif
@@ -755,6 +890,7 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
     /// Cancels an active Night Backup session, cancels its in-flight URLSession tasks,
     /// and deletes all staged files in `PhotoHubNightStaging/` without touching `LocalProxyTracker`.
     func cancelAndCleanStaging() async {
+        let taskIDs = currentRegisteredTaskIDs()
         let entriesToCancel: [NightBackupStagedEntry] = {
             lock.lock()
             defer { lock.unlock() }
@@ -766,6 +902,7 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
             state.pendingAssetIDs = []
             state.stagedEntries = []
             state.pauseReason = nil
+            state.lastErrorMessage = nil
             state.bytesRemainingEstimate = 0
             responseDataByEntryId.removeAll()
             inFlightBytesByEntryId.removeAll()
@@ -774,10 +911,14 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
         }()
 
         // Cancel scheduled BGTasks
-        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: NightBackupTaskIDs.processing)
+        if let procId = taskIDs.processing {
+            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: procId)
+        }
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
-            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: NightBackupTaskIDs.continued)
+            if let contId = taskIDs.continued {
+                BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: contId)
+            }
             finishActiveContinuedTask(success: false)
         }
         #endif
@@ -836,6 +977,12 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
 
     // MARK: - Part 3: Engine Launch, BGContinuedProcessingTask (iOS 26+) & BGProcessingTask
 
+    private func currentRegisteredTaskIDs() -> (processing: String?, continued: String?) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (registeredProcessingTaskID, registeredContinuedTaskID)
+    }
+
     private func resolvedPassiveEngine() -> NightBackupEngine {
         lock.lock()
         let procOk = processingTaskRegistered
@@ -843,7 +990,7 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
         lock.unlock()
 
         if !procOk {
-            return .foregroundFallback(reason: warn ?? "Background scheduler unavailable in this environment.")
+            return .foregroundFallback(reason: warn ?? "BGProcessingTask unavailable in this build.")
         }
         return .backgroundSessionAndProcessing
     }
@@ -854,12 +1001,12 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
         if #available(iOS 26.0, *) {
             lock.lock()
             let canUseContinued = continuedTaskRegistered
-            let regWarn = registrationWarning
+            let contId = registeredContinuedTaskID
             lock.unlock()
 
-            if canUseContinued {
+            if canUseContinued, let contId {
                 let request = BGContinuedProcessingTaskRequest(
-                    identifier: NightBackupTaskIDs.continued,
+                    identifier: contId,
                     title: "Night Backup",
                     subtitle: "Preparing \(totalCount) items..."
                 )
@@ -877,30 +1024,25 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
                     await refillRollingWindowIfNeeded()
                     return
                 } catch {
-                    let msg = "BGContinuedProcessingTask submit failed (\(error.localizedDescription)); using Background URLSession fallback."
+                    let msg = "BGContinuedProcessingTask submit failed (\(error.localizedDescription)); using Background URLSession + BGProcessingTask."
                     NSLog("[NightBackup] %@", msg)
                     await MainActor.run {
-                        activeEngine = .foregroundFallback(reason: msg)
-                        statusBanner = msg
+                        schedulerDiagnosticNote = msg
                     }
-                }
-            } else if let regWarn {
-                await MainActor.run {
-                    activeEngine = .foregroundFallback(reason: regWarn)
-                    statusBanner = regWarn
                 }
             }
         }
         #endif
 
-        // 2. iOS < 26 (or BGContinuedProcessingTask fallback): Background URLSession + BGProcessingTask
+        // 2. iOS < 26 (or when iOS 26+ continued ID wasn't rewritten by SideStore):
+        //    Background URLSession + BGProcessingTask (matched directly from Info.plist)
         let scheduleError = scheduleProcessingWake(scope: scope, earliestSeconds: 15 * 60)
         await MainActor.run {
             if let scheduleError {
                 activeEngine = .foregroundFallback(reason: scheduleError)
-                statusBanner = "Background scheduler unavailable (\(scheduleError)). Uploading with Background URLSession + active foreground window."
-            } else if case .foregroundFallback = activeEngine {
-                // Keep existing fallback reason if BGContinuedProcessingTask failed above
+                schedulerDiagnosticNote = scheduleError
+                // Never duplicate the scheduler warning into the bottom statusBanner
+                statusBanner = nil
             } else {
                 activeEngine = .backgroundSessionAndProcessing
                 statusBanner = nil
@@ -918,14 +1060,15 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
     func scheduleProcessingWake(scope: NightBackupScope, earliestSeconds: TimeInterval) -> String? {
         lock.lock()
         let procOk = processingTaskRegistered
+        let procId = registeredProcessingTaskID
         let warn = registrationWarning
         lock.unlock()
 
-        guard procOk else {
-            return warn ?? "BGProcessingTask not registered"
+        guard procOk, let procId else {
+            return warn ?? "BGProcessingTask not registered."
         }
 
-        let request = BGProcessingTaskRequest(identifier: NightBackupTaskIDs.processing)
+        let request = BGProcessingTaskRequest(identifier: procId)
         request.requiresExternalPower = scope.requireCharging
         request.requiresNetworkConnectivity = true
         request.earliestBeginDate = Date(timeIntervalSinceNow: max(60, earliestSeconds))
@@ -933,7 +1076,7 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
             try BGTaskScheduler.shared.submit(request)
             return nil
         } catch {
-            let msg = "BGProcessingTask submit failed: \(error.localizedDescription)"
+            let msg = "BGProcessingTask submit failed for `\(procId)`: \(error.localizedDescription)"
             NSLog("[NightBackup] %@", msg)
             return msg
         }
@@ -1382,6 +1525,10 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
                 handleTransientStoragePause(error: apiErr)
                 break
             } catch {
+                // Never surface spurious `-999` (`NSURLErrorCancelled`) errors or fail the asset on cancellation
+                if Self.isURLCancelledError(error) {
+                    break
+                }
                 // Network hiccup: leave asset in `pendingAssetIDs` and pause briefly with backoff
                 scheduleTransientBackoffRetry(message: error.localizedDescription)
                 break
@@ -1762,6 +1909,18 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
         lock.unlock()
     }
 
+    private static func isURLCancelledError(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        let nsErr = error as NSError
+        return nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled
+    }
+
+    private static func backgroundCancelReason(from error: Error) -> Int? {
+        let nsErr = error as NSError
+        guard nsErr.domain == NSURLErrorDomain, nsErr.code == NSURLErrorCancelled else { return nil }
+        return nsErr.userInfo[NSURLErrorBackgroundTaskCancelledReasonKey] as? Int
+    }
+
     func handleBackgroundUploadCompleted(
         entryId: String,
         response: URLResponse?,
@@ -1775,11 +1934,75 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
             return
         }
         let entry = state.stagedEntries[idx]
+        let sessionIsActive = state.isActive
+        let currentPauseReason = state.pauseReason
+        let scope = state.targetScope
         lock.unlock()
 
         let stagedURL = URL(fileURLWithPath: entry.stagedFilePath)
         let http = response as? HTTPURLResponse
         let statusCode = http?.statusCode ?? 0
+
+        // 0. Handle NSURLErrorCancelled (-999) cleanly: NEVER increment failedCount, NEVER delete staged files
+        //    (unless user explicitly tapped Cancel & Clean Staging, which already cleared stagedEntries),
+        //    and NEVER show raw "NSURLErrorDomain error -999" in red.
+        if let error, Self.isURLCancelledError(error) {
+            let cancelReason = Self.backgroundCancelReason(from: error)
+            NSLog("[NightBackup] Task cancelled (-999) for %@ (bgReason=%@, active=%d)", entry.filename, cancelReason.map(String.init) ?? "none", sessionIsActive ? 1 : 0)
+
+            guard sessionIsActive, currentPauseReason != .userPaused else {
+                // Cancelled due to Pause or Cancel: leave staged file intact if paused, clear red error
+                lock.lock()
+                if let curIdx = state.stagedEntries.firstIndex(where: { $0.entryId == entryId }) {
+                    state.stagedEntries[curIdx].taskIdentifier = nil
+                }
+                state.lastErrorMessage = nil
+                persistStateLocked()
+                lock.unlock()
+                Task { await self.publishStateToMain() }
+                return
+            }
+
+            // Requeue entry cleanly without burning retry attempts or deleting staged file
+            lock.lock()
+            if let curIdx = state.stagedEntries.firstIndex(where: { $0.entryId == entryId }) {
+                state.stagedEntries[curIdx].taskIdentifier = nil
+                state.stagedEntries[curIdx].attemptCount = max(0, state.stagedEntries[curIdx].attemptCount - 1)
+            }
+            if let reasonCode = cancelReason {
+                switch reasonCode {
+                case NSURLErrorCancelledReasonUserForceQuitApplication: // 0: app force-quit
+                    state.pauseReason = .expiredWaitingResume
+                    state.lastErrorMessage = nil
+                case NSURLErrorCancelledReasonBackgroundUpdatesDisabled: // 1: Background App Refresh disabled
+                    state.pauseReason = .expiredWaitingResume
+                    state.lastErrorMessage = "Upload interrupted because Background App Refresh is disabled."
+                case NSURLErrorCancelledReasonInsufficientSystemResources: // 2: low system resources
+                    state.pauseReason = .expiredWaitingResume
+                    state.lastErrorMessage = "Upload paused by iOS (insufficient system resources) — resuming automatically."
+                default:
+                    state.pauseReason = .expiredWaitingResume
+                    state.lastErrorMessage = "Upload paused — tap Resume to continue."
+                }
+            } else {
+                // Routine cancellation (duplicate skip, handover, view dismissal, network switch): silent requeue
+                state.lastErrorMessage = nil
+            }
+            persistStateLocked()
+            lock.unlock()
+
+            if cancelReason != nil {
+                scheduleProcessingWake(scope: scope, earliestSeconds: 5 * 60)
+                Task { await self.publishStateToMain() }
+            } else {
+                Task {
+                    await self.publishStateToMain()
+                    await self.resubmitPausedStagedEntriesIfNeeded()
+                    await self.refillRollingWindowIfNeeded()
+                }
+            }
+            return
+        }
 
         // 1. Check 503 HOME_NODE_OFFLINE / 507 STAGING_BUFFER_FULL -> keep staged file intact, pause with backoff
         if statusCode == 503 || statusCode == 507 {
@@ -1876,6 +2099,7 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
 
         lock.lock()
         consecutiveTransientBackoffCount = 0
+        state.lastErrorMessage = nil
         state.stagedEntries.removeAll { $0.entryId == entry.entryId }
         state.bytesUploaded += max(0, entry.byteSize)
         state.bytesRemainingEstimate = max(0, state.bytesRemainingEstimate - max(0, entry.byteSize))

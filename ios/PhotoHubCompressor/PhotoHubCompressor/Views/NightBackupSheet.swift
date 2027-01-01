@@ -58,7 +58,10 @@ struct NightBackupSheet: View {
                             startButtonSection
                         }
 
-                        if let banner = coordinator.statusBanner, !banner.isEmpty {
+                        if let banner = coordinator.statusBanner,
+                           !banner.isEmpty,
+                           banner != coordinator.schedulerDiagnosticNote,
+                           banner != coordinator.activeEngine.fallbackReason {
                             HStack(alignment: .top, spacing: 10) {
                                 Image(systemName: "info.circle.fill")
                                     .foregroundColor(PhotoHubPalette.orange)
@@ -87,12 +90,12 @@ struct NightBackupSheet: View {
             }
             .onAppear {
                 if !cp.isActive {
-                    Task { await coordinator.refreshPreFlightSummary(settings: settings) }
+                    coordinator.triggerPreFlightRefresh(settings: settings)
                 }
             }
             .alert("Cancel Night Backup?", isPresented: $showCancelConfirm) {
                 Button("Cancel & Clean Staging", role: .destructive) {
-                    Task { await coordinator.cancelAndCleanStaging() }
+                    coordinator.triggerCancelAndCleanStaging()
                 }
                 Button("Keep Running", role: .cancel) {}
             } message: {
@@ -136,10 +139,26 @@ struct NightBackupSheet: View {
                 .padding(.vertical, 6)
                 .background(engineBadgeColor.opacity(0.12), in: Capsule())
 
-                if let reason = coordinator.activeEngine.fallbackReason {
-                    Text(reason)
-                        .font(.caption2)
-                        .foregroundColor(PhotoHubPalette.muted)
+                let diagNote = coordinator.activeEngine.fallbackReason ?? coordinator.schedulerDiagnosticNote
+                if let diagNote, !diagNote.isEmpty {
+                    let res = coordinator.taskIdResolution
+                    let plistList = res.permittedIdentifiers.isEmpty
+                        ? "(none)"
+                        : res.permittedIdentifiers.joined(separator: ", ")
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(diagNote)
+                            .font(.caption2)
+                            .foregroundColor(PhotoHubPalette.muted)
+                        Text("Bundle ID: \(res.bundleIdentifier)")
+                            .font(.caption2.monospaced())
+                            .foregroundColor(PhotoHubPalette.muted)
+                        Text("Info.plist BGTask IDs: \(plistList)")
+                            .font(.caption2.monospaced())
+                            .foregroundColor(PhotoHubPalette.muted)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(PhotoHubPalette.canvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
             }
         }
@@ -175,7 +194,7 @@ struct NightBackupSheet: View {
                     .foregroundColor(PhotoHubPalette.muted)
                 Spacer()
                 Button {
-                    Task { await coordinator.refreshPreFlightSummary(settings: settings) }
+                    coordinator.triggerPreFlightRefresh(settings: settings)
                 } label: {
                     if coordinator.isScanningPreFlight {
                         ProgressView().scaleEffect(0.75)
@@ -304,9 +323,7 @@ struct NightBackupSheet: View {
                 windowLimitMB: windowLimitMB,
                 batterySaverDiscretionary: batterySaverDiscretionary
             )
-            Task {
-                await coordinator.startNightBackup(settings: settings, scope: scope)
-            }
+            coordinator.triggerStart(settings: settings, scope: scope)
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: "moon.stars.fill")
@@ -398,7 +415,7 @@ struct NightBackupSheet: View {
         VStack(spacing: 10) {
             if cp.pauseReason != nil {
                 Button {
-                    Task { await coordinator.resumeNightBackup(settings: settings) }
+                    coordinator.triggerResume(settings: settings)
                 } label: {
                     Label("Resume Night Backup", systemImage: "play.fill")
                         .font(.subheadline.weight(.bold))
@@ -407,7 +424,7 @@ struct NightBackupSheet: View {
                 .buttonStyle(PhotoHubPrimaryButtonStyle())
             } else {
                 Button {
-                    Task { await coordinator.pauseNightBackup() }
+                    coordinator.triggerPause()
                 } label: {
                     Label("Pause", systemImage: "pause.fill")
                         .font(.subheadline.weight(.bold))

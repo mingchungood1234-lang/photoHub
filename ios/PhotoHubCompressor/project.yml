@@ -24,6 +24,12 @@ targets:
         UIBackgroundModes:
           - processing
           - fetch
+        # Keep only exact BGTask identifiers with registered handlers.
+        # Note: For personal SideStore builds affected by SideStore #1475 (where SideStore appends
+        # .<TEAM_ID> to CFBundleIdentifier without rewriting BGTaskSchedulerPermittedIdentifiers),
+        # BGProcessingTask still matches `*.night-backup-processing` automatically; to also enable
+        # iOS 26+ BGContinuedProcessingTask on older SideStore, add
+        # `com.photohub.compressor.<TEAM_ID>.night-backup` below.
         BGTaskSchedulerPermittedIdentifiers:
           - com.photohub.compressor.nightlyBackup
           - com.photohub.compressor.autoUploadRefresh
