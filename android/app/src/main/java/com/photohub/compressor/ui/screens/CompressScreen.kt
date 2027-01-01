@@ -373,6 +373,88 @@ fun CompressScreen(
                     }
                 )
 
+                MoreToolRow(
+                    icon = Icons.Rounded.CloudDone,
+                    title = if (uiState.isReverifyingCloud) "Re-verifying Against Cloud…" else "Re-verify Against Cloud",
+                    subtitle = uiState.reverifyStatusMessage
+                        ?: "Check tracked backups against Cloud to catch any missing items",
+                    enabled = !uiState.isReverifyingCloud && !uiState.isProcessing && settingsState.isSignedIn,
+                    onClick = {
+                        viewModel.reverifyAgainstCloud()
+                    }
+                )
+
+                uiState.reconciliationBreakdown?.takeIf { it.foundOnPhone > 0 }?.let { bd ->
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "Backup Summary",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text("Found on Phone", style = MaterialTheme.typography.bodySmall)
+                                Text("${bd.foundOnPhone}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
+                            }
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text("Safely Backed Up", style = MaterialTheme.typography.bodySmall)
+                                Text("${bd.safelyBackedUp}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold, color = PhotoHubMint)
+                            }
+                            if (bd.finishingOrWaiting > 0) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("Finishing Backup / Waiting", style = MaterialTheme.typography.bodySmall)
+                                    Text("${bd.finishingOrWaiting}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold, color = PhotoHubOrange)
+                                }
+                            }
+                            if (bd.matchedDuplicates > 0) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("Matched Existing Copy (Duplicates)", style = MaterialTheme.typography.bodySmall)
+                                    Text("${bd.matchedDuplicates}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
+                                }
+                                Text(
+                                    text = "Identical copies on your phone share one copy in Cloud.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (bd.skippedCount > 0 || bd.isLimitedAccess) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("Skipped", style = MaterialTheme.typography.bodySmall)
+                                    Text(
+                                        text = if (bd.skippedCount > 0) "${bd.skippedCount}" else "Limited",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = PhotoHubAmber
+                                    )
+                                }
+                                bd.skippedSummary?.let { reason ->
+                                    Text(
+                                        text = reason,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            if (bd.failedCount > 0) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("Needs Retry", style = MaterialTheme.typography.bodySmall)
+                                    Text("${bd.failedCount}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.error)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
 
                 MoreToolRow(

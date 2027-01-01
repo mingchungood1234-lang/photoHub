@@ -24,8 +24,11 @@ import com.photohub.compressor.BuildConfig
 import com.photohub.compressor.data.PhotoCandidate
 import com.photohub.compressor.data.PhotoCompressionState
 import com.photohub.compressor.data.ServerPhoto
+import com.photohub.compressor.sync.BackupReconciliationBreakdown
+import com.photohub.compressor.sync.BackupReconciliationCalculator
 import com.photohub.compressor.sync.LocalProxyTracker
 import com.photohub.compressor.sync.ReconciledProxyLink
+import com.photohub.compressor.sync.ScannedLibraryItemDescriptor
 import com.photohub.compressor.sync.ScannerPolicy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -926,6 +929,99 @@ class MediaLibraryService(private val context: Context) {
         }
 
         return candidates
+    }
+
+    /**
+     * Scans Android MediaStore across all folders (images + videos) and computes a plain-language
+     * reconciliation breakdown explaining phone count vs. backed-up copies, duplicates, waiting items,
+     * zero-byte/pending files, and Android 14+ limited photo permission.
+     */
+    fun buildBackupReconciliationBreakdown(
+        tracker: LocalProxyTracker,
+        knownServerPhotos: List<ServerPhoto> = emptyList(),
+        failedAssetIds: Set<String> = emptySet()
+    ): BackupReconciliationBreakdown {
+        val level = currentAccessLevel()
+        if (level == MediaAccessLevel.DENIED) {
+            return BackupReconciliationBreakdown()
+        }
+        val resolver = context.contentResolver
+        val collection = MediaStore.Files.getContentUri("external")
+        val projection = arrayOf(
+            MediaStore.Files.FileColumns._ID,
+            MediaStore.Files.FileColumns.MEDIA_TYPE,
+            MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.SIZE
+        )
+        val trashClause = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            " AND COALESCE(${MediaStore.MediaColumns.IS_TRASHED}, 0) = 0"
+        } else {
+            ""
+        }
+        val pendingColNeeded = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+        val fullProjection = if (pendingColNeeded) {
+            projection + MediaStore.MediaColumns.IS_PENDING
+        } else {
+            projection
+        }
+        val selection = "(${MediaStore.Files.FileColumns.MEDIA_TYPE} = ? OR ${MediaStore.Files.FileColumns.MEDIA_TYPE} = ?)$trashClause"
+        val args = arrayOf(
+            MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE.toString(),
+            MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString()
+        )
+
+        val descriptors = mutableListOf<ScannedLibraryItemDescriptor>()
+        runCatching {
+            resolver.query(collection, fullProjection, selection, args, null)?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
+                val typeCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MEDIA_TYPE)
+                val nameCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
+                val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
+                val pendingCol = if (pendingColNeeded) cursor.getColumnIndex(MediaStore.MediaColumns.IS_PENDING) else -1
+
+                while (cursor.moveToNext()) {
+                    val id = cursor.getLong(idCol)
+                    val mediaType = cursor.getInt(typeCol)
+                    val isVideo = (mediaType == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO)
+                    val assetId = ContentUris.withAppendedId(
+                        if (isVideo) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                        id
+                    ).toString()
+                    val sizeBytes = cursor.getLong(sizeCol)
+                    val isPending = pendingCol >= 0 && !cursor.isNull(pendingCol) && cursor.getInt(pendingCol) != 0
+                    val displayName = cursor.getString(nameCol).orEmpty()
+                    val tracked = tracker.shouldSkipAsset(assetId, policy = ScannerPolicy.AutoBackup, skipBackedUpOriginals = true)
+                    val masterHash = if (tracked) tracker.anyMasterHash(assetId) else null
+                    val proxyMatch = if (!tracked) ProxyGenerator.extractMasterHashPrefix(displayName) else null
+
+                    descriptors.add(
+                        ScannedLibraryItemDescriptor(
+                            assetId = assetId,
+                            isTrackedBackedUp = tracked,
+                            trackedServerHash = masterHash,
+                            isProxyFilenameMatch = proxyMatch != null,
+                            proxyPrefixKey = proxyMatch,
+                            isZeroByteOrPending = isPending || sizeBytes <= 0L,
+                            isFailed = assetId in failedAssetIds
+                        )
+                    )
+                }
+            }
+        }
+
+        val serverFinishing = knownServerPhotos
+            .filter { p ->
+                val st = (p.storageState ?: "synced").lowercase(Locale.ROOT)
+                st == "staged" || st == "syncing"
+            }
+            .map { it.hash.lowercase(Locale.ROOT) }
+            .toSet()
+
+        return BackupReconciliationCalculator.compute(
+            items = descriptors,
+            serverFinishingHashes = serverFinishing,
+            isLimitedAccess = level == MediaAccessLevel.LIMITED_ACCESS
+        )
     }
 
     fun fetchLiveAssetIds(assetIds: List<String>): List<Uri> {

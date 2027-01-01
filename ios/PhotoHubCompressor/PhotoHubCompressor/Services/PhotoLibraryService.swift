@@ -58,6 +58,41 @@ struct ExportedLivePairedVideo {
     let mimeType: String
 }
 
+struct BackupReconciliationBreakdown: Equatable, Sendable {
+    let foundOnPhone: Int
+    let safelyBackedUp: Int
+    let finishingOrWaiting: Int
+    let matchedDuplicates: Int
+    let skippedHiddenCount: Int
+    let isLimitedAccess: Bool
+    let failedCount: Int
+
+    var skippedCount: Int {
+        skippedHiddenCount
+    }
+
+    var skippedSummary: String? {
+        var parts: [String] = []
+        if skippedHiddenCount > 0 {
+            parts.append("\(skippedHiddenCount) in Hidden album")
+        }
+        if isLimitedAccess {
+            parts.append("Limited Photos Access enabled")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    static let empty = BackupReconciliationBreakdown(
+        foundOnPhone: 0,
+        safelyBackedUp: 0,
+        finishingOrWaiting: 0,
+        matchedDuplicates: 0,
+        skippedHiddenCount: 0,
+        isLimitedAccess: false,
+        failedCount: 0
+    )
+}
+
 enum PhotoDeleteOutcome {
     case deleted([String])
     case cancelledByUser
@@ -766,9 +801,8 @@ final class PhotoLibraryService {
             PHAssetMediaType.video.rawValue
         )
         fetchOptions.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: oldestFirst)]
-        if let maxInspect, maxInspect > 0, !oldestFirst {
-            fetchOptions.fetchLimit = maxInspect
-        }
+        // Do NOT set `fetchOptions.fetchLimit = maxInspect`: tracked newer items would cut off
+        // older unbacked-up items before the loop ever reaches them. The loop below caps `inspectedNonTracked`.
         let assets = PHAsset.fetchAssets(with: fetchOptions)
 
         var candidates: [PhotoCandidate] = []
@@ -875,6 +909,92 @@ final class PhotoLibraryService {
         }
 
         return candidates
+    }
+
+    /// Computes a plain-language reconciliation breakdown explaining how phone Photos items map to
+    /// backed-up Cloud copies, duplicates, waiting items, Hidden items, and permission limits.
+    func buildBackupReconciliationBreakdown(
+        tracker: LocalProxyTracker,
+        knownServerPhotos: [ServerPhoto] = [],
+        failedCount: Int = 0
+    ) -> BackupReconciliationBreakdown {
+        let auth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard auth == .authorized || auth == .limited else {
+            return .empty
+        }
+
+        let visibleOpts = PHFetchOptions()
+        visibleOpts.includeHiddenAssets = false
+        visibleOpts.predicate = NSPredicate(
+            format: "mediaType == %d OR mediaType == %d",
+            PHAssetMediaType.image.rawValue,
+            PHAssetMediaType.video.rawValue
+        )
+        let visibleAssets = PHAsset.fetchAssets(with: visibleOpts)
+
+        let allWithHiddenOpts = PHFetchOptions()
+        allWithHiddenOpts.includeHiddenAssets = true
+        allWithHiddenOpts.predicate = visibleOpts.predicate
+        let allWithHiddenAssets = PHAsset.fetchAssets(with: allWithHiddenOpts)
+        let hiddenCount = max(0, allWithHiddenAssets.count - visibleAssets.count)
+
+        let serverFinishingHashes = Set(
+            knownServerPhotos
+                .filter { p in
+                    let st = (p.storageState ?? "synced").lowercased()
+                    return st == "staged" || st == "syncing"
+                }
+                .map { $0.hash.lowercased() }
+        )
+
+        var seenUniqueBackedUpHashes = Set<String>()
+        var backedUpUniqueCount = 0
+        var duplicateLocalCount = 0
+        var waitingCount = 0
+
+        for i in 0..<visibleAssets.count {
+            autoreleasepool {
+                let asset = visibleAssets.object(at: i)
+                let localId = asset.localIdentifier
+                if tracker.shouldSkipAsset(assetId: localId, policy: .autoBackup, skipBackedUpOriginals: true) {
+                    if let master = tracker.anyMasterLookup(forAssetId: localId)?.masterHash.lowercased(), !master.isEmpty {
+                        if seenUniqueBackedUpHashes.insert(master).inserted {
+                            if serverFinishingHashes.contains(master) {
+                                waitingCount += 1
+                            } else {
+                                backedUpUniqueCount += 1
+                            }
+                        } else {
+                            duplicateLocalCount += 1
+                        }
+                    } else {
+                        backedUpUniqueCount += 1
+                    }
+                    return
+                }
+                let info = Self.inspectAssetResources(for: asset)
+                if let match = info.proxyMatch {
+                    let proxyKey = "proxy:\(match.prefix)"
+                    if seenUniqueBackedUpHashes.insert(proxyKey).inserted {
+                        backedUpUniqueCount += 1
+                    } else {
+                        duplicateLocalCount += 1
+                    }
+                    return
+                }
+                waitingCount += 1
+            }
+        }
+
+        return BackupReconciliationBreakdown(
+            foundOnPhone: visibleAssets.count,
+            safelyBackedUp: backedUpUniqueCount,
+            finishingOrWaiting: waitingCount,
+            matchedDuplicates: duplicateLocalCount,
+            skippedHiddenCount: hiddenCount,
+            isLimitedAccess: auth == .limited,
+            failedCount: max(0, failedCount)
+        )
     }
 
     static func estimateBytes(for asset: PHAsset) -> Int64 {

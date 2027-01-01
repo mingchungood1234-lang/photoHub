@@ -1699,19 +1699,24 @@ class HashIndex {
   }
 
   _getUniqueMasterRecords({ includeTrashed = false, onlyTrashed = false, includePairedVideos = false } = {}) {
-    const seenPaths = new Set();
+    const seenCanonicalHashes = new Set();
     const list = [];
     for (const [key, entry] of this.records.entries()) {
-      if (!entry || !entry.relativePath) continue;
-      if (!includePairedVideos && entry.assetRole === 'paired_video') continue;
+      if (!entry) continue;
+      const effectivePath = entry.relativePath || entry.nodePath || entry.stagingPath || '';
+      if (!effectivePath) continue;
+      const isGenuinePairedVideo =
+        entry.assetRole === 'paired_video' &&
+        Boolean(entry.liveGroupId || entry.primaryPhotoHash || entry.contentIdentifier);
+      if (!includePairedVideos && isGenuinePairedVideo) continue;
       const isTrashed = Boolean(entry.deletedAt);
       if (onlyTrashed && !isTrashed) continue;
       if (!includeTrashed && !onlyTrashed && isTrashed) continue;
-      // Skip alias keys (where key != diskHash) so each photo appears once
+      // Skip alias keys (where key != diskHash) so each distinct SHA-256 photo appears once
       const canonicalHash = (entry.diskHash || entry.hash || key).toLowerCase();
       if (key !== canonicalHash && this.records.has(canonicalHash)) continue;
-      if (seenPaths.has(entry.relativePath)) continue;
-      seenPaths.add(entry.relativePath);
+      if (seenCanonicalHashes.has(canonicalHash)) continue;
+      seenCanonicalHashes.add(canonicalHash);
       list.push({ key, canonicalHash, entry });
     }
     return list;
@@ -1734,13 +1739,20 @@ class HashIndex {
     for (const { entry } of unique) {
       const m = Number(entry.size) || 0;
       const p = (Number(entry.proxySize) || 0) + (Number(entry.videoProxySize) || 0);
+      const isPairedCompanion =
+        entry.assetRole === 'paired_video' &&
+        Boolean(entry.liveGroupId || entry.primaryPhotoHash || entry.contentIdentifier);
       mastersBytes += m;
       proxiesBytes += p;
       if (entry.deletedAt) {
-        trashItemCount += 1;
+        if (!isPairedCompanion) {
+          trashItemCount += 1;
+        }
         trashBytes += m + p;
       } else {
-        activeItemCount += 1;
+        if (!isPairedCompanion) {
+          activeItemCount += 1;
+        }
         const hasProxy = Boolean(
           entry.proxyHash || entry.proxyRelativePath || entry.videoProxyRelativePath
         );

@@ -19,10 +19,14 @@ import com.photohub.compressor.network.DownloadRangePlanner
 import com.photohub.compressor.network.PhotoHubApiClient
 import java.util.concurrent.atomic.AtomicInteger
 import com.photohub.compressor.provider.PhotoHubDocumentIdParser
+import com.photohub.compressor.sync.BackupReconciliationCalculator
+import com.photohub.compressor.sync.CloudReverificationPlanner
 import com.photohub.compressor.sync.CoexistingAssetTrackerIndex
+import com.photohub.compressor.sync.ScannedLibraryItemDescriptor
 import com.photohub.compressor.sync.ScannerPolicy
 import com.photohub.compressor.sync.SpaceSavedCalculator
 import com.photohub.compressor.sync.TrackedAssetOrigin
+import com.photohub.compressor.sync.TrackedBackupMapping
 import com.photohub.compressor.sync.TrackedLocalAssetRow
 import com.photohub.compressor.sync.TrackedProxySizeEntry
 import com.photohub.compressor.sync.evaluateScannerSkip
@@ -802,5 +806,85 @@ class PhotoHubUnitTest {
             com.photohub.compressor.network.ApiHttpException(503, "Node down", "HOME_NODE_OFFLINE")
         )
         assertTrue(offlineMsg.contains("Home Server offline", ignoreCase = true))
+    }
+
+    @Test
+    fun `reconciliation breakdown accounts cleanly for backed up, duplicates, finishing, skipped, and failed items`() {
+        val hashA = "a".repeat(64)
+        val hashB = "b".repeat(64)
+        val hashStaged = "c".repeat(64)
+
+        val scanned = listOf(
+            // Unique backed up original
+            ScannedLibraryItemDescriptor("uri/1", isTrackedBackedUp = true, trackedServerHash = hashA),
+            // Local duplicate sharing hashA -> counted under matchedDuplicates, not double-counted as backedUp
+            ScannedLibraryItemDescriptor("uri/2", isTrackedBackedUp = true, trackedServerHash = hashA),
+            // Another unique backed up item via filename proxy match
+            ScannedLibraryItemDescriptor("uri/3", isTrackedBackedUp = false, isProxyFilenameMatch = true, proxyPrefixKey = "deadbeef12345678"),
+            // Item tracked locally but still staged on server -> counted under finishingOrWaiting
+            ScannedLibraryItemDescriptor("uri/4", isTrackedBackedUp = true, trackedServerHash = hashStaged),
+            // New unbacked item waiting for upload
+            ScannedLibraryItemDescriptor("uri/5", isTrackedBackedUp = false),
+            // Zero-byte / IS_PENDING skipped file
+            ScannedLibraryItemDescriptor("uri/6", isTrackedBackedUp = false, isZeroByteOrPending = true),
+            // Failed upload needing retry
+            ScannedLibraryItemDescriptor("uri/7", isTrackedBackedUp = false, isFailed = true),
+            // Unique backed up item hashB
+            ScannedLibraryItemDescriptor("uri/8", isTrackedBackedUp = true, trackedServerHash = hashB)
+        )
+
+        val bd = BackupReconciliationCalculator.compute(
+            items = scanned,
+            serverFinishingHashes = setOf(hashStaged),
+            isLimitedAccess = true
+        )
+
+        assertEquals(8, bd.foundOnPhone)
+        assertEquals(3, bd.safelyBackedUp) // hashA + proxy + hashB
+        assertEquals(2, bd.finishingOrWaiting) // hashStaged + uri/5
+        assertEquals(1, bd.matchedDuplicates) // duplicate uri/2
+        assertEquals(1, bd.skippedCount) // uri/6
+        assertEquals(1, bd.failedCount) // uri/7
+        assertEquals(bd.foundOnPhone, bd.accountedTotal)
+        assertTrue(bd.isLimitedAccess)
+        assertTrue(bd.skippedSummary.orEmpty().contains("Limited"))
+    }
+
+    @Test
+    fun `re-verify against cloud re-queues missing or trashed items while keeping confirmed items skipped`() {
+        val hashPresent = "1".repeat(64)
+        val hashMissing = "2".repeat(64)
+        val hashTrashed = "3".repeat(64)
+        val hashProxy = "4".repeat(64)
+
+        val mappings = listOf(
+            TrackedBackupMapping("uri/present", hashPresent, TrackedAssetOrigin.BACKED_UP_ORIGINAL),
+            TrackedBackupMapping("uri/missing", hashMissing, TrackedAssetOrigin.BACKED_UP_ORIGINAL),
+            TrackedBackupMapping("uri/missing-restored", hashMissing, TrackedAssetOrigin.RESTORED_ORIGINAL),
+            TrackedBackupMapping("uri/trashed", hashTrashed, TrackedAssetOrigin.BACKED_UP_ORIGINAL),
+            // Generated proxies must NEVER be unmarked for re-upload
+            TrackedBackupMapping("uri/proxy", hashProxy, TrackedAssetOrigin.GENERATED_PROXY)
+        )
+
+        val hashesToCheck = CloudReverificationPlanner.uniqueHashesToCheck(mappings)
+        assertEquals(listOf(hashPresent, hashMissing, hashTrashed), hashesToCheck)
+
+        val missingIds = CloudReverificationPlanner.findMissingAssetIds(
+            mappings = mappings,
+            serverExistsByHash = mapOf(
+                hashPresent to true,
+                hashMissing to false,
+                hashTrashed to true,
+                hashProxy to false
+            ),
+            serverInTrashByHash = mapOf(
+                hashPresent to false,
+                hashTrashed to true
+            )
+        )
+
+        assertEquals(listOf("uri/missing", "uri/missing-restored", "uri/trashed"), missingIds)
+        assertFalse("Confirmed item must stay skipped", "uri/present" in missingIds)
+        assertFalse("Generated proxy must never be unmarked", "uri/proxy" in missingIds)
     }
 }

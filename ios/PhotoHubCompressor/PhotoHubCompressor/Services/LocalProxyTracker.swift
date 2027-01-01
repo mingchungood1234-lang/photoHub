@@ -73,6 +73,7 @@ final class LocalProxyTracker {
     private let restoredMastersKey = "photohub_restored_master_hashes"
     private let restoredAssetToMasterKey = "photohub_restored_asset_to_master"
     private let uploadedOriginalMasterToAssetKey = "photohub_uploaded_original_master_to_asset"
+    private let uploadedOriginalAssetToMasterKey = "photohub_uploaded_original_asset_to_master"
     private let pendingProtectionSyncKey = "photohub_pending_protection_sync_masters"
     private let masterSizeBytesKey = "photohub_proxy_master_size_bytes"
     private let proxySizeBytesKey = "photohub_proxy_local_size_bytes"
@@ -93,6 +94,7 @@ final class LocalProxyTracker {
     private var restoredAssetToMaster: [String: String]
     private var restoredMasterToAssetIds: [String: [String]]
     private var uploadedOriginalMasterToAsset: [String: String]
+    private var uploadedOriginalAssetToMaster: [String: String]
     private var uploadedOriginalAssetIds: Set<String>
     private var pendingProtectionSyncMasters: Set<String>
     private var masterSizeBytesByHash: [String: Int64]
@@ -132,7 +134,14 @@ final class LocalProxyTracker {
         self.restoredMasterToAssetIds = reverseRestored
         let uploadedMap = defaults.dictionary(forKey: uploadedOriginalMasterToAssetKey) as? [String: String] ?? [:]
         self.uploadedOriginalMasterToAsset = uploadedMap
-        self.uploadedOriginalAssetIds = Set(uploadedMap.values.filter { !$0.isEmpty })
+        var uploadedByAsset = defaults.dictionary(forKey: uploadedOriginalAssetToMasterKey) as? [String: String] ?? [:]
+        for (master, assetId) in uploadedMap where !master.isEmpty && !assetId.isEmpty {
+            if uploadedByAsset[assetId] == nil {
+                uploadedByAsset[assetId] = master.lowercased()
+            }
+        }
+        self.uploadedOriginalAssetToMaster = uploadedByAsset
+        self.uploadedOriginalAssetIds = Set(uploadedMap.values.filter { !$0.isEmpty }).union(uploadedByAsset.keys.filter { !$0.isEmpty })
         self.pendingProtectionSyncMasters = Set(defaults.stringArray(forKey: pendingProtectionSyncKey) ?? [])
         self.masterSizeBytesByHash = Self.loadInt64Map(defaults: defaults, key: masterSizeBytesKey)
         self.proxySizeBytesByAsset = Self.loadInt64Map(defaults: defaults, key: proxySizeBytesKey)
@@ -358,6 +367,9 @@ final class LocalProxyTracker {
         }
         if let restored = restoredAssetToMaster[assetId], !restored.isEmpty {
             return (restored, nil)
+        }
+        if let uploadedMaster = uploadedOriginalAssetToMaster[assetId], !uploadedMaster.isEmpty {
+            return (uploadedMaster, nil)
         }
         if uploadedOriginalAssetIds.contains(assetId) {
             for (master, mappedId) in uploadedOriginalMasterToAsset where mappedId == assetId {
@@ -770,6 +782,10 @@ final class LocalProxyTracker {
         guard !normMaster.isEmpty, !cleanId.isEmpty else { return }
         lock.lock()
         uploadedOriginalAssetIds.insert(cleanId)
+        if uploadedOriginalAssetToMaster[cleanId] != normMaster {
+            uploadedOriginalAssetToMaster[cleanId] = normMaster
+            defaults.set(uploadedOriginalAssetToMaster, forKey: uploadedOriginalAssetToMasterKey)
+        }
         if assetOriginById[cleanId] == nil {
             assetOriginById[cleanId] = TrackedAssetOrigin.backedUpOriginal.rawValue
             defaults.set(assetOriginById, forKey: assetOriginByIdKey)
@@ -778,6 +794,102 @@ final class LocalProxyTracker {
             uploadedOriginalMasterToAsset[normMaster] = cleanId
             defaults.set(uploadedOriginalMasterToAsset, forKey: uploadedOriginalMasterToAssetKey)
         }
+        lock.unlock()
+    }
+
+    /// Returns all locally tracked `backedUpOriginal` and `restoredOriginal` asset->serverHash mappings
+    /// so "Re-verify Against Cloud" can batch-check them against `POST /api/check`.
+    func allBackedUpAndRestoredAssetMappings() -> [(assetId: String, serverHash: String, origin: TrackedAssetOrigin)] {
+        lock.lock()
+        defer { lock.unlock() }
+        var out: [(assetId: String, serverHash: String, origin: TrackedAssetOrigin)] = []
+        var seen = Set<String>()
+
+        for (assetId, rawMaster) in restoredAssetToMaster {
+            let cleanId = assetId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let norm = rawMaster.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !cleanId.isEmpty, !norm.isEmpty, seen.insert(cleanId).inserted else { continue }
+            out.append((cleanId, norm, .restoredOriginal))
+        }
+        for (assetId, rawMaster) in uploadedOriginalAssetToMaster {
+            let cleanId = assetId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let norm = rawMaster.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !cleanId.isEmpty, !norm.isEmpty, seen.insert(cleanId).inserted else { continue }
+            out.append((cleanId, norm, .backedUpOriginal))
+        }
+        for (rawMaster, assetId) in uploadedOriginalMasterToAsset {
+            let cleanId = assetId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let norm = rawMaster.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !cleanId.isEmpty, !norm.isEmpty, seen.insert(cleanId).inserted else { continue }
+            out.append((cleanId, norm, .backedUpOriginal))
+        }
+        return out
+    }
+
+    /// Safely clears stale local `backedUpOriginal` / `restoredOriginal` marks for items confirmed missing
+    /// on the server during "Re-verify Against Cloud", without touching local files or `generatedProxy` entries.
+    func clearStaleBackupMarks(assetIds targetIds: [String]) {
+        let idSet = Set(targetIds.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        guard !idSet.isEmpty else { return }
+        lock.lock()
+        var dirtyUploadedMap = false
+        var dirtyUploadedAssetMap = false
+        var dirtyRestoredIds = false
+        var dirtyRestoredMap = false
+        var dirtyRestoredMasters = false
+        var dirtyOrigins = false
+        var dirtyHandled = false
+
+        for id in idSet {
+            // Never unmark a generated compressed proxy (would re-upload tiny proxy as an original)
+            if assetIds.contains(id) { continue }
+
+            uploadedOriginalAssetIds.remove(id)
+            if let oldMaster = uploadedOriginalAssetToMaster.removeValue(forKey: id) {
+                dirtyUploadedAssetMap = true
+                if autoHandledPhotosMasters.remove(oldMaster.lowercased()) != nil {
+                    dirtyHandled = true
+                }
+            }
+            if restoredAssetIds.remove(id) != nil {
+                dirtyRestoredIds = true
+            }
+            if let restoredMaster = restoredAssetToMaster.removeValue(forKey: id) {
+                dirtyRestoredMap = true
+                let norm = restoredMaster.lowercased()
+                if var list = restoredMasterToAssetIds[norm] {
+                    list.removeAll { $0 == id }
+                    if list.isEmpty {
+                        restoredMasterToAssetIds.removeValue(forKey: norm)
+                        if restoredMasterHashes.remove(norm) != nil {
+                            dirtyRestoredMasters = true
+                        }
+                    } else {
+                        restoredMasterToAssetIds[norm] = list
+                    }
+                }
+            }
+            if let origin = assetOriginById[id], origin != TrackedAssetOrigin.generatedProxy.rawValue {
+                assetOriginById.removeValue(forKey: id)
+                dirtyOrigins = true
+            }
+        }
+
+        for (master, mappedId) in Array(uploadedOriginalMasterToAsset) where idSet.contains(mappedId) {
+            uploadedOriginalMasterToAsset.removeValue(forKey: master)
+            dirtyUploadedMap = true
+            if autoHandledPhotosMasters.remove(master.lowercased()) != nil {
+                dirtyHandled = true
+            }
+        }
+
+        if dirtyUploadedMap { defaults.set(uploadedOriginalMasterToAsset, forKey: uploadedOriginalMasterToAssetKey) }
+        if dirtyUploadedAssetMap { defaults.set(uploadedOriginalAssetToMaster, forKey: uploadedOriginalAssetToMasterKey) }
+        if dirtyRestoredIds { defaults.set(Array(restoredAssetIds), forKey: restoredAssetIdsKey) }
+        if dirtyRestoredMap { defaults.set(restoredAssetToMaster, forKey: restoredAssetToMasterKey) }
+        if dirtyRestoredMasters { defaults.set(Array(restoredMasterHashes), forKey: restoredMastersKey) }
+        if dirtyOrigins { defaults.set(assetOriginById, forKey: assetOriginByIdKey) }
+        if dirtyHandled { defaults.set(Array(autoHandledPhotosMasters), forKey: autoHandledPhotosKey) }
         lock.unlock()
     }
 
@@ -926,11 +1038,16 @@ final class LocalProxyTracker {
             }
         }
 
+        var dirtyUploadedAssetMap = false
         for item in uploadedOriginals {
             let cleanId = item.assetId.trimmingCharacters(in: .whitespacesAndNewlines)
             let normMaster = item.masterHash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard !cleanId.isEmpty, !normMaster.isEmpty else { continue }
             uploadedOriginalAssetIds.insert(cleanId)
+            if uploadedOriginalAssetToMaster[cleanId] != normMaster {
+                uploadedOriginalAssetToMaster[cleanId] = normMaster
+                dirtyUploadedAssetMap = true
+            }
             if uploadedOriginalMasterToAsset[normMaster] != cleanId {
                 uploadedOriginalMasterToAsset[normMaster] = cleanId
                 dirtyUploadedOriginals = true
@@ -945,6 +1062,7 @@ final class LocalProxyTracker {
         if dirtyProxyHashToMaster { defaults.set(proxyHashToMaster, forKey: proxyHashToMasterKey) }
         if dirtyAssetToFilename { defaults.set(assetToFilename, forKey: assetToFilenameKey) }
         if dirtyUploadedOriginals { defaults.set(uploadedOriginalMasterToAsset, forKey: uploadedOriginalMasterToAssetKey) }
+        if dirtyUploadedAssetMap { defaults.set(uploadedOriginalAssetToMaster, forKey: uploadedOriginalAssetToMasterKey) }
     }
 
     /// Unified local `PHAsset` resolver for `masterHash`, checking:
@@ -998,6 +1116,7 @@ final class LocalProxyTracker {
             if assetToMaster.removeValue(forKey: id) != nil { dirtyAssetToMaster = true }
             proxySizeBytesByAsset.removeValue(forKey: id)
             uploadedOriginalAssetIds.remove(id)
+            if uploadedOriginalAssetToMaster.removeValue(forKey: id) != nil { dirtyUploaded = true }
         }
         if !normMaster.isEmpty {
             if let mappedProxy = masterToAssetId[normMaster], staleSet.contains(mappedProxy) {
@@ -1013,7 +1132,10 @@ final class LocalProxyTracker {
         if dirtyAssets { defaults.set(Array(assetIds), forKey: assetIdsKey) }
         if dirtyAssetToMaster { defaults.set(assetToMaster, forKey: assetToMasterKey) }
         if dirtyMasterToAsset { defaults.set(masterToAssetId, forKey: masterToAssetKey) }
-        if dirtyUploaded { defaults.set(uploadedOriginalMasterToAsset, forKey: uploadedOriginalMasterToAssetKey) }
+        if dirtyUploaded {
+            defaults.set(uploadedOriginalMasterToAsset, forKey: uploadedOriginalMasterToAssetKey)
+            defaults.set(uploadedOriginalAssetToMaster, forKey: uploadedOriginalAssetToMasterKey)
+        }
         if dirtyAssets || dirtyAssetToMaster || dirtyMasterToAsset {
             recomputeCachedSpaceSavedLocked()
         }

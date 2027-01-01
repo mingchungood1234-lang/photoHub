@@ -429,6 +429,18 @@ struct LibraryView: View {
         .buttonStyle(.plain)
     }
 
+    private func reconciliationRow(title: String, value: String, color: Color) -> some View {
+        HStack {
+            Text(title)
+                .font(.subheadline)
+                .foregroundColor(PhotoHubPalette.ink)
+            Spacer()
+            Text(value)
+                .font(.subheadline.weight(.bold).monospacedDigit())
+                .foregroundColor(color)
+        }
+    }
+
     private func metricColumn(value: String, label: String, color: Color) -> some View {
         VStack(spacing: 3) {
             Text(value)
@@ -582,6 +594,65 @@ struct LibraryView: View {
                         Label("Check New Photos", systemImage: "arrow.clockwise")
                     }
                     .disabled(viewModel.isScanning || viewModel.isProcessing)
+
+                    Button {
+                        viewModel.reverifyAgainstCloud()
+                    } label: {
+                        HStack {
+                            Label("Re-verify Against Cloud", systemImage: "checkmark.icloud")
+                            if viewModel.isReverifyingCloud {
+                                Spacer()
+                                ProgressView().scaleEffect(0.8)
+                            }
+                        }
+                    }
+                    .disabled(viewModel.isReverifyingCloud || viewModel.isProcessing || !settings.isSignedIn)
+                }
+
+                if let breakdown = viewModel.reconciliationBreakdown, breakdown.foundOnPhone > 0 {
+                    Section("Backup Summary") {
+                        reconciliationRow(title: "Found on iPhone", value: "\(breakdown.foundOnPhone)", color: PhotoHubPalette.ink)
+                        reconciliationRow(title: "Safely Backed Up", value: "\(breakdown.safelyBackedUp)", color: PhotoHubPalette.mint)
+                        if breakdown.finishingOrWaiting > 0 {
+                            reconciliationRow(title: "Finishing Backup / Waiting", value: "\(breakdown.finishingOrWaiting)", color: PhotoHubPalette.orange)
+                        }
+                        if breakdown.matchedDuplicates > 0 {
+                            VStack(alignment: .leading, spacing: 2) {
+                                reconciliationRow(title: "Matched Existing Copy (Duplicates)", value: "\(breakdown.matchedDuplicates)", color: PhotoHubPalette.muted)
+                                Text("Identical copies on iPhone share one copy in Cloud.")
+                                    .font(.caption2)
+                                    .foregroundColor(PhotoHubPalette.muted)
+                            }
+                        }
+                        if breakdown.skippedCount > 0 || breakdown.isLimitedAccess {
+                            VStack(alignment: .leading, spacing: 2) {
+                                reconciliationRow(
+                                    title: "Skipped",
+                                    value: breakdown.skippedCount > 0 ? "\(breakdown.skippedCount)" : "Limited",
+                                    color: PhotoHubPalette.warmAmber
+                                )
+                                if let reason = breakdown.skippedSummary {
+                                    Text(reason)
+                                        .font(.caption2)
+                                        .foregroundColor(PhotoHubPalette.muted)
+                                }
+                            }
+                        }
+                        if breakdown.failedCount > 0 {
+                            reconciliationRow(title: "Needs Retry", value: "\(breakdown.failedCount)", color: PhotoHubPalette.rose)
+                        }
+                        if let msg = viewModel.reverifyStatusMessage, !msg.isEmpty {
+                            Text(msg)
+                                .font(.caption)
+                                .foregroundColor(PhotoHubPalette.orange)
+                        }
+                    }
+                } else if let msg = viewModel.reverifyStatusMessage, !msg.isEmpty {
+                    Section("Cloud Check") {
+                        Text(msg)
+                            .font(.caption)
+                            .foregroundColor(PhotoHubPalette.orange)
+                    }
                 }
 
                 Section("Auto Backup") {

@@ -276,11 +276,13 @@ struct NightBackupPreFlightSummary: Equatable, Sendable {
     let unbackedCount: Int
     let estimatedTotalBytes: Int64
     let orderedAssetIDs: [String]
+    let breakdown: BackupReconciliationBreakdown
 
     static let empty = NightBackupPreFlightSummary(
         unbackedCount: 0,
         estimatedTotalBytes: 0,
-        orderedAssetIDs: []
+        orderedAssetIDs: [],
+        breakdown: .empty
     )
 }
 
@@ -685,10 +687,16 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
                 return $0.id < $1.id
             }
             let totalBytes = ordered.reduce(into: Int64(0)) { $0 += max(0, $1.estimatedBytes) }
+            let breakdown = service.buildBackupReconciliationBreakdown(
+                tracker: LocalProxyTracker.shared,
+                knownServerPhotos: cachedServer,
+                failedCount: 0
+            )
             return NightBackupPreFlightSummary(
                 unbackedCount: ordered.count,
                 estimatedTotalBytes: totalBytes,
-                orderedAssetIDs: ordered.map { $0.id }
+                orderedAssetIDs: ordered.map { $0.id },
+                breakdown: breakdown
             )
         }.value
 
@@ -1592,6 +1600,10 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
 
             let needsStillUpload = !serverHasStill
             let needsPairedUpload = (pairedVideo != nil && !serverHasPairedMov)
+            // Only mark this staged entry as a Live Photo pair if a paired `.mov` is actually
+            // present on the server or being uploaded right now; otherwise treat the still as
+            // standalone so `handleVerifiedUploadSuccess` never stalls waiting for a missing `.mov`.
+            let hasPairedMotion = isLivePhoto && (needsPairedUpload || serverHasPairedMov)
             let combinedBytes = (needsStillUpload ? master.sizeBytes : 0) + (needsPairedUpload ? (pairedVideo?.sizeBytes ?? 0) : 0)
 
             // Re-check disk floor & rolling window with exact exported byte sizes
@@ -1620,15 +1632,15 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
             }
 
             // Atomically move files into `PhotoHubNightStaging/` and enqueue onto shared background `URLSession`
-            let liveGroupId: String? = isLivePhoto
+            let liveGroupId: String? = hasPairedMotion
                 ? (check.liveGroupId ?? pairedVideo?.liveGroupId ?? assetId)
                 : nil
-            let contentId: String? = isLivePhoto
+            let contentId: String? = hasPairedMotion
                 ? (check.contentIdentifier ?? pairedVideo?.contentIdentifier)
                 : nil
 
             // If this is a partial Live Photo heal (still already exists on server), seed primary part as already confirmed
-            if isLivePhoto, serverHasStill, let gid = liveGroupId {
+            if hasPairedMotion, serverHasStill, let gid = liveGroupId {
                 lock.lock()
                 var parts = state.completedLivePartsByGroupId[gid] ?? NightBackupCompletedLiveParts(localIdentifier: assetId)
                 parts.primaryHash = (check.masterHash ?? master.sha256).lowercased()
@@ -1649,7 +1661,7 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
                     let entry = NightBackupStagedEntry(
                         entryId: UUID().uuidString,
                         localIdentifier: assetId,
-                        pairedRole: isLivePhoto ? "primary" : nil,
+                        pairedRole: hasPairedMotion ? "primary" : nil,
                         serverHash: master.sha256.lowercased(),
                         liveGroupId: liveGroupId,
                         contentIdentifier: contentId,
@@ -1664,7 +1676,7 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
                         taskIdentifier: nil,
                         attemptCount: 1,
                         isVideo: asset.mediaType == .video,
-                        isLivePhoto: isLivePhoto
+                        isLivePhoto: hasPairedMotion
                     )
                     newEntries.append(entry)
                 }
@@ -2106,7 +2118,7 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
         // Immediately delete the staged file so disk stays bounded!
         try? FileManager.default.removeItem(at: stagedURL)
 
-        let safeToDelete = (confirm.canDelete != false)
+        let safeToDelete = (confirm.canDelete == true) && (confirm.safeToDeleteLocal != false)
         let tracker = LocalProxyTracker.shared
         var countAsCompletedAsset = true
 

@@ -11,6 +11,8 @@ struct NightBackupSheet: View {
     @State private var windowLimitMB: Int
     @State private var batterySaverDiscretionary: Bool
     @State private var showCancelConfirm: Bool = false
+    @State private var isReverifyingCloud: Bool = false
+    @State private var reverifyFeedback: String? = nil
 
     init(settings: AppSettings) {
         self.settings = settings
@@ -231,6 +233,59 @@ struct NightBackupSheet: View {
             .padding(12)
             .background(PhotoHubPalette.canvas, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
+            let bd = coordinator.preFlight.breakdown
+            if bd.foundOnPhone > 0 {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Library Breakdown")
+                        .font(.caption.weight(.bold))
+                        .foregroundColor(PhotoHubPalette.muted)
+                    preFlightBreakdownRow("Found on iPhone", "\(bd.foundOnPhone)", PhotoHubPalette.ink)
+                    preFlightBreakdownRow("Safely Backed Up", "\(bd.safelyBackedUp)", PhotoHubPalette.mint)
+                    if bd.finishingOrWaiting > 0 {
+                        preFlightBreakdownRow("Finishing Backup / Waiting", "\(bd.finishingOrWaiting)", PhotoHubPalette.orange)
+                    }
+                    if bd.matchedDuplicates > 0 {
+                        preFlightBreakdownRow("Matched Existing Copy (Duplicates)", "\(bd.matchedDuplicates)", PhotoHubPalette.muted)
+                    }
+                    if bd.skippedCount > 0 || bd.isLimitedAccess {
+                        preFlightBreakdownRow(
+                            "Skipped",
+                            bd.skippedSummary ?? "\(bd.skippedCount)",
+                            PhotoHubPalette.warmAmber
+                        )
+                    }
+                    if bd.failedCount > 0 {
+                        preFlightBreakdownRow("Needs Retry", "\(bd.failedCount)", PhotoHubPalette.rose)
+                    }
+
+                    Button {
+                        runCloudReverifyFromNightSheet()
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isReverifyingCloud {
+                                ProgressView().scaleEffect(0.75)
+                            } else {
+                                Image(systemName: "checkmark.icloud")
+                            }
+                            Text(isReverifyingCloud ? "Re-verifying Against Cloud…" : "Re-verify Against Cloud")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundColor(PhotoHubPalette.orange)
+                    }
+                    .disabled(isReverifyingCloud || coordinator.isScanningPreFlight || !settings.isSignedIn)
+                    .padding(.top, 2)
+
+                    if let msg = reverifyFeedback, !msg.isEmpty {
+                        Text(msg)
+                            .font(.caption2)
+                            .foregroundColor(PhotoHubPalette.muted)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(PhotoHubPalette.canvas, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
             VStack(alignment: .leading, spacing: 6) {
                 Text("Max Temp Space")
                     .font(.subheadline.weight(.semibold))
@@ -313,6 +368,70 @@ struct NightBackupSheet: View {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .stroke(PhotoHubPalette.cardBorder, lineWidth: 1)
         )
+    }
+
+    private func preFlightBreakdownRow(_ label: String, _ value: String, _ color: Color) -> some View {
+        HStack {
+            Text(label)
+                .font(.caption)
+                .foregroundColor(PhotoHubPalette.muted)
+            Spacer()
+            Text(value)
+                .font(.caption.weight(.bold).monospacedDigit())
+                .foregroundColor(color)
+        }
+    }
+
+    private func runCloudReverifyFromNightSheet() {
+        guard !isReverifyingCloud, settings.isSignedIn, settings.normalizedBaseURL != nil else { return }
+        isReverifyingCloud = true
+        reverifyFeedback = nil
+        let apiClient = PhotoHubAPIClient(settings: settings)
+        let tracker = LocalProxyTracker.shared
+        Task.detached(priority: .userInitiated) {
+            let mappings = tracker.allBackedUpAndRestoredAssetMappings()
+            guard !mappings.isEmpty else {
+                await MainActor.run {
+                    isReverifyingCloud = false
+                    reverifyFeedback = "No tracked backups to re-verify yet."
+                    coordinator.triggerPreFlightRefresh(settings: settings)
+                }
+                return
+            }
+            let uniqueHashes = Array(Set(mappings.map { $0.serverHash }))
+            var results: [String: CheckResponse] = [:]
+            do {
+                var idx = 0
+                while idx < uniqueHashes.count {
+                    let end = min(uniqueHashes.count, idx + 100)
+                    let batch = Array(uniqueHashes[idx..<end])
+                    let res = try await apiClient.checkHashesBatch(batch)
+                    for (k, v) in res { results[k.lowercased()] = v }
+                    idx = end
+                }
+            } catch {
+                let friendly = PlainLanguageErrorMapper.format(error.localizedDescription).title
+                await MainActor.run {
+                    isReverifyingCloud = false
+                    reverifyFeedback = friendly
+                }
+                return
+            }
+            let missingIds = mappings.compactMap { row -> String? in
+                guard let resp = results[row.serverHash] else { return row.assetId }
+                return (!resp.exists || resp.inTrash == true) ? row.assetId : nil
+            }
+            if !missingIds.isEmpty {
+                tracker.clearStaleBackupMarks(assetIds: missingIds)
+            }
+            await MainActor.run {
+                isReverifyingCloud = false
+                reverifyFeedback = missingIds.isEmpty
+                    ? "All \(mappings.count) tracked items confirmed in Cloud."
+                    : "Found \(missingIds.count) item\(missingIds.count == 1 ? "" : "s") missing from Cloud — added back to queue."
+                coordinator.triggerPreFlightRefresh(settings: settings)
+            }
+        }
     }
 
     private func statusPill(ok: Bool, okText: String, warnText: String) -> some View {

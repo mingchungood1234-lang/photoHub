@@ -1508,6 +1508,7 @@ function createPhotoController({ config, ssdBufferService = null, stagingDrainWo
           success: true,
           userFolder: folderName,
           total: all.length,
+          totalCount: all.length,
           trashCount: storageUsage.trashItemCount || 0,
           protectedCount,
           favoriteCount,

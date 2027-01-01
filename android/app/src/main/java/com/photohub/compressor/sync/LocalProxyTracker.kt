@@ -128,6 +128,152 @@ data class TrackedLocalAssetRow(
     val origin: TrackedAssetOrigin
 )
 
+data class TrackedBackupMapping(
+    val assetId: String,
+    val serverHash: String,
+    val origin: TrackedAssetOrigin
+)
+
+data class BackupReconciliationBreakdown(
+    val foundOnPhone: Int = 0,
+    val safelyBackedUp: Int = 0,
+    val finishingOrWaiting: Int = 0,
+    val matchedDuplicates: Int = 0,
+    val skippedZeroByteCount: Int = 0,
+    val isLimitedAccess: Boolean = false,
+    val failedCount: Int = 0
+) {
+    val skippedCount: Int
+        get() = skippedZeroByteCount
+
+    val accountedTotal: Int
+        get() = safelyBackedUp + finishingOrWaiting + matchedDuplicates + skippedCount + failedCount
+
+    val skippedSummary: String?
+        get() {
+            val parts = mutableListOf<String>()
+            if (skippedZeroByteCount > 0) parts.add("$skippedZeroByteCount empty or pending files")
+            if (isLimitedAccess) parts.add("Limited Photos & Videos permission enabled")
+            return if (parts.isEmpty()) null else parts.joinToString(" · ")
+        }
+}
+
+data class ScannedLibraryItemDescriptor(
+    val assetId: String,
+    val isTrackedBackedUp: Boolean,
+    val trackedServerHash: String? = null,
+    val isProxyFilenameMatch: Boolean = false,
+    val proxyPrefixKey: String? = null,
+    val isZeroByteOrPending: Boolean = false,
+    val isFailed: Boolean = false
+)
+
+/**
+ * Pure reconciliation breakdown calculator (unit-testable without Android Context).
+ */
+object BackupReconciliationCalculator {
+    fun compute(
+        items: List<ScannedLibraryItemDescriptor>,
+        serverFinishingHashes: Set<String> = emptySet(),
+        isLimitedAccess: Boolean = false
+    ): BackupReconciliationBreakdown {
+        val normFinishing = serverFinishingHashes.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
+        val seenBackedUpKeys = HashSet<String>()
+        var backedUpUnique = 0
+        var finishingOrWaiting = 0
+        var matchedDuplicates = 0
+        var skippedZeroByte = 0
+        var failed = 0
+
+        for (item in items) {
+            if (item.isZeroByteOrPending) {
+                skippedZeroByte++
+                continue
+            }
+            if (item.isFailed) {
+                failed++
+                continue
+            }
+            if (item.isTrackedBackedUp) {
+                val hashKey = item.trackedServerHash?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                if (hashKey != null) {
+                    if (seenBackedUpKeys.add(hashKey)) {
+                        if (hashKey in normFinishing) {
+                            finishingOrWaiting++
+                        } else {
+                            backedUpUnique++
+                        }
+                    } else {
+                        matchedDuplicates++
+                    }
+                } else {
+                    backedUpUnique++
+                }
+                continue
+            }
+            if (item.isProxyFilenameMatch) {
+                val pKey = item.proxyPrefixKey?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }?.let { "proxy:$it" }
+                if (pKey != null) {
+                    if (seenBackedUpKeys.add(pKey)) {
+                        backedUpUnique++
+                    } else {
+                        matchedDuplicates++
+                    }
+                } else {
+                    backedUpUnique++
+                }
+                continue
+            }
+            finishingOrWaiting++
+        }
+
+        return BackupReconciliationBreakdown(
+            foundOnPhone = items.size,
+            safelyBackedUp = backedUpUnique,
+            finishingOrWaiting = finishingOrWaiting,
+            matchedDuplicates = matchedDuplicates,
+            skippedZeroByteCount = skippedZeroByte,
+            isLimitedAccess = isLimitedAccess,
+            failedCount = failed
+        )
+    }
+}
+
+/**
+ * Pure planner for "Re-verify Against Cloud" (unit-testable without Android Context).
+ * Selects only local `BACKED_UP_ORIGINAL` / `RESTORED_ORIGINAL` assets whose `serverHash`
+ * is confirmed missing or trashed on `/api/check`, keeping confirmed items skipped.
+ */
+object CloudReverificationPlanner {
+    fun uniqueHashesToCheck(mappings: List<TrackedBackupMapping>): List<String> =
+        mappings
+            .filter { it.origin != TrackedAssetOrigin.GENERATED_PROXY }
+            .map { it.serverHash.trim().lowercase() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+
+    fun findMissingAssetIds(
+        mappings: List<TrackedBackupMapping>,
+        serverExistsByHash: Map<String, Boolean>,
+        serverInTrashByHash: Map<String, Boolean> = emptyMap()
+    ): List<String> {
+        val normExists = serverExistsByHash.mapKeys { it.key.trim().lowercase() }
+        val normTrash = serverInTrashByHash.mapKeys { it.key.trim().lowercase() }
+        val missing = mutableListOf<String>()
+        for (row in mappings) {
+            if (row.origin == TrackedAssetOrigin.GENERATED_PROXY) continue
+            val normHash = row.serverHash.trim().lowercase()
+            if (normHash.isEmpty()) continue
+            val exists = normExists[normHash] == true
+            val inTrash = normTrash[normHash] == true
+            if (!exists || inTrash) {
+                missing.add(row.assetId)
+            }
+        }
+        return missing.distinct()
+    }
+}
+
 class CoexistingAssetTrackerIndex {
     private val rowsByMediaStoreId = linkedMapOf<String, TrackedLocalAssetRow>()
 
@@ -184,7 +330,14 @@ class LocalProxyTracker private constructor(context: Context) {
         }
     }
     private val uploadedOriginalMasterToAsset = loadMap(KEY_UPLOADED_ORIGINAL_MASTER_TO_ASSET)
-    private val uploadedOriginalAssetIds = uploadedOriginalMasterToAsset.values
+    private val uploadedOriginalAssetToMaster: MutableMap<String, String> = loadMap(KEY_UPLOADED_ORIGINAL_ASSET_TO_MASTER).apply {
+        for ((master, assetId) in uploadedOriginalMasterToAsset) {
+            if (assetId.isNotBlank() && master.isNotBlank() && !containsKey(assetId)) {
+                put(assetId, master.lowercase())
+            }
+        }
+    }
+    private val uploadedOriginalAssetIds = (uploadedOriginalMasterToAsset.values + uploadedOriginalAssetToMaster.keys)
         .filter { it.isNotBlank() }
         .toMutableSet()
     private val pendingProtectionSyncMasters = loadSet(KEY_PENDING_PROTECTION_SYNC)
@@ -412,6 +565,7 @@ class LocalProxyTracker private constructor(context: Context) {
     fun anyMasterHash(assetId: String): String? = synchronized(lock) {
         assetToMaster[assetId]?.takeIf { it.isNotEmpty() }
             ?: restoredAssetToMaster[assetId]?.takeIf { it.isNotEmpty() }
+            ?: uploadedOriginalAssetToMaster[assetId]?.takeIf { it.isNotEmpty() }
             ?: if (uploadedOriginalAssetIds.contains(assetId)) {
                 uploadedOriginalMasterToAsset.entries.firstOrNull { it.value == assetId }?.key
             } else {
@@ -630,6 +784,10 @@ class LocalProxyTracker private constructor(context: Context) {
         if (normMaster.isEmpty() || cleanId.isEmpty()) return
         synchronized(lock) {
             uploadedOriginalAssetIds.add(cleanId)
+            if (uploadedOriginalAssetToMaster[cleanId] != normMaster) {
+                uploadedOriginalAssetToMaster[cleanId] = normMaster
+                saveMap(KEY_UPLOADED_ORIGINAL_ASSET_TO_MASTER, uploadedOriginalAssetToMaster)
+            }
             if (!assetOriginById.containsKey(cleanId)) {
                 assetOriginById[cleanId] = TrackedAssetOrigin.BACKED_UP_ORIGINAL.rawValue
                 saveMap(KEY_ASSET_ORIGIN_BY_ID, assetOriginById)
@@ -640,6 +798,102 @@ class LocalProxyTracker private constructor(context: Context) {
                 uploadedOriginalMasterToAsset[normMaster] = cleanId
                 saveMap(KEY_UPLOADED_ORIGINAL_MASTER_TO_ASSET, uploadedOriginalMasterToAsset)
             }
+        }
+    }
+
+    /**
+     * Returns all locally tracked `BACKED_UP_ORIGINAL` and `RESTORED_ORIGINAL` asset->serverHash mappings
+     * so "Re-verify Against Cloud" can batch-check them via `POST /api/check`.
+     */
+    fun allBackedUpAndRestoredAssetMappings(): List<TrackedBackupMapping> = synchronized(lock) {
+        val out = mutableListOf<TrackedBackupMapping>()
+        val seen = HashSet<String>()
+        for ((assetId, rawMaster) in restoredAssetToMaster) {
+            val cleanId = assetId.trim()
+            val norm = rawMaster.trim().lowercase()
+            if (cleanId.isNotEmpty() && norm.isNotEmpty() && seen.add(cleanId)) {
+                out.add(TrackedBackupMapping(cleanId, norm, TrackedAssetOrigin.RESTORED_ORIGINAL))
+            }
+        }
+        for ((assetId, rawMaster) in uploadedOriginalAssetToMaster) {
+            val cleanId = assetId.trim()
+            val norm = rawMaster.trim().lowercase()
+            if (cleanId.isNotEmpty() && norm.isNotEmpty() && seen.add(cleanId)) {
+                out.add(TrackedBackupMapping(cleanId, norm, TrackedAssetOrigin.BACKED_UP_ORIGINAL))
+            }
+        }
+        for ((rawMaster, assetId) in uploadedOriginalMasterToAsset) {
+            val cleanId = assetId.trim()
+            val norm = rawMaster.trim().lowercase()
+            if (cleanId.isNotEmpty() && norm.isNotEmpty() && seen.add(cleanId)) {
+                out.add(TrackedBackupMapping(cleanId, norm, TrackedAssetOrigin.BACKED_UP_ORIGINAL))
+            }
+        }
+        out
+    }
+
+    /**
+     * Safely clears stale local `BACKED_UP_ORIGINAL` / `RESTORED_ORIGINAL` marks for items confirmed
+     * missing on the server during "Re-verify Against Cloud", without touching local files or
+     * `GENERATED_PROXY` entries.
+     */
+    fun clearStaleBackupMarks(targetAssetIds: Collection<String>) {
+        val idSet = targetAssetIds.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        if (idSet.isEmpty()) return
+        synchronized(lock) {
+            var dirtyUploadedMap = false
+            var dirtyUploadedAssetMap = false
+            var dirtyRestoredIds = false
+            var dirtyRestoredMap = false
+            var dirtyRestoredMasters = false
+            var dirtyOrigins = false
+            var dirtyHandled = false
+
+            for (id in idSet) {
+                if (assetIds.contains(id)) continue
+
+                uploadedOriginalAssetIds.remove(id)
+                val oldMaster = uploadedOriginalAssetToMaster.remove(id)
+                if (oldMaster != null) {
+                    dirtyUploadedAssetMap = true
+                    if (autoHandledPhotosMasters.remove(oldMaster.lowercase())) dirtyHandled = true
+                }
+                if (restoredAssetIds.remove(id)) dirtyRestoredIds = true
+                val restoredMaster = restoredAssetToMaster.remove(id)
+                if (restoredMaster != null) {
+                    dirtyRestoredMap = true
+                    val norm = restoredMaster.lowercase()
+                    val set = restoredMasterToAssetIds[norm]
+                    set?.remove(id)
+                    if (set.isNullOrEmpty()) {
+                        restoredMasterToAssetIds.remove(norm)
+                        if (restoredMasterHashes.remove(norm)) dirtyRestoredMasters = true
+                    }
+                }
+                val origin = assetOriginById[id]
+                if (origin != null && origin != TrackedAssetOrigin.GENERATED_PROXY.rawValue) {
+                    assetOriginById.remove(id)
+                    dirtyOrigins = true
+                }
+            }
+
+            val staleMasters = uploadedOriginalMasterToAsset
+                .filterValues { it in idSet }
+                .keys
+                .toList()
+            for (master in staleMasters) {
+                uploadedOriginalMasterToAsset.remove(master)
+                dirtyUploadedMap = true
+                if (autoHandledPhotosMasters.remove(master.lowercase())) dirtyHandled = true
+            }
+
+            if (dirtyUploadedMap) saveMap(KEY_UPLOADED_ORIGINAL_MASTER_TO_ASSET, uploadedOriginalMasterToAsset)
+            if (dirtyUploadedAssetMap) saveMap(KEY_UPLOADED_ORIGINAL_ASSET_TO_MASTER, uploadedOriginalAssetToMaster)
+            if (dirtyRestoredIds) saveSet(KEY_RESTORED_IDS, restoredAssetIds)
+            if (dirtyRestoredMap) saveMap(KEY_RESTORED_ASSET_TO_MASTER, restoredAssetToMaster)
+            if (dirtyRestoredMasters) saveSet(KEY_RESTORED_MASTERS, restoredMasterHashes)
+            if (dirtyOrigins) saveMap(KEY_ASSET_ORIGIN_BY_ID, assetOriginById)
+            if (dirtyHandled) saveSet(KEY_AUTO_HANDLED, autoHandledPhotosMasters)
         }
     }
 
@@ -815,11 +1069,16 @@ class LocalProxyTracker private constructor(context: Context) {
                 }
             }
 
+            var dirtyUploadedAssetMap = false
             for ((assetId, masterHash) in uploadedOriginals) {
                 val cleanId = assetId.trim()
                 val normMaster = masterHash.trim().lowercase()
                 if (cleanId.isEmpty() || normMaster.isEmpty()) continue
                 uploadedOriginalAssetIds.add(cleanId)
+                if (uploadedOriginalAssetToMaster[cleanId] != normMaster) {
+                    uploadedOriginalAssetToMaster[cleanId] = normMaster
+                    dirtyUploadedAssetMap = true
+                }
                 missingLiveUriHashes.remove(normMaster)
                 runCatching { Uri.parse(cleanId) }.getOrNull()?.let {
                     resolvedLiveUriCache.putIfAbsent(normMaster, it)
@@ -838,6 +1097,7 @@ class LocalProxyTracker private constructor(context: Context) {
             if (dirtyProxyHashToMaster) saveMap(KEY_PROXY_HASH_TO_MASTER, proxyHashToMaster)
             if (dirtyAssetToFilename) saveMap(KEY_ASSET_TO_FILENAME, assetToFilename)
             if (dirtyUploadedOriginals) saveMap(KEY_UPLOADED_ORIGINAL_MASTER_TO_ASSET, uploadedOriginalMasterToAsset)
+            if (dirtyUploadedAssetMap) saveMap(KEY_UPLOADED_ORIGINAL_ASSET_TO_MASTER, uploadedOriginalAssetToMaster)
         }
     }
 
@@ -1223,6 +1483,7 @@ class LocalProxyTracker private constructor(context: Context) {
         private const val KEY_RESTORED_MASTERS = "photohub_restored_master_hashes"
         private const val KEY_RESTORED_ASSET_TO_MASTER = "photohub_restored_asset_to_master"
         private const val KEY_UPLOADED_ORIGINAL_MASTER_TO_ASSET = "photohub_uploaded_original_master_to_asset"
+        private const val KEY_UPLOADED_ORIGINAL_ASSET_TO_MASTER = "photohub_uploaded_original_asset_to_master"
         private const val KEY_PENDING_PROTECTION_SYNC = "photohub_pending_protection_sync_masters"
         private const val KEY_KEEP_ORIGINAL_ALWAYS_IDS = "photohub_keep_original_always_ids"
         private const val KEY_MASTER_SIZE_BYTES = "photohub_proxy_master_size_bytes"

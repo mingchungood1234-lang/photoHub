@@ -29,6 +29,9 @@ final class CompressorViewModel: ObservableObject {
     @Published var recentlyDeletedNoticeCount: Int = 0
     @Published var recentlyDeletedNoticeBytes: Int64 = 0
     @Published private(set) var backgroundActiveCount: Int = 0
+    @Published private(set) var reconciliationBreakdown: BackupReconciliationBreakdown? = nil
+    @Published var isReverifyingCloud: Bool = false
+    @Published var reverifyStatusMessage: String? = nil
 
     let settings: AppSettings
     private let photoService = PhotoLibraryService()
@@ -118,11 +121,17 @@ final class CompressorViewModel: ObservableObject {
                         skipBackedUpOriginals: backupOnly,
                         policy: .manualCompress(includeRestoredOriginals: includeRestored)
                     )
+                    let breakdown = service.buildBackupReconciliationBreakdown(
+                        tracker: tracker,
+                        knownServerPhotos: cachedServerPhotos,
+                        failedCount: NightBackupCoordinator.shared.checkpoint.failedCount
+                    )
                     let sorted = PhotoBackupPipeline.sortCandidates(raw, by: mode)
                     let eligibleCount = sorted.filter { !$0.state.isFinished }.count
                     await MainActor.run {
                         guard let self else { return }
                         self.restoredOriginalsCount = restoredCount
+                        self.reconciliationBreakdown = breakdown
                         self.applyScannedCandidates(sorted)
                         self.pendingDeleteAssets.removeAll()
                         self.pendingAutoDeleteWhenActive = false
@@ -189,10 +198,16 @@ final class CompressorViewModel: ObservableObject {
                         skipBackedUpOriginals: backupOnly,
                         policy: .manualCompress(includeRestoredOriginals: includeRestored)
                     )
+                    let breakdown = service.buildBackupReconciliationBreakdown(
+                        tracker: tracker,
+                        knownServerPhotos: cachedServerPhotos,
+                        failedCount: NightBackupCoordinator.shared.checkpoint.failedCount
+                    )
                     var sorted = PhotoBackupPipeline.sortCandidates(raw, by: mode)
                     if isSignedIn && sorted.contains(where: { $0.state == .pending }) {
                         await MainActor.run {
                             self?.restoredOriginalsCount = restoredCount
+                            self?.reconciliationBreakdown = breakdown
                             self?.statusBanner = "Checking Photos items for compressed proxies…"
                         }
                         let matches = await GalleryProxyDetector.enrichCandidatesWithServer(
@@ -208,6 +223,7 @@ final class CompressorViewModel: ObservableObject {
                     let eligibleCount = sorted.filter { !$0.state.isFinished }.count
                     await MainActor.run {
                         guard let self else { return }
+                        self.reconciliationBreakdown = breakdown
                         self.applyScannedCandidates(sorted)
                         self.isScanning = false
                         if eligibleCount > 0 && forceNow {
@@ -218,6 +234,106 @@ final class CompressorViewModel: ObservableObject {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// Batches all locally tracked `backedUpOriginal` / `restoredOriginal` server hashes through
+    /// `POST /api/check` (100 hashes per request) and safely clears stale backed-up marks for any
+    /// item missing from Cloud, without re-uploading confirmed items or modifying server/local files.
+    func reverifyAgainstCloud() {
+        guard !isReverifyingCloud else { return }
+        guard settings.isSignedIn, settings.normalizedBaseURL != nil else {
+            reverifyStatusMessage = "Sign in to PhotoHub Cloud first."
+            return
+        }
+
+        isReverifyingCloud = true
+        reverifyStatusMessage = "Checking tracked items against Cloud…"
+
+        let apiClient = PhotoHubAPIClient(settings: settings)
+        let tracker = self.tracker
+        let service = self.photoService
+        let cachedServerPhotos = LocalProxyStore.shared.cachedPhotos(
+            baseURL: settings.normalizedBaseURL,
+            apiKey: settings.apiKey
+        )
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let mappings = tracker.allBackedUpAndRestoredAssetMappings()
+            guard !mappings.isEmpty else {
+                let breakdown = service.buildBackupReconciliationBreakdown(
+                    tracker: tracker,
+                    knownServerPhotos: cachedServerPhotos,
+                    failedCount: NightBackupCoordinator.shared.checkpoint.failedCount
+                )
+                await MainActor.run {
+                    guard let self else { return }
+                    self.reconciliationBreakdown = breakdown
+                    self.isReverifyingCloud = false
+                    self.reverifyStatusMessage = "No tracked backups to re-verify yet."
+                    self.scanLibrary()
+                }
+                return
+            }
+
+            let uniqueHashes = Array(Set(mappings.map { $0.serverHash }))
+            var verifiedByHash: [String: CheckResponse] = [:]
+            var checkError: String? = nil
+
+            do {
+                let chunkSize = 100
+                var idx = 0
+                while idx < uniqueHashes.count {
+                    let end = min(uniqueHashes.count, idx + chunkSize)
+                    let batch = Array(uniqueHashes[idx..<end])
+                    let res = try await apiClient.checkHashesBatch(batch)
+                    for (k, v) in res {
+                        verifiedByHash[k.lowercased()] = v
+                    }
+                    idx = end
+                }
+            } catch {
+                checkError = PlainLanguageErrorMapper.format(error.localizedDescription).title
+            }
+
+            if let checkError {
+                await MainActor.run {
+                    guard let self else { return }
+                    self.isReverifyingCloud = false
+                    self.reverifyStatusMessage = checkError
+                }
+                return
+            }
+
+            let missingAssetIds = mappings.compactMap { row -> String? in
+                guard let resp = verifiedByHash[row.serverHash] else { return row.assetId }
+                if !resp.exists || resp.inTrash == true {
+                    return row.assetId
+                }
+                return nil
+            }
+
+            if !missingAssetIds.isEmpty {
+                tracker.clearStaleBackupMarks(assetIds: missingAssetIds)
+            }
+
+            let breakdown = service.buildBackupReconciliationBreakdown(
+                tracker: tracker,
+                knownServerPhotos: cachedServerPhotos,
+                failedCount: NightBackupCoordinator.shared.checkpoint.failedCount
+            )
+            await MainActor.run {
+                guard let self else { return }
+                self.reconciliationBreakdown = breakdown
+                self.isReverifyingCloud = false
+                if missingAssetIds.isEmpty {
+                    self.reverifyStatusMessage = "All \(mappings.count) tracked items confirmed in Cloud."
+                } else {
+                    self.reverifyStatusMessage = "Found \(missingAssetIds.count) item\(missingAssetIds.count == 1 ? "" : "s") missing from Cloud — ready to back up."
+                }
+                self.scanLibrary()
+                NightBackupCoordinator.shared.triggerPreFlightRefresh(settings: self.settings)
             }
         }
     }

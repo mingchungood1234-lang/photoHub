@@ -144,6 +144,8 @@ struct ServerPhoto: Codable, Identifiable, Hashable, Sendable {
     var pairedVideoSize: Int64? = nil
     var isMotionPhoto: Bool? = nil
     var motionPhotoFormat: String? = nil
+    var storageState: String? = nil
+    var safeToDeleteLocal: Bool? = nil
 
     private enum CodingKeys: String, CodingKey {
         case hash, originalName, originalFilename, mediaType, size, photoDate, takenAt, uploadedAt, savedPath
@@ -152,7 +154,7 @@ struct ServerPhoto: Codable, Identifiable, Hashable, Sendable {
         case cameraModel, gpsLat, gpsLng, locationLabel, albumIds
         case hasOriginal, isProxiedOnDevice, createdAt
         case hasDeviceProxy, deviceProxySize, deviceProxyMime, isLivePhoto, pairedVideoHash, pairedVideoSize
-        case isMotionPhoto, motionPhotoFormat
+        case isMotionPhoto, motionPhotoFormat, storageState, safeToDeleteLocal
     }
 
     init(
@@ -190,7 +192,9 @@ struct ServerPhoto: Codable, Identifiable, Hashable, Sendable {
         pairedVideoHash: String? = nil,
         pairedVideoSize: Int64? = nil,
         isMotionPhoto: Bool? = nil,
-        motionPhotoFormat: String? = nil
+        motionPhotoFormat: String? = nil,
+        storageState: String? = nil,
+        safeToDeleteLocal: Bool? = nil
     ) {
         self.hash = hash
         self.originalName = originalName
@@ -227,6 +231,8 @@ struct ServerPhoto: Codable, Identifiable, Hashable, Sendable {
         self.pairedVideoSize = pairedVideoSize
         self.isMotionPhoto = isMotionPhoto
         self.motionPhotoFormat = motionPhotoFormat
+        self.storageState = storageState
+        self.safeToDeleteLocal = safeToDeleteLocal
     }
 
     init(from decoder: Decoder) throws {
@@ -278,6 +284,8 @@ struct ServerPhoto: Codable, Identifiable, Hashable, Sendable {
         self.pairedVideoSize = try? c.decodeIfPresent(Int64.self, forKey: .pairedVideoSize)
         self.isMotionPhoto = try? c.decodeIfPresent(Bool.self, forKey: .isMotionPhoto)
         self.motionPhotoFormat = try? c.decodeIfPresent(String.self, forKey: .motionPhotoFormat)
+        self.storageState = try? c.decodeIfPresent(String.self, forKey: .storageState)
+        self.safeToDeleteLocal = try? c.decodeIfPresent(Bool.self, forKey: .safeToDeleteLocal)
     }
 
     var id: String { hash }
@@ -773,6 +781,8 @@ struct DeletePhotosResult: Decodable, Sendable {
 struct UploadConfirmResponse: Decodable, Sendable {
     let success: Bool
     let canDelete: Bool?
+    let safeToDeleteLocal: Bool?
+    let storageState: String?
     let checksumVerified: Bool?
     let canReplaceWithProxy: Bool?
     let serverSha256: String?

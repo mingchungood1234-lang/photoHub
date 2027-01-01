@@ -235,7 +235,9 @@ data class ServerPhoto(
     val pairedVideoHash: String? = null,
     val pairedVideoSize: Long? = null,
     val isMotionPhoto: Boolean? = null,
-    val motionPhotoFormat: String? = null
+    val motionPhotoFormat: String? = null,
+    val storageState: String? = null,
+    val safeToDeleteLocal: Boolean? = null
 ) {
     val isLivePhotoAsset: Boolean
         get() = isLivePhoto == true && !pairedVideoHash.isNullOrBlank()
@@ -301,6 +303,8 @@ data class ServerPhoto(
         if (pairedVideoSize != null) put("pairedVideoSize", pairedVideoSize)
         if (isMotionPhoto != null) put("isMotionPhoto", isMotionPhoto)
         if (motionPhotoFormat != null) put("motionPhotoFormat", motionPhotoFormat)
+        if (storageState != null) put("storageState", storageState)
+        if (safeToDeleteLocal != null) put("safeToDeleteLocal", safeToDeleteLocal)
     }
 
     companion object {
@@ -338,7 +342,9 @@ data class ServerPhoto(
             pairedVideoHash = obj.optString("pairedVideoHash", "").takeIf { it.isNotBlank() && !obj.isNull("pairedVideoHash") },
             pairedVideoSize = if (obj.has("pairedVideoSize") && !obj.isNull("pairedVideoSize")) obj.optLong("pairedVideoSize") else null,
             isMotionPhoto = if (obj.has("isMotionPhoto") && !obj.isNull("isMotionPhoto")) obj.optBoolean("isMotionPhoto") else null,
-            motionPhotoFormat = obj.optString("motionPhotoFormat", "").takeIf { it.isNotBlank() && !obj.isNull("motionPhotoFormat") }
+            motionPhotoFormat = obj.optString("motionPhotoFormat", "").takeIf { it.isNotBlank() && !obj.isNull("motionPhotoFormat") },
+            storageState = obj.optString("storageState", "").takeIf { it.isNotBlank() && !obj.isNull("storageState") },
+            safeToDeleteLocal = if (obj.has("safeToDeleteLocal") && !obj.isNull("safeToDeleteLocal")) obj.optBoolean("safeToDeleteLocal") else null
         )
 
         fun listFromJsonArray(arr: JSONArray?): List<ServerPhoto> {

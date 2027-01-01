@@ -167,7 +167,13 @@ function createUploadController({
     const rawRole = String(body.assetRole ?? (req && req.headers && req.headers['x-asset-role']) ?? 'primary')
       .trim()
       .toLowerCase();
-    const assetRole = rawRole === 'paired_video' ? 'paired_video' : 'primary';
+    const contentType = String(
+      body.mimeType || body.contentType || (req && req.headers && req.headers['content-type']) || ''
+    )
+      .trim()
+      .toLowerCase();
+    const isExplicitImageMime = contentType.startsWith('image/');
+    const assetRole = rawRole === 'paired_video' && !isExplicitImageMime ? 'paired_video' : 'primary';
     return { liveGroupId, assetRole, contentIdentifier };
   }
   async function applyLivePhotoMetadata(hashIndex, hash, liveMeta) {

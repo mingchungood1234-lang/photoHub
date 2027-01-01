@@ -13,6 +13,8 @@ import com.photohub.compressor.data.*
 import com.photohub.compressor.media.*
 import com.photohub.compressor.network.ApiHttpException
 import com.photohub.compressor.network.PhotoHubApiClient
+import com.photohub.compressor.sync.BackupReconciliationBreakdown
+import com.photohub.compressor.sync.CloudReverificationPlanner
 import com.photohub.compressor.sync.LocalProxyStore
 import com.photohub.compressor.sync.LocalProxySyncManager
 import com.photohub.compressor.sync.LocalProxyTracker
@@ -92,7 +94,10 @@ data class CompressUiState(
     val restoredOriginalsCount: Int = 0,
     val recentlyDeletedNoticeCount: Int = 0,
     val recentlyDeletedNoticeBytes: Long = 0L,
-    val backgroundActiveCount: Int = 0
+    val backgroundActiveCount: Int = 0,
+    val reconciliationBreakdown: BackupReconciliationBreakdown? = null,
+    val isReverifyingCloud: Boolean = false,
+    val reverifyStatusMessage: String? = null
 ) {
     val selectedCount: Int
         get() = candidates.count { it.isSelected && !it.state.isFinished }
@@ -207,6 +212,10 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
                 skipBackedUpOriginals = backupOnly,
                 policy = com.photohub.compressor.sync.ScannerPolicy.ManualCompress(includeRestored)
             )
+            val breakdown = mediaService.buildBackupReconciliationBreakdown(
+                tracker = tracker,
+                knownServerPhotos = cached
+            )
             val sorted = PhotoBackupPipeline.sortCandidates(raw, mode)
             val eligibleCount = sorted.count { !it.state.isFinished }
             withContext(Dispatchers.Main) {
@@ -216,6 +225,7 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
                         pendingDeleteIds = emptyList(),
                         isScanning = false,
                         restoredOriginalsCount = restoredCount,
+                        reconciliationBreakdown = breakdown,
                         statusBanner = if (sorted.isEmpty()) {
                             if (backupOnly) {
                                 "All gallery photos & videos are safely backed up · Originals kept on phone."
@@ -277,10 +287,20 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
                 skipBackedUpOriginals = backupOnly,
                 policy = com.photohub.compressor.sync.ScannerPolicy.ManualCompress(includeRestored)
             )
+            val breakdown = mediaService.buildBackupReconciliationBreakdown(
+                tracker = tracker,
+                knownServerPhotos = cached
+            )
             var sorted = PhotoBackupPipeline.sortCandidates(raw, mode)
             if (cur.isSignedIn && sorted.any { it.state is PhotoCompressionState.Pending }) {
                 withContext(Dispatchers.Main) {
-                    _uiState.update { it.copy(restoredOriginalsCount = restoredCount, statusBanner = "Checking Gallery items for compressed proxies…") }
+                    _uiState.update {
+                        it.copy(
+                            restoredOriginalsCount = restoredCount,
+                            reconciliationBreakdown = breakdown,
+                            statusBanner = "Checking Gallery items for compressed proxies…"
+                        )
+                    }
                 }
                 val client = PhotoHubApiClient(context, settings)
                 val matches = GalleryProxyDetector.enrichCandidatesWithServer(
@@ -297,7 +317,7 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
             val eligibleCount = sorted.count { !it.state.isFinished }
             withContext(Dispatchers.Main) {
                 applyScannedCandidates(sorted)
-                _uiState.update { it.copy(isScanning = false) }
+                _uiState.update { it.copy(isScanning = false, reconciliationBreakdown = breakdown) }
                 if (eligibleCount > 0 && forceNow) {
                     selectAllEligible(true)
                     startProcessingSelectedPhotos()
@@ -306,6 +326,97 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
                         it.copy(statusBanner = "All scanned photos & videos are already backed up.")
                     }
                 }
+            }
+        }
+    }
+
+    /**
+     * Batches all locally tracked `BACKED_UP_ORIGINAL` / `RESTORED_ORIGINAL` server hashes through
+     * `POST /api/check` (100 hashes per call) and safely clears stale local marks for any item
+     * missing from Cloud, without re-uploading confirmed items or modifying server/local files.
+     */
+    fun reverifyAgainstCloud() {
+        if (_uiState.value.isReverifyingCloud) return
+        val cur = settings.current
+        if (!cur.isSignedIn || cur.normalizedBaseUrl == null) {
+            _uiState.update { it.copy(reverifyStatusMessage = "Sign in to PhotoHub Cloud first.") }
+            return
+        }
+
+        _uiState.update {
+            it.copy(
+                isReverifyingCloud = true,
+                reverifyStatusMessage = "Checking tracked items against Cloud…"
+            )
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val mappings = tracker.allBackedUpAndRestoredAssetMappings()
+            val cached = LocalProxyStore.getInstance(context)
+                .cachedPhotos(cur.normalizedBaseUrl, cur.apiKeyCacheScope)
+            if (mappings.isEmpty()) {
+                val breakdown = mediaService.buildBackupReconciliationBreakdown(
+                    tracker = tracker,
+                    knownServerPhotos = cached
+                )
+                withContext(Dispatchers.Main) {
+                    _uiState.update {
+                        it.copy(
+                            isReverifyingCloud = false,
+                            reconciliationBreakdown = breakdown,
+                            reverifyStatusMessage = "No tracked backups to re-verify yet."
+                        )
+                    }
+                    scanLibrary()
+                }
+                return@launch
+            }
+
+            val uniqueHashes = CloudReverificationPlanner.uniqueHashesToCheck(mappings)
+            val apiClient = PhotoHubApiClient(context, settings)
+            val responses = runCatching { apiClient.checkHashesBatch(uniqueHashes, batchSize = 100) }
+                .getOrElse { err ->
+                    withContext(Dispatchers.Main) {
+                        _uiState.update {
+                            it.copy(
+                                isReverifyingCloud = false,
+                                reverifyStatusMessage = err.message ?: "Could not verify backups right now."
+                            )
+                        }
+                    }
+                    return@launch
+                }
+
+            val existsMap = responses.mapValues { it.value.exists }
+            val trashMap = responses.mapValues { it.value.isTrashed }
+            val missingAssetIds = CloudReverificationPlanner.findMissingAssetIds(
+                mappings = mappings,
+                serverExistsByHash = existsMap,
+                serverInTrashByHash = trashMap
+            )
+
+            if (missingAssetIds.isNotEmpty()) {
+                tracker.clearStaleBackupMarks(missingAssetIds)
+            }
+
+            val breakdown = mediaService.buildBackupReconciliationBreakdown(
+                tracker = tracker,
+                knownServerPhotos = cached
+            )
+            withContext(Dispatchers.Main) {
+                val msg = if (missingAssetIds.isEmpty()) {
+                    "All ${mappings.size} tracked items confirmed in Cloud."
+                } else {
+                    "Found ${missingAssetIds.size} item${if (missingAssetIds.size == 1) "" else "s"} missing from Cloud — ready to back up."
+                }
+                _uiState.update {
+                    it.copy(
+                        isReverifyingCloud = false,
+                        reconciliationBreakdown = breakdown,
+                        reverifyStatusMessage = msg
+                    )
+                }
+                scanLibrary()
             }
         }
     }

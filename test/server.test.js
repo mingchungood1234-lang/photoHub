@@ -12890,3 +12890,133 @@ test('101. Role separation on storage health endpoints (401/403 ADMIN_REQUIRED v
     `Expected perUserCache to include alice101, got ${JSON.stringify(adminAfter.perUserCache)}`
   );
 });
+
+test('102. GET /api/photos pagination >1300 items, totalCount accuracy, null assetRole/staged visibility, and paired_video exclusion', async (t) => {
+  const ctx = await startTestServer({
+    userKeys: 'reconcile_102:reconcile102',
+    rateLimitEnabled: false,
+  });
+  t.after(() => ctx.cleanup());
+
+  const headers = { 'X-API-Key': 'reconcile_102' };
+  const idx = ctx.app.locals.folderContexts.get('reconcile102').hashIndex;
+
+  // Seed 1,348 standalone items (including assetRole: null, standalone videos, and staged items)
+  // plus 1 Live Photo pair (primary still + genuine paired_video companion) -> 1,349 visible items total!
+  const TOTAL_STANDALONE = 1348;
+  for (let i = 0; i < TOTAL_STANDALONE; i++) {
+    const h = i.toString(16).padStart(64, '0');
+    const isVid = i % 10 === 0;
+    const isStaged = i === 0;
+    idx.records.set(h, {
+      hash: h,
+      diskHash: h,
+      relativePath: `reconcile102/2026/2026-12-01/ITEM_${i}.${isVid ? 'MP4' : 'JPG'}`,
+      originalName: `ITEM_${i}.${isVid ? 'MP4' : 'JPG'}`,
+      size: 1024 + i,
+      photoDate: '2026-12-01',
+      uploadedAt: new Date(Date.UTC(2026, 11, 1, 0, 0, i)).toISOString(),
+      storageType: isStaged ? 's3' : 'disk',
+      storageBackend: isStaged ? 's3' : 'local',
+      storageState: isStaged ? 'staged' : 'synced',
+      assetRole: i % 3 === 0 ? null : 'primary',
+    });
+  }
+
+  // Seed 1 genuine Live Photo pair (primary still + paired_video)
+  const liveStillHash = 'a'.repeat(64);
+  const liveMovHash = 'b'.repeat(64);
+  idx.records.set(liveStillHash, {
+    hash: liveStillHash,
+    diskHash: liveStillHash,
+    relativePath: 'reconcile102/2026/2026-12-02/IMG_LIVE.HEIC',
+    originalName: 'IMG_LIVE.HEIC',
+    size: 4096,
+    photoDate: '2026-12-02',
+    uploadedAt: '2026-12-02T12:00:00.000Z',
+    storageType: 'disk',
+    storageState: 'synced',
+    liveGroupId: 'LIVE-102',
+    assetRole: 'primary',
+    isLivePhoto: true,
+    pairedVideoHash: liveMovHash,
+  });
+  idx.records.set(liveMovHash, {
+    hash: liveMovHash,
+    diskHash: liveMovHash,
+    relativePath: 'reconcile102/2026/2026-12-02/IMG_LIVE.MOV',
+    originalName: 'IMG_LIVE.MOV',
+    size: 8192,
+    photoDate: '2026-12-02',
+    uploadedAt: '2026-12-02T12:00:01.000Z',
+    storageType: 'disk',
+    storageState: 'synced',
+    liveGroupId: 'LIVE-102',
+    assetRole: 'paired_video',
+    isLivePhoto: true,
+    primaryPhotoHash: liveStillHash,
+  });
+  idx._markDirty();
+
+  const expectedVisible = TOTAL_STANDALONE + 1; // 1,349 (excludes genuine paired_video)
+
+  // Paginate across multiple pages with limit=500 and verify total, totalCount, Cache-Control: no-store, and full retrieval
+  const collected = [];
+  let offset = 0;
+  let pages = 0;
+  while (true) {
+    const res = await ctx.request(`/api/photos?limit=500&offset=${offset}`, { headers });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers['cache-control'], 'no-store');
+    const json = await res.json();
+    assert.equal(json.total, expectedVisible);
+    assert.equal(json.totalCount, expectedVisible);
+    collected.push(...json.photos);
+    pages++;
+    offset += json.photos.length;
+    if (!json.hasMore || json.photos.length === 0) break;
+  }
+
+  assert.equal(pages, 3, 'Should paginate across 3 pages (500 + 500 + 349)');
+  assert.equal(collected.length, expectedVisible);
+  assert.equal(
+    collected.some((p) => p.hash === liveMovHash),
+    false,
+    'Genuine Live Photo paired_video must remain excluded from gallery grid'
+  );
+  assert.equal(
+    collected.some((p) => p.hash === liveStillHash && p.isLivePhoto === true && p.pairedVideoHash === liveMovHash),
+    true,
+    'Live Photo primary still must be visible with pairedVideoHash'
+  );
+
+  // Staged item (hash = 0000...0000) must be visible with safeToDeleteLocal: false
+  const stagedItem = collected.find((p) => p.hash === '0'.repeat(64));
+  assert.ok(stagedItem, 'Staged item must not be hidden from GET /api/photos');
+  assert.equal(stagedItem.storageState, 'staged');
+  assert.equal(stagedItem.safeToDeleteLocal, false);
+
+  // getStorageUsage().itemCount must match visible totalCount (not double-counting paired_video!)
+  const usage = idx.getStorageUsage();
+  assert.equal(usage.itemCount, expectedVisible);
+
+  // Uploading a standalone image with accidental X-Asset-Role: paired_video must NOT hide it
+  const imgBytes = Buffer.from('\xff\xd8\xff\xe0STANDALONE-IMAGE-102\xff\xd9', 'latin1');
+  const imgSha = crypto.createHash('sha256').update(imgBytes).digest('hex');
+  const imgUp = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: {
+      ...headers,
+      'Content-Type': 'image/jpeg',
+      'X-File-Name': 'NOT_A_PAIRED_VIDEO.jpg',
+      'X-File-Sha256': imgSha,
+      'X-Live-Group-Id': 'ACCIDENTAL-GROUP-102',
+      'X-Asset-Role': 'paired_video',
+    },
+    body: imgBytes,
+  });
+  assert.equal(imgUp.status, 200);
+  const afterUp = await (await ctx.request('/api/photos?limit=5&offset=0', { headers })).json();
+  assert.equal(afterUp.totalCount, expectedVisible + 1);
+  assert.ok(afterUp.photos.some((p) => p.hash === imgSha));
+});
