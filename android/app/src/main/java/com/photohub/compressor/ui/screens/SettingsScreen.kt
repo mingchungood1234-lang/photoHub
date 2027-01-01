@@ -110,9 +110,9 @@ fun SettingsScreen(
     if (showClearCacheConfirm) {
         AlertDialog(
             onDismissRequest = { showClearCacheConfirm = false },
-            title = { Text("Clear App Cache?", fontWeight = FontWeight.ExtraBold) },
+            title = { Text("Clear Temporary Files?", fontWeight = FontWeight.ExtraBold) },
             text = {
-                Text("Removes regenerable cloud thumbnails and cached video proxies from PhotoHub. Your device Gallery and login session are never affected.")
+                Text("Removes leftover temporary files and preview cache. Waiting uploads, your Gallery, and login session are never touched.")
             },
             confirmButton = {
                 Button(
@@ -122,7 +122,7 @@ fun SettingsScreen(
                         viewModel.clearLocalProxyCache()
                     }
                 ) {
-                    Text("Clear Cache")
+                    Text("Clear Temporary Files")
                 }
             },
             dismissButton = {
@@ -337,6 +337,12 @@ fun SettingsScreen(
                                     storage.usageFraction >= 0.75f -> PhotoHubOrange
                                     else -> PhotoHubMint
                                 }
+                                Text(
+                                    text = "Cloud Space Used",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontWeight = FontWeight.SemiBold
+                                )
                                 Row(verticalAlignment = Alignment.Bottom, modifier = Modifier.fillMaxWidth()) {
                                     Text(
                                         text = Formatter.formatFileSize(context, storage.usedBytes),
@@ -449,7 +455,7 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         SoftOrangeButton(
-                            text = if (uiState.isTestingConnection) "Checking…" else "Refresh",
+                            text = if (uiState.isTestingConnection) "Checking…" else "Refresh Status",
                             icon = Icons.Rounded.Refresh,
                             enabled = !uiState.isTestingConnection,
                             onClick = { viewModel.refreshAccountAndStorage() },
@@ -764,19 +770,19 @@ fun SettingsScreen(
 
             // 3. App Storage & About
             item {
-                SectionBlock(title = "App Storage & About", icon = Icons.Rounded.FolderCopy) {
+                SectionBlock(title = "App Storage", icon = Icons.Rounded.FolderCopy) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "App Cache",
+                                text = "Preview Cache & Temp Files",
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.SemiBold
                             )
                             Text(
-                                text = "Auto-managed temporary preview & video cache",
+                                text = "Small image previews & leftover temp files (safe to clear)",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -792,23 +798,28 @@ fun SettingsScreen(
                     Surface(
                         onClick = { showClearCacheConfirm = true },
                         enabled = uiState.localProxyCacheBytes > 0L,
-                        shape = CircleShape,
+                        shape = RoundedCornerShape(16.dp),
                         color = PhotoHubRed.copy(alpha = if (uiState.localProxyCacheBytes > 0L) 0.12f else 0.05f),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 44.dp)
+                            .heightIn(min = 48.dp)
                     ) {
-                        Box(
+                        Column(
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                            contentAlignment = Alignment.Center
+                            horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             Text(
-                                text = "Clear Cache",
+                                text = "Clear Temporary Files",
                                 color = if (uiState.localProxyCacheBytes > 0L) PhotoHubRed else MaterialTheme.colorScheme.onSurfaceVariant,
                                 fontWeight = FontWeight.Bold,
                                 style = MaterialTheme.typography.labelLarge,
                                 maxLines = 1,
                                 softWrap = false
+                            )
+                            Text(
+                                text = "Won't delete photos or cancel waiting uploads",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }

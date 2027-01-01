@@ -7,6 +7,7 @@
  * Returns: The logged-in user's assigned folder, storage usage vs. quota, and indexed photo count.
  */
 
+const crypto = require('crypto');
 const fsp = require('fs/promises');
 const path = require('path');
 const { isS3Configured, isPrimaryS3Backend, deleteS3ObjectsBatch } = require('../services/s3Service');
@@ -15,6 +16,13 @@ const { buildClearSessionCookieHeaders, isHttpsRequest } = require('../services/
 const { logger } = require('../services/loggerService');
 
 const STORAGE_SUMMARY_TIMEOUT_MS = 2500;
+
+function timingSafeStringEqual(a, b) {
+  const bufA = Buffer.from(String(a || ''), 'utf8');
+  const bufB = Buffer.from(String(b || ''), 'utf8');
+  if (bufA.length === 0 || bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
 
 function createAccountController({
   config,
@@ -84,6 +92,64 @@ function createAccountController({
     }
   }
 
+  function isCallerAdmin(req) {
+    if (req.adminContext && req.adminContext.isAdmin === true) {
+      return true;
+    }
+    const authHeader = String((req.headers && req.headers.authorization) || '').trim();
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const providedAdminKey = String(
+      (req.headers && req.headers['x-admin-key']) || (req.query && req.query.adminKey) || bearer || ''
+    ).trim();
+    const providedAdminToken = String(
+      (req.headers && req.headers['x-admin-token']) || bearer || ''
+    ).trim();
+
+    if (config.adminKey && timingSafeStringEqual(providedAdminKey, config.adminKey)) {
+      return true;
+    }
+    if (config.adminToken && timingSafeStringEqual(providedAdminToken, config.adminToken)) {
+      return true;
+    }
+
+    const userCtx = req.userContext || {};
+    const cleanEmail = String(userCtx.email || '').trim().toLowerCase();
+    const userRec =
+      userDirectory &&
+      ((userCtx.sub && userDirectory.getBySub(userCtx.sub)) ||
+        (cleanEmail && userDirectory.getByEmail(cleanEmail)));
+    if (userRec && userRec.isAdmin === true) {
+      return true;
+    }
+    if (cleanEmail && config.adminEmails instanceof Set && config.adminEmails.has(cleanEmail)) {
+      return true;
+    }
+
+    // Open local dev mode ONLY when neither admin credentials nor any user auth are configured
+    const hasAdminConfig = Boolean(
+      config.adminKey ||
+        config.adminToken ||
+        (config.adminEmails instanceof Set && config.adminEmails.size > 0)
+    );
+    const anyUserAuthConfigured = Boolean(
+      (config.userKeyMap && config.userKeyMap.size > 0) ||
+        config.apiKey ||
+        config.googleClientId ||
+        config.requireAuth
+    );
+    return !hasAdminConfig && !anyUserAuthConfigured;
+  }
+
+  function requireAdminForStorage(req, res) {
+    if (isCallerAdmin(req)) return true;
+    res.status(403).json({
+      success: false,
+      code: 'ADMIN_REQUIRED',
+      error: 'Admin access is required.',
+    });
+    return false;
+  }
+
   return {
     async getStorage(req, res) {
       try {
@@ -99,7 +165,46 @@ function createAccountController({
       }
     },
 
-    async getStorageBufferStatus(_req, res) {
+    async getMySyncStatus(req, res) {
+      try {
+        const hashIndex = req.userContext && req.userContext.hashIndex;
+        let pendingCount = 0;
+        let syncingCount = 0;
+        let failedCount = 0;
+
+        if (hashIndex && hashIndex.records && typeof hashIndex.records.values === 'function') {
+          for (const rec of hashIndex.records.values()) {
+            if (!rec || rec.deletedAt) continue;
+            const mainState = String(rec.storageState || '').toLowerCase();
+            const proxyState = String(rec.deviceProxyStorageState || '').toLowerCase();
+            if (mainState === 'failed' || proxyState === 'failed') {
+              failedCount += 1;
+            } else if (mainState === 'syncing' || proxyState === 'syncing') {
+              syncingCount += 1;
+            } else if (mainState === 'staged' || proxyState === 'staged') {
+              pendingCount += 1;
+            }
+          }
+        }
+
+        const acceptingUploads = ssdBufferService && typeof ssdBufferService.isAcceptingUploads === 'function'
+          ? await ssdBufferService.isAcceptingUploads()
+          : true;
+
+        return res.json({
+          success: true,
+          pendingCount,
+          syncingCount,
+          failedCount,
+          acceptingUploads,
+        });
+      } catch (err) {
+        return res.status(500).json({ success: false, error: err.message });
+      }
+    },
+
+    async getStorageBufferStatus(req, res) {
+      if (!requireAdminForStorage(req, res)) return undefined;
       try {
         const bufStatus = ssdBufferService
           ? await ssdBufferService.getStatus()
@@ -114,6 +219,7 @@ function createAccountController({
               pinnedProxyBytes: 0,
               freeDiskBytes: null,
               minFreeBytes: (config.ssdBuffer && config.ssdBuffer.minFreeBytes) || 0,
+              perUserCache: [],
             };
         const workerStatus = stagingDrainWorker
           ? stagingDrainWorker.getWorkerStatus()
@@ -133,7 +239,8 @@ function createAccountController({
       }
     },
 
-    async retryFailedDrain(_req, res) {
+    async retryFailedDrain(req, res) {
+      if (!requireAdminForStorage(req, res)) return undefined;
       try {
         if (!stagingDrainWorker || !ssdBufferService || !ssdBufferService.enabled) {
           return res.json({

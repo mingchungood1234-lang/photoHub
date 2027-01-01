@@ -571,3 +571,106 @@ struct CloudLoadingSkeletonView: View {
         }
     }
 }
+
+/// Reusable collapsible drawer for raw diagnostic codes, plist arrays, and HTTP/system errors.
+/// Collapsed by default so everyday screens stay plain-language and scannable.
+struct TechnicalDetailsSection: View {
+    let details: String?
+    var title: String = "Technical Details"
+
+    @State private var isExpanded: Bool = false
+    @State private var copied: Bool = false
+
+    private var cleanDetails: String {
+        (details ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        if !cleanDetails.isEmpty {
+            DisclosureGroup(isExpanded: $isExpanded) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(cleanDetails)
+                        .font(.caption2.monospaced())
+                        .foregroundColor(PhotoHubPalette.muted)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    HStack {
+                        Spacer()
+                        Button {
+                            UIPasteboard.general.string = cleanDetails
+                            copied = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                                copied = false
+                            }
+                        } label: {
+                            Label(copied ? "Copied" : "Copy Details", systemImage: copied ? "checkmark" : "doc.on.doc")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(PhotoHubPalette.orange)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.top, 6)
+            } label: {
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(PhotoHubPalette.muted)
+            }
+            .tint(PhotoHubPalette.muted)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(PhotoHubPalette.canvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+    }
+}
+
+struct FriendlyErrorSummary: Equatable, Sendable {
+    let title: String
+    let helper: String?
+    let technicalDetails: String?
+}
+
+enum PlainLanguageErrorMapper {
+    static func format(_ raw: String) -> FriendlyErrorSummary {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+
+        if lower.contains("home_node_offline") || lower.contains("http 503") || lower.contains("home storage node") {
+            return FriendlyErrorSummary(
+                title: "Home storage is offline.",
+                helper: "Uploads are paused to keep your photos safe and will retry when it's back online.",
+                technicalDetails: trimmed
+            )
+        }
+        if lower.contains("staging_buffer_full") || lower.contains("http 507") || lower.contains("staging buffer") {
+            return FriendlyErrorSummary(
+                title: "Upload queue is busy right now.",
+                helper: "Wait a few minutes and try again.",
+                technicalDetails: trimmed
+            )
+        }
+        if lower.contains("http 413") || lower.contains("413") || lower.contains("payload too large") || lower.contains("file is too large") {
+            return FriendlyErrorSummary(
+                title: "This file is too large for this connection.",
+                helper: "Connect via your direct home/Tailscale route or split into smaller parts.",
+                technicalDetails: trimmed
+            )
+        }
+        if lower.contains("system delete dialog within 8s") || lower.contains("photolibraryd") {
+            return FriendlyErrorSummary(
+                title: "Couldn't show the delete confirmation.",
+                helper: "Check Photos permission and Screen Time limits, then try again.",
+                technicalDetails: trimmed
+            )
+        }
+        if lower.contains("nsurlerrordomain") || lower.contains("error -999") {
+            return FriendlyErrorSummary(
+                title: "Upload paused — tap Resume to continue.",
+                helper: "Check Background App Refresh in Settings → General, then try again.",
+                technicalDetails: trimmed
+            )
+        }
+        return FriendlyErrorSummary(title: trimmed, helper: nil, technicalDetails: nil)
+    }
+}

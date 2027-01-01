@@ -183,6 +183,9 @@ struct SettingsView: View {
 
             if let storage = settings.serverStorage {
                 VStack(alignment: .leading, spacing: 8) {
+                    Text("Cloud Space Used")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(PhotoHubPalette.muted)
                     HStack(alignment: .firstTextBaseline) {
                         Text(formatBytes(storage.usedBytes))
                             .font(.title3.weight(.heavy).monospacedDigit())
@@ -270,7 +273,7 @@ struct SettingsView: View {
                         } else {
                             Image(systemName: "arrow.clockwise")
                         }
-                        Text("Refresh")
+                        Text("Refresh Status")
                     }
                     .frame(maxWidth: .infinity)
                 }
@@ -424,23 +427,26 @@ struct SettingsView: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 8) {
-                Text("Night Backup Defaults")
+                Text("Overnight Backup Defaults")
                     .font(.subheadline.weight(.semibold))
                     .foregroundColor(PhotoHubPalette.ink)
 
-                pickerRow("Rolling Staging Cap") {
-                    Picker("Rolling Staging Cap", selection: $settings.nightBackupWindowLimitMB) {
+                pickerRow("Max Temp Space") {
+                    Picker("Max Temp Space", selection: $settings.nightBackupWindowLimitMB) {
                         Text("500 MB").tag(500)
                         Text("750 MB").tag(750)
                         Text("1 GB").tag(1024)
                     }
                     .labelsHidden()
                 }
+                Text("Not a daily limit — clears automatically as each upload finishes.")
+                    .font(.caption2)
+                    .foregroundColor(PhotoHubPalette.muted)
 
-                Toggle("Night Backup Wi-Fi Only", isOn: $settings.nightBackupWifiOnly)
+                Toggle("Wi-Fi Only", isOn: $settings.nightBackupWifiOnly)
                     .tint(PhotoHubPalette.orange)
 
-                Toggle("Night Backup Require Charging", isOn: $settings.nightBackupRequireCharging)
+                Toggle("Only While Plugged In", isOn: $settings.nightBackupRequireCharging)
                     .tint(PhotoHubPalette.orange)
             }
 
@@ -505,31 +511,31 @@ struct SettingsView: View {
         sectionCard(title: "App Storage", icon: "internaldrive.fill") {
             VStack(spacing: 8) {
                 storageBucketRow(
-                    title: "Temp / Orphaned Exports & Proxies",
-                    subtitle: "Ephemeral work files & orphaned staging",
+                    title: "Leftover Temp Files",
+                    subtitle: "Safe to clear",
                     valueText: formatBytes(storageBreakdown.tempOrphanBytes),
                     valueColor: storageBreakdown.tempOrphanBytes > 0 ? PhotoHubPalette.orange : PhotoHubPalette.muted
                 )
 
                 storageBucketRow(
-                    title: "Active Upload Staging",
+                    title: "Waiting to Upload",
                     subtitle: storageBreakdown.activeStagingFileCount == 0
-                        ? "Protected queued or paused uploads (read-only)"
-                        : "\(storageBreakdown.activeStagingFileCount) protected file(s) waiting to finish (read-only)",
+                        ? "Clears automatically once uploads finish"
+                        : "\(storageBreakdown.activeStagingFileCount) file(s) waiting — clears automatically once uploads finish",
                     valueText: formatBytes(storageBreakdown.activeStagingBytes),
                     valueColor: PhotoHubPalette.ink
                 )
 
                 storageBucketRow(
-                    title: "Thumbnail / URLCache",
-                    subtitle: "Bounded gallery previews & media cache",
+                    title: "Preview Cache",
+                    subtitle: "Small image previews for faster scrolling",
                     valueText: formatBytes(storageBreakdown.thumbnailAndURLCacheBytes),
                     valueColor: PhotoHubPalette.ink
                 )
 
                 storageBucketRow(
-                    title: "Tracker Database & Logs",
-                    subtitle: "Synced asset index & rotated logs (protected)",
+                    title: "App Data & Logs",
+                    subtitle: "Needed for app history — not cleared by cleanup",
                     valueText: formatBytes(storageBreakdown.trackerAndLogsBytes),
                     valueColor: PhotoHubPalette.muted
                 )
@@ -539,21 +545,26 @@ struct SettingsView: View {
             Button {
                 showClearCacheConfirm = true
             } label: {
-                HStack(spacing: 8) {
-                    if isCleaningStorage {
-                        ProgressView()
-                            .scaleEffect(0.85)
-                            .tint(PhotoHubPalette.rose)
+                VStack(spacing: 2) {
+                    HStack(spacing: 8) {
+                        if isCleaningStorage {
+                            ProgressView()
+                                .scaleEffect(0.85)
+                                .tint(PhotoHubPalette.rose)
+                        }
+                        Text(isCleaningStorage ? "Clearing Temporary Files…" : "Clear Temporary Files")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(canClean ? PhotoHubPalette.rose : PhotoHubPalette.muted)
                     }
-                    Text(isCleaningStorage ? "Cleaning Temp & Cache…" : "Clean Temp & Cache")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(canClean ? PhotoHubPalette.rose : PhotoHubPalette.muted)
+                    Text("Won't delete photos or cancel waiting uploads")
+                        .font(.caption2)
+                        .foregroundColor(PhotoHubPalette.muted)
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 11)
+                .padding(.vertical, 10)
                 .background(
                     PhotoHubPalette.rose.opacity(canClean ? 0.11 : 0.05),
-                    in: Capsule()
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
                 )
             }
             .buttonStyle(.plain)
@@ -587,8 +598,8 @@ struct SettingsView: View {
                 }
             }
         }
-        .alert("Clean Temp & Cache?", isPresented: $showClearCacheConfirm) {
-            Button("Clean Temp & Cache", role: .destructive) {
+        .alert("Clear Temporary Files?", isPresented: $showClearCacheConfirm) {
+            Button("Clear Temporary Files", role: .destructive) {
                 Task {
                     isCleaningStorage = true
                     LocalProxySyncManager.shared.cancel()
@@ -599,7 +610,7 @@ struct SettingsView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Removes orphaned temporary exports, stale proxies, and regenerable thumbnail/media caches. Active upload staging, your asset tracker database, Apple Photos library, and login session are never touched.")
+            Text("Removes leftover temporary files and preview cache. Waiting uploads, your app history, Photos library, and login session are never touched.")
         }
     }
 
@@ -701,7 +712,7 @@ extension View {
             } else {
                 if current.isRestoreAll, current.leftoverProxyCount > 0, let onDeleteLeftoverProxies {
                     Button(
-                        "Delete \(current.leftoverProxyCount) Proxies",
+                        "Remove \(current.leftoverProxyCount) Small Copies",
                         role: .destructive
                     ) {
                         onDeleteLeftoverProxies(current.leftoverProxyHashes)

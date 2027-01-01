@@ -315,7 +315,7 @@ fun CompressScreen(
 
                 MoreToolRow(
                     icon = Icons.Rounded.ImageSearch,
-                    title = "Check or Restore Proxy",
+                    title = "Check or Restore Small Copy",
                     subtitle = "Inspect local copies and restore full originals",
                     enabled = !uiState.isInspectingGalleryUris && !uiState.isProcessing,
                     onClick = {
@@ -495,9 +495,9 @@ fun CompressScreen(
                             ) {
                                 val n = uiState.selectedCount
                                 val label = when {
-                                    settingsState.isBackupOnlyMode -> "Back Up $n (Keep Originals)"
-                                    settingsState.keepLocalProxyInPhotos -> "Compress $n"
-                                    else -> "Backup $n"
+                                    settingsState.isBackupOnlyMode -> "Back Up $n (Full Quality)"
+                                    settingsState.keepLocalProxyInPhotos -> "Back Up & Free Space ($n)"
+                                    else -> "Back Up $n"
                                 }
                                 GradientPrimaryButton(
                                     text = label,
@@ -541,11 +541,18 @@ fun CompressScreen(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
-                                        Text(
-                                            text = "Include restored originals (${uiState.restoredOriginalsCount})",
-                                            style = MaterialTheme.typography.labelLarge,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "Also shrink downloaded originals (${uiState.restoredOriginalsCount})",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Text(
+                                                text = "Off by default so full-quality copies you downloaded stay untouched",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
                                         Switch(
                                             checked = uiState.includeRestoredOriginals,
                                             onCheckedChange = { viewModel.setIncludeRestoredOriginals(it) },
@@ -1004,22 +1011,37 @@ private fun SummaryHeader(
                 }
             }
         } else {
+            Text(
+                text = "After backing up, keep:",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontWeight = FontWeight.SemiBold
+            )
             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                 SegmentedButton(
                     selected = keepLocalProxy,
                     onClick = { onToggleKeepLocal(true) },
                     shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2)
                 ) {
-                    Text("Keep Proxy", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                    Text("Small copy", style = MaterialTheme.typography.labelMedium, maxLines = 1)
                 }
                 SegmentedButton(
                     selected = !keepLocalProxy,
                     onClick = { onToggleKeepLocal(false) },
                     shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2)
                 ) {
-                    Text("Delete Only", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                    Text("Cloud only", style = MaterialTheme.typography.labelMedium, maxLines = 1)
                 }
             }
+            Text(
+                text = if (keepLocalProxy) {
+                    "Browse photos offline. Turn off to store in Cloud only."
+                } else {
+                    "Frees maximum phone space. Full quality stays in Cloud."
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
 
             if (uiState.restoredOriginalsCount > 0 || uiState.includeRestoredOriginals) {
                 Row(
@@ -1027,24 +1049,30 @@ private fun SummaryHeader(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text(
-                            text = "Include restored originals",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        if (uiState.restoredOriginalsCount > 0) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
                             Text(
-                                text = "(${uiState.restoredOriginalsCount})",
+                                text = "Also shrink downloaded originals",
                                 style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = PhotoHubOrange
+                                fontWeight = FontWeight.SemiBold
                             )
+                            if (uiState.restoredOriginalsCount > 0) {
+                                Text(
+                                    text = "(${uiState.restoredOriginalsCount})",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = PhotoHubOrange
+                                )
+                            }
                         }
+                        Text(
+                            text = "Off by default so full-quality copies you downloaded stay untouched",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                     Switch(
                         checked = uiState.includeRestoredOriginals,
@@ -1210,7 +1238,7 @@ private fun GalleryProxyInspectionDialog(
         onDismissRequest = onDismiss,
         title = {
             Text(
-                text = if (proxyCount > 0) "$proxyCount Proxy · ${items.size} Checked" else "${items.size} Original",
+                text = if (proxyCount > 0) "$proxyCount Small Copy · ${items.size} Checked" else "${items.size} Full Quality",
                 fontWeight = FontWeight.Bold
             )
         },
@@ -1267,7 +1295,7 @@ private fun GalleryProxyInspectionDialog(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     val (verdictLabel, verdictColor) = when (item.kind) {
-                                        GalleryMediaKind.PROXY -> "PROXY" to PhotoHubOrange
+                                        GalleryMediaKind.PROXY -> "SMALL COPY" to PhotoHubOrange
                                         GalleryMediaKind.ORIGINAL_BACKED_UP -> "ORIGINAL · SYNCED" to PhotoHubMint
                                         GalleryMediaKind.ORIGINAL_UNBACKED -> "ORIGINAL" to MaterialTheme.colorScheme.onSurfaceVariant
                                         GalleryMediaKind.UNKNOWN -> "UNKNOWN" to MaterialTheme.colorScheme.onSurfaceVariant
@@ -1897,7 +1925,7 @@ private fun DuplicateCleanerDialog(
                                                         maxLines = 1
                                                     )
                                                     Text(
-                                                        text = if (item.isProxy) "Proxy" else "${item.width}×${item.height}",
+                                                        text = if (item.isProxy) "Small Copy" else "${item.width}×${item.height}",
                                                         style = MaterialTheme.typography.labelSmall,
                                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                         maxLines = 1

@@ -78,7 +78,7 @@ struct NightBackupSheet: View {
                     .padding(.vertical, 14)
                 }
             }
-            .navigationTitle("Night Backup")
+            .navigationTitle("Overnight Backup")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -93,13 +93,13 @@ struct NightBackupSheet: View {
                     coordinator.triggerPreFlightRefresh(settings: settings)
                 }
             }
-            .alert("Cancel Night Backup?", isPresented: $showCancelConfirm) {
-                Button("Cancel & Clean Staging", role: .destructive) {
+            .alert("Stop Overnight Backup?", isPresented: $showCancelConfirm) {
+                Button("Stop & Clear Temp Files", role: .destructive) {
                     coordinator.triggerCancelAndCleanStaging()
                 }
                 Button("Keep Running", role: .cancel) {}
             } message: {
-                Text("Stops queued overnight uploads and deletes staged copies from the app's staging folder. Already uploaded items stay safe on your server and your Apple Photos library is untouched.")
+                Text("Stops waiting uploads and clears temporary files. Your Photos library and backed-up Cloud copies stay safe.")
             }
         }
     }
@@ -116,28 +116,36 @@ struct NightBackupSheet: View {
                     .background(PhotoHubPalette.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(cp.isActive ? "Night Backup Running" : "Overnight Rolling Backup")
+                    Text(cp.isActive ? "Overnight Backup Running" : "Overnight Backup")
                         .font(.headline.weight(.bold))
                         .foregroundColor(PhotoHubPalette.ink)
-                    Text("Uploads originals in a bounded rolling window without bloating phone storage.")
+                    Text("Back up large batches while you sleep without filling phone storage.")
                         .font(.caption)
                         .foregroundColor(PhotoHubPalette.muted)
                 }
             }
 
             if cp.isActive || coordinator.activeEngine != .idle {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(engineBadgeColor)
-                        .frame(width: 8, height: 8)
-                    Text(coordinator.activeEngine.badgeTitle)
-                        .font(.caption.weight(.bold))
-                        .foregroundColor(engineBadgeColor)
-                    Spacer()
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(engineBadgeColor)
+                            .frame(width: 8, height: 8)
+                        Text(coordinator.activeEngine.badgeTitle)
+                            .font(.caption.weight(.bold))
+                            .foregroundColor(engineBadgeColor)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(engineBadgeColor.opacity(0.12), in: Capsule())
+
+                    if let subtitle = coordinator.activeEngine.helperSubtitle {
+                        Text(subtitle)
+                            .font(.caption)
+                            .foregroundColor(PhotoHubPalette.muted)
+                    }
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(engineBadgeColor.opacity(0.12), in: Capsule())
 
                 let diagNote = coordinator.activeEngine.fallbackReason ?? coordinator.schedulerDiagnosticNote
                 if let diagNote, !diagNote.isEmpty {
@@ -145,20 +153,12 @@ struct NightBackupSheet: View {
                     let plistList = res.permittedIdentifiers.isEmpty
                         ? "(none)"
                         : res.permittedIdentifiers.joined(separator: ", ")
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(diagNote)
-                            .font(.caption2)
-                            .foregroundColor(PhotoHubPalette.muted)
-                        Text("Bundle ID: \(res.bundleIdentifier)")
-                            .font(.caption2.monospaced())
-                            .foregroundColor(PhotoHubPalette.muted)
-                        Text("Info.plist BGTask IDs: \(plistList)")
-                            .font(.caption2.monospaced())
-                            .foregroundColor(PhotoHubPalette.muted)
-                    }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(PhotoHubPalette.canvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    let rawDiag = """
+                    \(diagNote)
+                    Bundle ID: \(res.bundleIdentifier)
+                    BGTaskSchedulerPermittedIdentifiers: \(plistList)
+                    """
+                    TechnicalDetailsSection(details: rawDiag)
                 }
             }
         }
@@ -232,16 +232,16 @@ struct NightBackupSheet: View {
             .background(PhotoHubPalette.canvas, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("Rolling Staging Cap")
+                Text("Max Temp Space")
                     .font(.subheadline.weight(.semibold))
                     .foregroundColor(PhotoHubPalette.ink)
-                Picker("Rolling Staging Cap", selection: $windowLimitMB) {
+                Picker("Max Temp Space", selection: $windowLimitMB) {
                     Text("500 MB").tag(500)
                     Text("750 MB").tag(750)
                     Text("1 GB").tag(1024)
                 }
                 .pickerStyle(.segmented)
-                Text("Only up to \(capLabel(windowLimitMB)) is staged at once; files delete immediately after each upload confirms.")
+                Text("Not a daily limit — clears automatically as each upload finishes.")
                     .font(.caption2)
                     .foregroundColor(PhotoHubPalette.muted)
             }
@@ -249,36 +249,46 @@ struct NightBackupSheet: View {
             Divider()
 
             Toggle(isOn: $wifiOnly) {
-                HStack(spacing: 6) {
-                    Text("Wi-Fi Only")
-                        .font(.subheadline.weight(.medium))
-                    statusPill(
-                        ok: coordinator.isOnWifi,
-                        okText: "Wi-Fi On",
-                        warnText: "No Wi-Fi"
-                    )
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("Wi-Fi Only")
+                            .font(.subheadline.weight(.medium))
+                        statusPill(
+                            ok: coordinator.isOnWifi,
+                            okText: "Wi-Fi On",
+                            warnText: "No Wi-Fi"
+                        )
+                    }
+                    Text("Won't use mobile data")
+                        .font(.caption2)
+                        .foregroundColor(PhotoHubPalette.muted)
                 }
             }
             .tint(PhotoHubPalette.orange)
 
             Toggle(isOn: $requireCharging) {
-                HStack(spacing: 6) {
-                    Text("Require Charging")
-                        .font(.subheadline.weight(.medium))
-                    statusPill(
-                        ok: coordinator.isChargingOrFull,
-                        okText: "Plugged In",
-                        warnText: "Unplugged"
-                    )
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("Only While Plugged In")
+                            .font(.subheadline.weight(.medium))
+                        statusPill(
+                            ok: coordinator.isChargingOrFull,
+                            okText: "Plugged In",
+                            warnText: "Unplugged"
+                        )
+                    }
+                    Text("Turning on helps big backups finish reliably.")
+                        .font(.caption2)
+                        .foregroundColor(PhotoHubPalette.muted)
                 }
             }
             .tint(PhotoHubPalette.orange)
 
             Toggle(isOn: $batterySaverDiscretionary) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Battery-Saver / Wait for Idle")
+                    Text("Battery-Saver Pacing")
                         .font(.subheadline.weight(.medium))
-                    Text("Paces transfers for lower heat instead of starting at maximum speed.")
+                    Text("Paces uploads for lower heat instead of running at top speed.")
                         .font(.caption2)
                         .foregroundColor(PhotoHubPalette.muted)
                 }
@@ -292,7 +302,7 @@ struct NightBackupSheet: View {
                     .font(.caption)
                     .foregroundColor(PhotoHubPalette.warmAmber)
                     .padding(.top, 2)
-                Text("Keep iPhone plugged in, connected to Wi-Fi, Low Power Mode OFF, and don't force-close the app.")
+                Text("Keep iPhone plugged in, connected to Wi-Fi, Low Power Mode OFF, Background App Refresh ON (Settings → General), and don't force-close the app.")
                     .font(.caption)
                     .foregroundColor(PhotoHubPalette.muted)
             }
@@ -328,7 +338,7 @@ struct NightBackupSheet: View {
             HStack(spacing: 8) {
                 Image(systemName: "moon.stars.fill")
                     .font(.headline)
-                Text("Start Night Backup")
+                Text("Start Overnight Backup")
                     .font(.headline.weight(.heavy))
             }
             .frame(maxWidth: .infinity)
@@ -363,19 +373,22 @@ struct NightBackupSheet: View {
 
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Current Staging Used")
+                    Text("Temp Space Used")
                         .font(.caption.weight(.semibold))
                         .foregroundColor(PhotoHubPalette.muted)
-                    Text("\(formatBytes(stagedUsed)) / \(capLabel(cp.targetScope.clampedWindowLimitMB))")
+                    Text("\(formatBytes(stagedUsed)) of \(capLabel(cp.targetScope.clampedWindowLimitMB))")
                         .font(.subheadline.weight(.bold).monospacedDigit())
                         .foregroundColor(stagedUsed > capBytes ? PhotoHubPalette.warmAmber : PhotoHubPalette.ink)
+                    Text("Clears as files finish")
+                        .font(.caption2)
+                        .foregroundColor(PhotoHubPalette.muted)
                 }
                 Spacer()
                 VStack(alignment: .trailing, spacing: 2) {
-                    Text("Active Files")
+                    Text("Queue")
                         .font(.caption.weight(.semibold))
                         .foregroundColor(PhotoHubPalette.muted)
-                    Text("\(cp.stagedEntries.count) staged · \(cp.pendingAssetIDs.count) queued")
+                    Text("\(cp.stagedEntries.count) uploading · \(cp.pendingAssetIDs.count) waiting")
                         .font(.caption.weight(.bold).monospacedDigit())
                         .foregroundColor(PhotoHubPalette.ink)
                 }
@@ -398,9 +411,20 @@ struct NightBackupSheet: View {
             }
 
             if let err = cp.lastErrorMessage, !err.isEmpty {
-                Text(err)
-                    .font(.caption2)
-                    .foregroundColor(PhotoHubPalette.rose)
+                let mapped = PlainLanguageErrorMapper.format(err)
+                VStack(alignment: .leading, spacing: 6) {
+                    if cp.pauseReason == nil {
+                        Text(mapped.title)
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(PhotoHubPalette.rose)
+                        if let helper = mapped.helper {
+                            Text(helper)
+                                .font(.caption2)
+                                .foregroundColor(PhotoHubPalette.muted)
+                        }
+                    }
+                    TechnicalDetailsSection(details: mapped.technicalDetails ?? err)
+                }
             }
         }
         .padding(16)
@@ -417,7 +441,7 @@ struct NightBackupSheet: View {
                 Button {
                     coordinator.triggerResume(settings: settings)
                 } label: {
-                    Label("Resume Night Backup", systemImage: "play.fill")
+                    Label("Resume Overnight Backup", systemImage: "play.fill")
                         .font(.subheadline.weight(.bold))
                         .frame(maxWidth: .infinity)
                 }
@@ -436,12 +460,17 @@ struct NightBackupSheet: View {
             Button {
                 showCancelConfirm = true
             } label: {
-                Text("Cancel & Clean Staging")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundColor(PhotoHubPalette.rose)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 11)
-                    .background(PhotoHubPalette.rose.opacity(0.11), in: Capsule())
+                VStack(spacing: 2) {
+                    Text("Stop & Clear Temp Files")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(PhotoHubPalette.rose)
+                    Text("Stops waiting uploads. Your Photos stay safe.")
+                        .font(.caption2)
+                        .foregroundColor(PhotoHubPalette.muted)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(PhotoHubPalette.rose.opacity(0.11), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             }
             .buttonStyle(.plain)
         }
@@ -452,7 +481,7 @@ struct NightBackupSheet: View {
     private var morningSummaryCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("Last Night Backup Summary", systemImage: "sunrise.fill")
+                Label("Last Overnight Backup Summary", systemImage: "sunrise.fill")
                     .font(.subheadline.weight(.bold))
                     .foregroundColor(PhotoHubPalette.ink)
                 Spacer()
@@ -466,8 +495,8 @@ struct NightBackupSheet: View {
             VStack(spacing: 8) {
                 summaryRow(label: "Uploaded", value: "\(cp.completedCount) (\(formatBytes(cp.bytesUploaded)))", color: PhotoHubPalette.mint)
                 summaryRow(label: "Already on Server", value: "\(cp.skippedDuplicateCount)", color: PhotoHubPalette.ink)
-                summaryRow(label: "Failed / Retrying", value: "\(cp.failedCount)", color: cp.failedCount > 0 ? PhotoHubPalette.rose : PhotoHubPalette.muted)
-                summaryRow(label: "Staging Left on Phone", value: formatBytes(coordinator.currentStagingDiskBytes), color: coordinator.currentStagingDiskBytes == 0 ? PhotoHubPalette.mint : PhotoHubPalette.orange)
+                summaryRow(label: "Needs Retry", value: "\(cp.failedCount)", color: cp.failedCount > 0 ? PhotoHubPalette.rose : PhotoHubPalette.muted)
+                summaryRow(label: "Temp Space Left on Phone", value: formatBytes(coordinator.currentStagingDiskBytes), color: coordinator.currentStagingDiskBytes == 0 ? PhotoHubPalette.mint : PhotoHubPalette.orange)
             }
             .padding(12)
             .background(PhotoHubPalette.canvas, in: RoundedRectangle(cornerRadius: 12, style: .continuous))

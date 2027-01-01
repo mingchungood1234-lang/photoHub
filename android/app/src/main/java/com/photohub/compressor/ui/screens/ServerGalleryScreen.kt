@@ -780,7 +780,7 @@ fun ServerGalleryScreen(
                                             Icon(Icons.Rounded.WifiOff, null, tint = PhotoHubOrange, modifier = Modifier.size(16.dp))
                                             Spacer(modifier = Modifier.width(8.dp))
                                             Text(
-                                                "Offline cache · $err",
+                                                "Offline previews · $err",
                                                 style = MaterialTheme.typography.bodySmall,
                                                 fontWeight = FontWeight.Medium,
                                                 maxLines = 1,
@@ -1482,7 +1482,7 @@ private fun CloudControlBar(
                                         .background(if (selected) Color.White else PhotoHubOrange)
                                 )
                                 Text(
-                                    text = "Needs Proxy (${uiState.unproxiedCount})",
+                                    text = "Needs Small Copy (${uiState.unproxiedCount})",
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.Bold,
                                     color = if (selected) Color.White else MaterialTheme.colorScheme.onPrimaryContainer
@@ -1584,7 +1584,7 @@ private fun UnproxiedBanner(
                         Spacer(modifier = Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                "Creating proxies ${uiState.batchCompleted}/${uiState.batchTotal}",
+                                "Creating small copies ${uiState.batchCompleted}/${uiState.batchTotal}",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Bold
                             )
@@ -1623,9 +1623,9 @@ private fun UnproxiedBanner(
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
                                 text = if (uiState.filterMode == ServerGalleryFilter.NEEDS_PROXY) {
-                                    "Showing ${uiState.unproxiedCount} unproxied · Tap for All"
+                                    "Showing ${uiState.unproxiedCount} without small copy · Tap for All"
                                 } else {
-                                    "${uiState.unproxiedCount} item${if (uiState.unproxiedCount == 1) "" else "s"} missing proxy"
+                                    "${uiState.unproxiedCount} item${if (uiState.unproxiedCount == 1) "" else "s"} can be shrunk"
                                 },
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Bold
@@ -1644,7 +1644,7 @@ private fun UnproxiedBanner(
                                 .padding(horizontal = 12.dp, vertical = 6.dp)
                         ) {
                             Text(
-                                "Proxy All",
+                                "Shrink All Backed-Up",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = Color.White
@@ -1780,7 +1780,7 @@ fun BatchRestoreConfirmDialog(
                             contentColor = MaterialTheme.colorScheme.onError
                         )
                     ) {
-                        Text("Delete ${request.leftoverProxyCount} Proxies")
+                        Text("Remove ${request.leftoverProxyCount} Small Copies")
                     }
                 } else if (request.hasEnoughStorageForAll) {
                     Button(onClick = { onConfirm(true) }) {
@@ -1856,7 +1856,7 @@ private fun RestoreOriginalsBanner(
                     )
                     Spacer(modifier = Modifier.width(10.dp))
                     Text(
-                        "Allowing re-proxy for selected items…",
+                        "Allowing shrinking for selected items…",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.weight(1f)
@@ -2055,16 +2055,16 @@ private fun SelectionRestoreBottomBar(
                         ) {
                             Icon(
                                 Icons.Rounded.LockOpen,
-                                contentDescription = "Allow Re-Proxy",
+                                contentDescription = "Allow Shrinking",
                                 tint = PhotoHubMint.copy(alpha = if (allowReproxyEnabled) 1f else 0.45f),
                                 modifier = Modifier.size(15.dp)
                             )
                             Spacer(modifier = Modifier.width(5.dp))
                             Text(
                                 text = if (selectedProtected.isNotEmpty() && selectedProtected.size < selectedList.size) {
-                                    "Allow Re-Proxy (${selectedProtected.size})"
+                                    "Allow Shrinking (${selectedProtected.size})"
                                 } else {
-                                    "Allow Re-Proxy"
+                                    "Allow Shrinking"
                                 },
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Bold,
@@ -3006,7 +3006,7 @@ private fun RestoreMissingProxiesDialog(
                         HorizontalDivider()
                         Text("Restored: $restoredCount", style = MaterialTheme.typography.labelMedium, color = PhotoHubMint, fontWeight = FontWeight.Bold)
                         Text("Already on Phone: $alreadyOnPhoneCount", style = MaterialTheme.typography.labelMedium)
-                        Text("Pending Proxy / Skipped: $skippedPendingCount", style = MaterialTheme.typography.labelMedium, color = PhotoHubAmber)
+                        Text("Preparing Small Copy / Skipped: $skippedPendingCount", style = MaterialTheme.typography.labelMedium, color = PhotoHubAmber)
                         Text("Failed: $failedCount", style = MaterialTheme.typography.labelMedium, color = PhotoHubRed)
                     }
                     else -> {
@@ -3024,12 +3024,12 @@ private fun RestoreMissingProxiesDialog(
                                 fontWeight = FontWeight.Bold
                             )
                             val motionLabel = if (restoreMotionWithMotion) {
-                                "$motionMissingCount Motion Photo(s) (full motion)"
+                                "$motionMissingCount Motion Photo(s) (with motion)"
                             } else {
-                                "$motionMissingCount Motion Photo(s) (static proxy)"
+                                "$motionMissingCount Motion Photo(s) (small still)"
                             }
                             Text(
-                                "$motionLabel, $staticPhotoMissingCount static photo(s) (proxy), $videoMissingCount video(s)",
+                                "$motionLabel, $staticPhotoMissingCount photo(s) (small copy), $videoMissingCount video(s)",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.SemiBold
                             )
@@ -3043,7 +3043,14 @@ private fun RestoreMissingProxiesDialog(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Text("Restore Motion Photos with motion", style = MaterialTheme.typography.bodyMedium)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Include motion & sound", style = MaterialTheme.typography.bodyMedium)
+                                    Text(
+                                        "Uses more phone space than a still photo",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
                                 Switch(
                                     checked = restoreMotionWithMotion,
                                     onCheckedChange = { restoreMotionWithMotion = it }
@@ -3062,7 +3069,7 @@ private fun RestoreMissingProxiesDialog(
                             }
                             Text(
                                 text = if (restoreMotionWithMotion) {
-                                    "Motion Photos restore with full original motion by default; static photos restore as lightweight proxies. Restored items preserve dates & orientation and won't be re-uploaded."
+                                    "Motion Photos download with full motion & sound; other photos download as small copies. Uses much less space — you can grab full quality anytime."
                                 } else {
                                     "Motion Photos will restore as static proxies to save space. Full motion originals remain safe on your Home Server."
                                 },

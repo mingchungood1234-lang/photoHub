@@ -690,24 +690,60 @@
 
   function syncAdminMenuEntry() {
     const existing = $('popoverAdminLink');
+    const existingStorageBtn = $('popoverServerStorageBtn');
     const isAdmin = Boolean(state.session && state.whoami && state.whoami.isAdmin === true);
     if (!isAdmin) {
       if (existing) existing.remove();
+      if (existingStorageBtn) existingStorageBtn.remove();
       return;
     }
-    if (!existing) {
-      const anchor = $('popoverAccountBtn');
-      if (anchor && anchor.parentNode) {
+    const anchor = $('popoverAccountBtn');
+    if (anchor && anchor.parentNode) {
+      if (!existingStorageBtn) {
+        const storageBtn = document.createElement('button');
+        storageBtn.type = 'button';
+        storageBtn.id = 'popoverServerStorageBtn';
+        storageBtn.className = 'popover-item';
+        storageBtn.setAttribute('role', 'menuitem');
+        const iconSpan = document.createElement('span');
+        iconSpan.className = 'popover-icon';
+        iconSpan.setAttribute('aria-hidden', 'true');
+        iconSpan.innerHTML =
+          '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>';
+        const labelSpan = document.createElement('span');
+        labelSpan.className = 'popover-label';
+        labelSpan.textContent = 'Server Storage Health';
+        storageBtn.appendChild(iconSpan);
+        storageBtn.appendChild(labelSpan);
+        storageBtn.addEventListener('click', () => {
+          closeUserPopover();
+          openAccountSecurityModal().then(() => {
+            const card = $('adminServerStorageCard');
+            if (card && !card.classList.contains('hidden')) {
+              card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            }
+          });
+        });
+        anchor.insertAdjacentElement('afterend', storageBtn);
+      }
+      if (!existing) {
         const link = document.createElement('a');
         link.id = 'popoverAdminLink';
         link.className = 'popover-item';
         link.href = '/admin';
         link.setAttribute('role', 'menuitem');
-        link.innerHTML =
-          '<span class="popover-icon" aria-hidden="true">' +
-          '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>' +
-          '</span><span class="popover-label">Admin Dashboard</span>';
-        anchor.insertAdjacentElement('afterend', link);
+        const iconSpan = document.createElement('span');
+        iconSpan.className = 'popover-icon';
+        iconSpan.setAttribute('aria-hidden', 'true');
+        iconSpan.innerHTML =
+          '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>';
+        const labelSpan = document.createElement('span');
+        labelSpan.className = 'popover-label';
+        labelSpan.textContent = 'Admin Dashboard';
+        link.appendChild(iconSpan);
+        link.appendChild(labelSpan);
+        const refNode = $('popoverServerStorageBtn') || anchor;
+        refNode.insertAdjacentElement('afterend', link);
       }
     }
   }
@@ -751,7 +787,7 @@
       $('storageQuotaLabel').textContent = 'Connected';
       fillBar.style.width = '12%';
       fillBar.classList.remove('is-warn', 'is-danger');
-      $('storageSplitLabel').textContent = 'Originals & proxies synced';
+      $('storageSplitLabel').textContent = 'Full quality & small copies synced';
       return;
     }
     const used = Number(storage.usedBytes) || 0;
@@ -765,7 +801,7 @@
     const pct = !isUnlimited ? Math.min(100, Math.max(2, Math.round(pctRaw))) : (used > 0 ? 24 : 4);
     const isOver = Boolean(storage.isOverQuota) || (!isUnlimited && used >= quota);
 
-    $('storageUsedLabel').textContent = `${formatBytes(used)} used`;
+    $('storageUsedLabel').textContent = `Cloud Space Used: ${formatBytes(used)}`;
     if (!isUnlimited) {
       $('storageQuotaLabel').textContent = `${formatBytes(quota)} (${Math.min(100, Math.round(pctRaw))}%)`;
     } else {
@@ -804,7 +840,7 @@
     if (folderSuffix && $('navUserChip')) {
       $('navUserChip').title = `Account & Devices · ${folderSuffix.slice(3)}`;
     }
-    $('storageSplitLabel').textContent = `Full Quality ${formatBytes(masters)} · Previews ${formatBytes(proxies)}`;
+    $('storageSplitLabel').textContent = `Full Quality ${formatBytes(masters)} · Small Copies ${formatBytes(proxies)}`;
     $('storageSplitLabel').title = folderSuffix ? folderSuffix.slice(3) : '';
 
     // Show slim inline storage alert banner ONLY when >= 85% full or 100% full
@@ -1839,7 +1875,7 @@
         });
     }
 
-    // Persistent Static Invite Link Card (reusable until explicitly reset)
+    // Persistent Invite Link Card (reusable until explicitly replaced)
     if (sharedPoolState.lastInviteUrl) {
       const resBox = document.createElement('div');
       resBox.className = 'pool-invite-result';
@@ -1848,7 +1884,7 @@
       resLabel.className = 'pool-hint';
       resLabel.style.fontWeight = '700';
       resLabel.style.color = 'var(--ink)';
-      resLabel.textContent = 'Static Pool Invite Link (reusable — never expires until reset)';
+      resLabel.textContent = 'Invite Link · Same link works anytime until you replace it';
 
       const linkRow = document.createElement('div');
       linkRow.className = 'pool-invite-link-row';
@@ -1887,10 +1923,10 @@
       const resetBtn = document.createElement('button');
       resetBtn.type = 'button';
       resetBtn.className = 'btn-soft btn-xs';
-      resetBtn.textContent = 'Reset Link';
-      resetBtn.title = 'Invalidate this link and create a new static link';
+      resetBtn.textContent = 'Replace Link';
+      resetBtn.title = 'Makes a new link and turns off the old one';
       resetBtn.addEventListener('click', async () => {
-        if (!window.confirm('Reset invite link? The old link will stop working for anyone who has not joined yet.')) {
+        if (!window.confirm('Replace invite link? Makes a new link and turns off the old one for anyone who has not joined yet.')) {
           return;
         }
         resetBtn.disabled = true;
@@ -1902,13 +1938,14 @@
           });
           const d = await r.json().catch(() => ({}));
           if (!r.ok || !d.shareUrl) {
-            throw new Error(d.message || d.error || 'Could not reset invite link');
+            const friendly = formatFriendlyHttpError(r.status, d, 'Could not replace invite link');
+            throw new Error(friendly.title);
           }
           sharedPoolState.lastInviteUrl = d.shareUrl;
-          showToast('New static invite link ready. Old link revoked.', 'mint');
+          showToast('Invite link replaced. Old link turned off.', 'mint');
           renderSharedStoragePool(d.pool || pool);
         } catch (err) {
-          showToast((err && err.message) || 'Failed to reset invite link', 'rose');
+          showToast((err && err.message) || 'Could not replace invite link', 'rose');
           resetBtn.disabled = false;
         }
       });
@@ -2382,6 +2419,574 @@
     }
   }
 
+  // ==================== COLLAPSIBLE TECHNICAL DETAILS & FRIENDLY ERRORS ====================
+
+  async function copyPlainTextWithFallback(text) {
+    const clean = String(text || '');
+    if (!clean) return false;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(clean);
+        return true;
+      } catch (_) {
+        // fall through to execCommand fallback
+      }
+    }
+    const ta = document.createElement('textarea');
+    ta.value = clean;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand('copy');
+    } catch (_) {
+      ok = false;
+    }
+    document.body.removeChild(ta);
+    return ok;
+  }
+
+  function createTechnicalDetailsEl(detailsText, summaryLabel = 'Technical Details') {
+    const clean = String(detailsText || '').trim();
+    if (!clean) return null;
+
+    const details = document.createElement('details');
+    details.className = 'technical-details';
+
+    const summary = document.createElement('summary');
+    summary.textContent = summaryLabel;
+    details.appendChild(summary);
+
+    const body = document.createElement('div');
+    body.className = 'technical-details-body';
+
+    const pre = document.createElement('pre');
+    pre.className = 'technical-details-pre';
+    const code = document.createElement('code');
+    code.textContent = clean;
+    pre.appendChild(code);
+    body.appendChild(pre);
+
+    const actions = document.createElement('div');
+    actions.className = 'technical-details-actions';
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'btn-soft btn-xs';
+    copyBtn.textContent = 'Copy Details';
+    copyBtn.addEventListener('click', async () => {
+      const ok = await copyPlainTextWithFallback(clean);
+      if (ok) {
+        copyBtn.textContent = 'Details copied';
+        showToast('Details copied', 'mint');
+        setTimeout(() => {
+          copyBtn.textContent = 'Copy Details';
+        }, 2000);
+      }
+    });
+    actions.appendChild(copyBtn);
+    body.appendChild(actions);
+
+    details.appendChild(body);
+    return details;
+  }
+
+  function formatFriendlyHttpError(status, data, fallbackMsg = '') {
+    const code = String((data && data.code) || '').toUpperCase();
+    const rawMsg = String((data && (data.error || data.message)) || fallbackMsg || '').trim();
+    const rawSummary = [status ? `HTTP ${status}` : '', code, rawMsg].filter(Boolean).join(' · ');
+
+    if (status === 503 || code === 'HOME_NODE_OFFLINE') {
+      return {
+        title: 'Home storage is offline.',
+        helper: "Uploads are paused to keep your photos safe and will retry when it's back online.",
+        technicalDetails: rawSummary || 'HTTP 503 · HOME_NODE_OFFLINE',
+      };
+    }
+    if (status === 507 || code === 'STAGING_BUFFER_FULL') {
+      return {
+        title: 'Upload queue is busy right now.',
+        helper: 'Wait a few minutes and try again.',
+        technicalDetails: rawSummary || 'HTTP 507 · STAGING_BUFFER_FULL',
+      };
+    }
+    if (status === 413) {
+      return {
+        title: 'This file is too large for this connection.',
+        helper: 'Connect via your direct home/Tailscale route or split into smaller parts.',
+        technicalDetails: rawSummary || 'HTTP 413',
+      };
+    }
+    if (status === 403 && code === 'ADMIN_REQUIRED') {
+      return {
+        title: 'Admin access is required.',
+        helper: 'Ask the server admin if you need to check system storage health.',
+        technicalDetails: rawSummary || 'HTTP 403 · ADMIN_REQUIRED',
+      };
+    }
+    if (status === 401) {
+      return {
+        title: 'Your session expired.',
+        helper: 'Sign in again to continue.',
+        technicalDetails: rawSummary || 'HTTP 401',
+      };
+    }
+    if (!status) {
+      return {
+        title: "Couldn't reach the server.",
+        helper: 'Check your connection and try Refresh Status.',
+        technicalDetails: rawSummary || 'Network request failed',
+      };
+    }
+    return {
+      title: rawMsg || 'Something went wrong.',
+      helper: 'Please try again.',
+      technicalDetails: rawSummary || null,
+    };
+  }
+
+  // ==================== REGULAR-USER SYNC STATUS PILL ====================
+
+  function renderUserSyncStatusPill(statusData) {
+    const pill = $('userSyncStatusPill');
+    const textEl = $('userSyncStatusText');
+    if (!pill || !textEl) return;
+    if (!state.session || !statusData) {
+      pill.classList.add('hidden');
+      return;
+    }
+
+    const pending = Number(statusData.pendingCount) || 0;
+    const syncing = Number(statusData.syncingCount) || 0;
+    const failed = Number(statusData.failedCount) || 0;
+    const accepting = statusData.acceptingUploads !== false;
+
+    pill.classList.remove(
+      'hidden',
+      'user-sync-pill--ok',
+      'user-sync-pill--pending',
+      'user-sync-pill--warn',
+      'user-sync-pill--danger'
+    );
+
+    if (!accepting) {
+      pill.classList.add('user-sync-pill--warn');
+      textEl.textContent = 'Upload queue is busy right now.';
+      pill.title = 'Wait a few minutes before starting new uploads.';
+    } else if (failed > 0) {
+      pill.classList.add('user-sync-pill--danger');
+      textEl.textContent = `${failed} needs retry`;
+      pill.title = 'Wait for retry or contact admin if this stays stuck.';
+    } else if (pending + syncing > 0) {
+      pill.classList.add('user-sync-pill--pending');
+      textEl.textContent = `${pending + syncing} finishing backup`;
+      pill.title = 'Keep your phone copy until backup finishes.';
+    } else {
+      pill.classList.add('user-sync-pill--ok');
+      textEl.textContent = 'All backed up';
+      pill.title = 'Your backed-up photos and videos are safely stored in Cloud.';
+    }
+  }
+
+  async function refreshUserSyncStatus() {
+    if (!state.session) {
+      renderUserSyncStatusPill(null);
+      return;
+    }
+    try {
+      const res = await apiFetch('/api/storage/my-sync-status');
+      if (!res.ok) return;
+      const data = await res.json().catch(() => null);
+      if (data && data.success) {
+        renderUserSyncStatusPill(data);
+      }
+    } catch (_) {
+      // Non-blocking sync pill update
+    }
+  }
+
+  // ==================== ADMIN-ONLY SERVER STORAGE HEALTH PANEL ====================
+
+  const adminStorageHealthState = {
+    pollTimer: null,
+    loading: false,
+    lastStagingFiles: 0,
+  };
+
+  function isCurrentUserAdmin() {
+    return Boolean(state.session && state.whoami && state.whoami.isAdmin === true);
+  }
+
+  function stopAdminStoragePolling() {
+    if (adminStorageHealthState.pollTimer) {
+      clearInterval(adminStorageHealthState.pollTimer);
+      adminStorageHealthState.pollTimer = null;
+    }
+  }
+
+  function scheduleAdminStoragePollingIfNeeded() {
+    stopAdminStoragePolling();
+    const modal = $('accountSecurityModal');
+    const card = $('adminServerStorageCard');
+    if (
+      !isCurrentUserAdmin() ||
+      !modal ||
+      modal.classList.contains('hidden') ||
+      !card ||
+      card.classList.contains('hidden') ||
+      document.visibilityState !== 'visible' ||
+      adminStorageHealthState.lastStagingFiles <= 0
+    ) {
+      return;
+    }
+    adminStorageHealthState.pollTimer = setInterval(() => {
+      if (
+        !isCurrentUserAdmin() ||
+        document.visibilityState !== 'visible' ||
+        !$('accountSecurityModal') ||
+        $('accountSecurityModal').classList.contains('hidden')
+      ) {
+        stopAdminStoragePolling();
+        return;
+      }
+      loadAdminStorageHealth({ silent: true });
+    }, 20000);
+  }
+
+  function createAdminMetricCard({ title, valueText, helperText, pct, barClass }) {
+    const card = document.createElement('div');
+    card.className = 'admin-metric-card';
+
+    const top = document.createElement('div');
+    top.className = 'admin-metric-top';
+    const titleEl = document.createElement('span');
+    titleEl.className = 'admin-metric-title';
+    titleEl.textContent = title;
+    const valEl = document.createElement('span');
+    valEl.className = 'admin-metric-val';
+    valEl.textContent = valueText;
+    top.appendChild(titleEl);
+    top.appendChild(valEl);
+    card.appendChild(top);
+
+    if (typeof pct === 'number' && Number.isFinite(pct)) {
+      const track = document.createElement('div');
+      track.className = 'admin-bar-track';
+      const fill = document.createElement('div');
+      fill.className = `admin-bar-fill ${barClass || 'admin-bar-fill--blue'}`;
+      fill.style.width = `${Math.max(2, Math.min(100, Math.round(pct)))}%`;
+      track.appendChild(fill);
+      card.appendChild(track);
+    }
+
+    if (helperText) {
+      const sub = document.createElement('div');
+      sub.className = 'admin-metric-sub';
+      sub.textContent = helperText;
+      card.appendChild(sub);
+    }
+    return card;
+  }
+
+  function renderAdminStorageHealth(data) {
+    const body = $('adminServerStorageBody');
+    if (!body) return;
+    body.textContent = '';
+
+    if (!data || data.enabled === false) {
+      const calm = document.createElement('div');
+      calm.className = 'admin-metric-sub';
+      calm.textContent = 'Server fast buffer is turned off. Uploads go directly to permanent storage.';
+      body.appendChild(calm);
+      adminStorageHealthState.lastStagingFiles = 0;
+      stopAdminStoragePolling();
+      return;
+    }
+
+    const stagingBytes = Math.max(0, Number(data.stagingBytes) || 0);
+    const stagingMax = Math.max(1, Number(data.stagingMaxBytes) || 1);
+    const stagingFiles = Math.max(0, Number(data.stagingFiles) || 0);
+    const syncingCount = Math.max(0, Number(data.syncingCount) || 0);
+    const failedCount = Math.max(0, Number(data.failedCount) || 0);
+    const waitingCount = Math.max(0, stagingFiles - syncingCount);
+    const stagingPct = (stagingBytes / stagingMax) * 100;
+    adminStorageHealthState.lastStagingFiles = stagingFiles;
+
+    const cacheBytes = Math.max(0, Number(data.cacheBytes) || 0);
+    const cacheMax = Math.max(1, Number(data.cacheMaxBytes) || 1);
+    const pinnedBytes = Math.max(0, Number(data.pinnedProxyBytes) || 0);
+    const evictableBytes = Math.max(0, cacheBytes - pinnedBytes);
+    const cachePct = (cacheBytes / cacheMax) * 100;
+
+    const freeDiskBytes = data.freeDiskBytes === null || data.freeDiskBytes === undefined ? null : Math.max(0, Number(data.freeDiskBytes) || 0);
+    const minFreeBytes = Math.max(0, Number(data.minFreeBytes) || 0);
+    const activeWorkers = Math.max(0, Number(data.drainActiveWorkers) || 0);
+
+    const grid = document.createElement('div');
+    grid.className = 'admin-storage-grid';
+
+    // 1. Server Upload Queue
+    const queueBarClass =
+      failedCount > 0 || stagingPct >= 90
+        ? 'admin-bar-fill--red'
+        : stagingPct >= 80
+          ? 'admin-bar-fill--amber'
+          : 'admin-bar-fill--neutral';
+    const queueCard = createAdminMetricCard({
+      title: 'Server Upload Queue',
+      valueText: `${formatBytes(stagingBytes)} of ${formatBytes(stagingMax)}`,
+      helperText: `${waitingCount} waiting • ${syncingCount} saving${failedCount > 0 ? ` • ${failedCount} needs retry` : ''} (pending files moving to permanent storage)`,
+      pct: stagingPct,
+      barClass: queueBarClass,
+    });
+    if (failedCount > 0) {
+      const retryWrap = document.createElement('div');
+      retryWrap.style.marginTop = '6px';
+      const retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.className = 'btn-primary btn-xs';
+      retryBtn.textContent = 'Retry Failed Uploads';
+      retryBtn.title = 'Requeues stuck files safely';
+      retryBtn.addEventListener('click', async () => {
+        retryBtn.disabled = true;
+        try {
+          const r = await apiFetch('/api/storage/drain/retry-failed', { method: 'POST' });
+          const d = await r.json().catch(() => ({}));
+          if (!r.ok) {
+            const f = formatFriendlyHttpError(r.status, d);
+            showToast(f.title, 'rose');
+          } else {
+            const n = Number(d.requeued) || 0;
+            showToast(n > 0 ? `Requeued ${n} failed upload${n === 1 ? '' : 's'}.` : 'No failed uploads to retry.', 'mint');
+            await loadAdminStorageHealth({ silent: true });
+          }
+        } catch (_) {
+          showToast("Couldn't reach the server.", 'rose');
+        } finally {
+          retryBtn.disabled = false;
+        }
+      });
+      retryWrap.appendChild(retryBtn);
+      queueCard.appendChild(retryWrap);
+    }
+    grid.appendChild(queueCard);
+
+    // 2. Server Fast Cache (ALWAYS neutral blue/gray — near 100% full is normal)
+    const cacheCard = createAdminMetricCard({
+      title: 'Server Fast Cache',
+      valueText: `${formatBytes(cacheBytes)} of ${formatBytes(cacheMax)}`,
+      helperText: 'Near 100% full is normal for faster loading.',
+      pct: cachePct,
+      barClass: 'admin-bar-fill--blue',
+    });
+    const breakdown = document.createElement('div');
+    breakdown.className = 'admin-sub-breakdown';
+
+    const pinRow = document.createElement('div');
+    pinRow.className = 'admin-sub-row';
+    const pinLbl = document.createElement('span');
+    pinLbl.textContent = 'Pinned Small Copies';
+    pinLbl.title = 'Kept on fast storage for quick browsing (not evicted automatically)';
+    const pinVal = document.createElement('strong');
+    pinVal.textContent = formatBytes(pinnedBytes);
+    pinRow.appendChild(pinLbl);
+    pinRow.appendChild(pinVal);
+
+    const evictRow = document.createElement('div');
+    evictRow.className = 'admin-sub-row';
+    const evictLbl = document.createElement('span');
+    evictLbl.textContent = 'Evictable Previews & Originals';
+    const evictVal = document.createElement('strong');
+    evictVal.textContent = formatBytes(evictableBytes);
+    evictRow.appendChild(evictLbl);
+    evictRow.appendChild(evictVal);
+
+    breakdown.appendChild(pinRow);
+    breakdown.appendChild(evictRow);
+    cacheCard.appendChild(breakdown);
+    grid.appendChild(cacheCard);
+
+    // 3. Server Free Space
+    let freeBarClass = 'admin-bar-fill--neutral';
+    let freePct = 100;
+    if (freeDiskBytes !== null && minFreeBytes > 0) {
+      if (freeDiskBytes <= minFreeBytes) {
+        freeBarClass = 'admin-bar-fill--red';
+        freePct = 100;
+      } else if (freeDiskBytes <= minFreeBytes * 1.25) {
+        freeBarClass = 'admin-bar-fill--amber';
+        freePct = 85;
+      } else {
+        freeBarClass = 'admin-bar-fill--neutral';
+        freePct = Math.min(100, Math.round((minFreeBytes / freeDiskBytes) * 100));
+      }
+    }
+    const freeCard = createAdminMetricCard({
+      title: 'Server Free Space',
+      valueText: freeDiskBytes === null ? 'Unavailable' : `${formatBytes(freeDiskBytes)} free`,
+      helperText: `Reserved space to keep the server healthy (${formatBytes(minFreeBytes)} minimum)`,
+      pct: freeDiskBytes === null ? null : freePct,
+      barClass: freeBarClass,
+    });
+    grid.appendChild(freeCard);
+
+    // 4. Background Sync Worker
+    const hasDrainErr = Boolean(data.lastDrainError && String(data.lastDrainError).trim());
+    const workerCard = createAdminMetricCard({
+      title: 'Background Sync Worker',
+      valueText: `${activeWorkers} active`,
+      helperText: hasDrainErr
+        ? 'A recent transfer encountered an error and will retry.'
+        : activeWorkers > 0
+          ? 'Moving waiting files to permanent storage.'
+          : 'Idle — all queued transfers are up to date.',
+      pct: null,
+    });
+    if (hasDrainErr) {
+      const diagEl = createTechnicalDetailsEl(String(data.lastDrainError));
+      if (diagEl) workerCard.appendChild(diagEl);
+    }
+    grid.appendChild(workerCard);
+
+    body.appendChild(grid);
+
+    // Optional per-user cache breakdown (collapsed <details>)
+    if (Array.isArray(data.perUserCache) && data.perUserCache.length > 0) {
+      const perUserDetails = document.createElement('details');
+      perUserDetails.className = 'technical-details';
+      const sum = document.createElement('summary');
+      sum.textContent = `Fast Cache by User (${data.perUserCache.length})`;
+      perUserDetails.appendChild(sum);
+
+      const tblWrap = document.createElement('div');
+      tblWrap.className = 'technical-details-body';
+      const tbl = document.createElement('table');
+      tbl.className = 'admin-user-cache-table';
+      const thead = document.createElement('thead');
+      const headRow = document.createElement('tr');
+      for (const col of ['User Folder', 'Files', 'Total', 'Pinned Small Copies']) {
+        const th = document.createElement('th');
+        th.textContent = col;
+        headRow.appendChild(th);
+      }
+      thead.appendChild(headRow);
+      tbl.appendChild(thead);
+
+      const tbody = document.createElement('tbody');
+      for (const row of data.perUserCache) {
+        const tr = document.createElement('tr');
+        for (const val of [
+          String(row.userFolder || '_root'),
+          String(Number(row.files) || 0),
+          formatBytes(Number(row.totalBytes) || 0),
+          formatBytes(Number(row.pinnedBytes) || 0),
+        ]) {
+          const td = document.createElement('td');
+          td.textContent = val;
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+      }
+      tbl.appendChild(tbody);
+      tblWrap.appendChild(tbl);
+      perUserDetails.appendChild(tblWrap);
+      body.appendChild(perUserDetails);
+    }
+
+    // Raw JSON Technical Details drawer for admins
+    const rawDiag = createTechnicalDetailsEl(
+      JSON.stringify(
+        {
+          enabled: data.enabled,
+          stagingFiles,
+          stagingBytes,
+          stagingMaxBytes: data.stagingMaxBytes,
+          cacheFiles: data.cacheFiles,
+          cacheBytes,
+          cacheMaxBytes: data.cacheMaxBytes,
+          pinnedProxyBytes: pinnedBytes,
+          freeDiskBytes: data.freeDiskBytes,
+          minFreeBytes: data.minFreeBytes,
+          syncingCount,
+          failedCount,
+          drainActiveWorkers: activeWorkers,
+          lastDrainError: data.lastDrainError || null,
+        },
+        null,
+        2
+      )
+    );
+    if (rawDiag) body.appendChild(rawDiag);
+
+    scheduleAdminStoragePollingIfNeeded();
+  }
+
+  async function loadAdminStorageHealth({ silent = false } = {}) {
+    const card = $('adminServerStorageCard');
+    const body = $('adminServerStorageBody');
+    if (!card || !body) return;
+    if (!isCurrentUserAdmin()) {
+      card.classList.add('hidden');
+      stopAdminStoragePolling();
+      return;
+    }
+    card.classList.remove('hidden');
+    if (adminStorageHealthState.loading) return;
+    adminStorageHealthState.loading = true;
+    if (!silent) {
+      body.textContent = '';
+      const loadingEl = document.createElement('div');
+      loadingEl.className = 'admin-metric-sub';
+      loadingEl.textContent = 'Checking server storage health…';
+      body.appendChild(loadingEl);
+    }
+    try {
+      const res = await apiFetch('/api/storage/buffer-status');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const f = formatFriendlyHttpError(res.status, data);
+        body.textContent = '';
+        const errTitle = document.createElement('div');
+        errTitle.className = 'admin-metric-title';
+        errTitle.textContent = f.title;
+        const errSub = document.createElement('div');
+        errSub.className = 'admin-metric-sub';
+        errSub.textContent = f.helper || '';
+        body.appendChild(errTitle);
+        if (f.helper) body.appendChild(errSub);
+        const tech = createTechnicalDetailsEl(f.technicalDetails);
+        if (tech) body.appendChild(tech);
+        stopAdminStoragePolling();
+        return;
+      }
+      renderAdminStorageHealth(data);
+    } catch (err) {
+      const f = formatFriendlyHttpError(0, null, err && err.message);
+      body.textContent = '';
+      const errTitle = document.createElement('div');
+      errTitle.className = 'admin-metric-title';
+      errTitle.textContent = f.title;
+      const errSub = document.createElement('div');
+      errSub.className = 'admin-metric-sub';
+      errSub.textContent = f.helper || '';
+      body.appendChild(errTitle);
+      if (f.helper) body.appendChild(errSub);
+      const tech = createTechnicalDetailsEl(f.technicalDetails);
+      if (tech) body.appendChild(tech);
+      stopAdminStoragePolling();
+    } finally {
+      adminStorageHealthState.loading = false;
+    }
+  }
+
+  function closeAccountSecurityModal() {
+    const modal = $('accountSecurityModal');
+    if (modal) modal.classList.add('hidden');
+    stopAdminStoragePolling();
+  }
+
   async function openAccountSecurityModal() {
     const modal = $('accountSecurityModal');
     const list = $('accountSessionsList');
@@ -2395,6 +3000,12 @@
     list.innerHTML = '<div class="muted-text" style="padding:8px 0;">Loading active devices…</div>';
     modal.classList.remove('hidden');
     loadSharedStoragePool();
+    if (isCurrentUserAdmin()) {
+      loadAdminStorageHealth();
+    } else if ($('adminServerStorageCard')) {
+      $('adminServerStorageCard').classList.add('hidden');
+      stopAdminStoragePolling();
+    }
     try {
       const res = await apiFetch('/api/auth/sessions');
       const data = await res.json().catch(() => ({}));
@@ -2455,6 +3066,8 @@
   }
 
   function signOut(notify = true) {
+    stopAdminStoragePolling();
+    renderUserSyncStatusPill(null);
     const prevToken = state.session && state.session.token;
     if (prevToken) {
       fetch('/api/auth/logout', {
@@ -2804,6 +3417,7 @@
         verifySession();
       }
       refreshSyncNowSubLabel();
+      refreshUserSyncStatus();
       return true;
     } catch (err) {
       if (throwOnError) throw err;
@@ -6907,6 +7521,14 @@
   function renderLightboxInfoPanel(photo) {
     const list = $('lbInfoList');
     if (!list || !photo) return;
+    const backupStatusText =
+      photo.storageState === 'staged'
+        ? 'Finishing Backup…'
+        : photo.storageState === 'syncing'
+          ? 'Saving to Cloud…'
+          : photo.storageState === 'failed'
+            ? 'Needs Retry'
+            : 'Backed Up';
     const rows = [
       ['Filename', photo.originalName || '—'],
       ['Date', photo.takenAt ? new Date(photo.takenAt).toLocaleString() : photo.photoDate || 'Undated'],
@@ -6914,8 +7536,11 @@
       ['Preview Size', photo.proxySize ? formatBytes(photo.proxySize) : photo.videoProxySize ? formatBytes(photo.videoProxySize) : 'None'],
       ['Camera', photo.cameraModel || '—'],
       ['Place', photo.locationLabel || (typeof photo.gpsLat === 'number' ? `${photo.gpsLat.toFixed(4)}, ${photo.gpsLng.toFixed(4)}` : '—')],
-      ['Backup Status', 'Verified Safe'],
+      ['Backup Status', backupStatusText],
     ];
+    if (photo.hasDeviceProxy) {
+      rows.splice(4, 0, ['Small Copy Size', photo.deviceProxySize ? formatBytes(photo.deviceProxySize) : 'Available']);
+    }
     if (photo.width && photo.height) {
       rows.splice(3, 0, ['Resolution', `${photo.width} × ${photo.height}`]);
     }
@@ -6956,6 +7581,26 @@
       list.appendChild(dt);
       list.appendChild(dd);
     }
+
+    const techLines = [
+      `serverHash: ${photo.hash || '—'}`,
+      `storageState: ${photo.storageState || 'synced'}`,
+      `safeToDeleteLocal: ${photo.safeToDeleteLocal !== false}`,
+      `hasDeviceProxy: ${Boolean(photo.hasDeviceProxy)}`,
+    ];
+    if (photo.isLivePhoto) {
+      techLines.push(`isLivePhoto: true`);
+      if (photo.pairedVideoHash) techLines.push(`pairedVideoHash: ${photo.pairedVideoHash}`);
+    }
+    if (photo.isMotionPhoto) {
+      techLines.push(`isMotionPhoto: true`);
+    }
+    const existingTech = list.parentNode && list.parentNode.querySelector('.lb-tech-details-wrap');
+    if (existingTech) existingTech.remove();
+    const techWrap = document.createElement('div');
+    techWrap.className = 'lb-tech-details-wrap';
+    techWrap.appendChild(createTechnicalDetailsEl(techLines.join('\n')));
+    list.insertAdjacentElement('afterend', techWrap);
 
     // Populate inline metadata edit form
     const dateInput = $('lbMetaDateInput');
@@ -7246,26 +7891,51 @@
     updateSlideshowButtonUI();
 
     const badges = $('lbBadges');
-    badges.innerHTML = '';
+    badges.textContent = '';
+    const appendBadge = (text, variant) => {
+      const span = document.createElement('span');
+      span.className = `mini-badge mini-badge--${variant}`;
+      span.textContent = text;
+      badges.appendChild(span);
+    };
     if (isVid) {
-      badges.innerHTML += `<span class="mini-badge mini-badge--orange">Video</span>`;
+      appendBadge('Video', 'orange');
+    }
+    if (photo.isLivePhoto) {
+      appendBadge('Live Photo', 'orange');
+    }
+    if (photo.isMotionPhoto) {
+      appendBadge('Motion Photo', 'orange');
     }
     if (photo.isFavorite) {
-      badges.innerHTML += `<span class="mini-badge mini-badge--orange">♥ Favorite</span>`;
+      appendBadge('♥ Favorite', 'orange');
     }
     if (photo.keepOriginalOnDevice) {
-      badges.innerHTML += `<span class="mini-badge mini-badge--mint">Protected Original</span>`;
+      appendBadge('Full Quality', 'mint');
     }
     if (photo.proxySize) {
-      badges.innerHTML += `<span class="mini-badge mini-badge--amber">Proxy ${formatBytes(photo.proxySize)}</span>`;
+      appendBadge(`Small Copy ${formatBytes(photo.proxySize)}`, 'amber');
+    }
+    const syncState = String(photo.storageState || '').toLowerCase();
+    if (photo.safeToDeleteLocal === false || syncState === 'staged' || syncState === 'syncing' || syncState === 'failed') {
+      if (syncState === 'failed') {
+        appendBadge('Needs Retry', 'rose');
+      } else if (syncState === 'syncing') {
+        appendBadge('Saving to Cloud…', 'amber');
+      } else {
+        appendBadge('Finishing Backup…', 'amber');
+      }
     }
 
     $('lbProtectBtn').classList.toggle('hidden', isTrash);
     $('lbShareBtn').classList.toggle('hidden', isTrash);
     $('lbAlbumBtn').classList.toggle('hidden', isTrash);
     $('lbRestoreBtn').classList.toggle('hidden', !isTrash);
-    $('lbProtectBtn').textContent = photo.keepOriginalOnDevice ? 'Allow Shrinking' : 'Protect';
-    $('lbDeleteBtn').textContent = isTrash ? 'Delete Forever' : 'Trash';
+    if ($('lbDownloadSmallBtn')) {
+      $('lbDownloadSmallBtn').classList.toggle('hidden', isTrash || (!photo.hasProxy && !photo.hasDeviceProxy && !photo.proxySize));
+    }
+    $('lbProtectBtn').textContent = photo.keepOriginalOnDevice ? 'Allow Shrinking' : 'Keep Full Quality';
+    $('lbDeleteBtn').textContent = isTrash ? 'Delete Permanently' : 'Move to Trash';
     renderLightboxInfoPanel(photo);
 
     const spinner = $('lbSpinner');
@@ -8302,7 +8972,7 @@
         uploadState.completedCount++;
         uploadState.completedBytes += file.size;
         uploadState.hashedCount++;
-        uploadState.currentFilename = `${file.name} — Proxy skipped`;
+        uploadState.currentFilename = `${file.name} — Small copy skipped`;
         renderUploadTray();
         return { file, skipReason: 'proxy', sha256: '' };
       }
@@ -8431,11 +9101,27 @@
         return;
       }
       if (res.status === 507) {
-        uploadState.quotaExceeded = true;
         uploadState.failedCount++;
         if (!uploadState.failedFiles.includes(file)) uploadState.failedFiles.push(file);
+        if (res.data && res.data.code === 'STAGING_BUFFER_FULL') {
+          uploadState.cancelled = true;
+          const friendly = formatFriendlyHttpError(507, res.data);
+          showToast(friendly.title, 'rose');
+          return;
+        }
+        uploadState.quotaExceeded = true;
         if ($('uploadUpgradeBtn')) $('uploadUpgradeBtn').classList.remove('hidden');
-        showToast(res.data.error || 'Storage quota exceeded. Upgrade your plan for more space.', 'rose');
+        showToast('Your Cloud space is full. Upgrade your plan or remove unused items to keep backing up.', 'rose');
+        return;
+      }
+      if (res.status === 503 || res.status === 413) {
+        uploadState.failedCount++;
+        if (!uploadState.failedFiles.includes(file)) uploadState.failedFiles.push(file);
+        if (res.status === 503 && res.data && res.data.code === 'HOME_NODE_OFFLINE') {
+          uploadState.cancelled = true;
+        }
+        const friendly = formatFriendlyHttpError(res.status, res.data);
+        showToast(friendly.title, 'rose');
         return;
       }
       if (!res.ok || !res.data.success) {
@@ -8549,7 +9235,7 @@
     if (uploadState.duplicateCount > 0) parts.push(`${uploadState.duplicateCount} already backed up`);
     if ((uploadState.skippedProxyCount || 0) > 0) {
       parts.push(
-        `Skipped ${uploadState.skippedProxyCount} proxy file${uploadState.skippedProxyCount === 1 ? '' : 's'} — original is already backed up`
+        `Skipped ${uploadState.skippedProxyCount} small copy file${uploadState.skippedProxyCount === 1 ? '' : 's'} — full quality is already backed up`
       );
     }
     if (uploadState.failedCount > 0) parts.push(`${uploadState.failedCount} failed`);
@@ -8988,13 +9674,23 @@
       }
     });
     if ($('closeAccountSecurityBtn')) {
-      $('closeAccountSecurityBtn').addEventListener('click', () => $('accountSecurityModal').classList.add('hidden'));
+      $('closeAccountSecurityBtn').addEventListener('click', () => closeAccountSecurityModal());
     }
     if ($('accountSecurityModal')) {
       $('accountSecurityModal').addEventListener('click', (e) => {
-        if (e.target === $('accountSecurityModal')) $('accountSecurityModal').classList.add('hidden');
+        if (e.target === $('accountSecurityModal')) closeAccountSecurityModal();
       });
     }
+    if ($('adminStorageRefreshBtn')) {
+      $('adminStorageRefreshBtn').addEventListener('click', () => loadAdminStorageHealth());
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        scheduleAdminStoragePollingIfNeeded();
+      } else {
+        stopAdminStoragePolling();
+      }
+    });
     if ($('revokeAllSessionsBtn')) {
       $('revokeAllSessionsBtn').addEventListener('click', async () => {
         try {
@@ -9618,14 +10314,31 @@
       }
     });
     $('lbDownloadBtn').addEventListener('click', downloadLightboxOriginal);
+    if ($('lbDownloadSmallBtn')) {
+      $('lbDownloadSmallBtn').addEventListener('click', () => {
+        const photo = state.visibleFlatPhotos[state.lightboxIndex];
+        if (!photo) return;
+        $('lbMoreMenu').classList.add('hidden');
+        const smallPath = photo.hasDeviceProxy
+          ? `/api/photo/${encodeURIComponent(photo.hash)}/device-proxy`
+          : `/api/photo/${encodeURIComponent(photo.hash)}?proxy=1&download=1`;
+        const url = mediaUrlWithAuth(smallPath);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `small_${photo.originalName || photo.hash}`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      });
+    }
     $('lbProtectBtn').addEventListener('click', toggleLightboxProtect);
     $('lbDeleteBtn').addEventListener('click', async () => {
       const photo = state.visibleFlatPhotos[state.lightboxIndex];
       if (!photo) return;
       if (state.filterMedia === 'trash' || photo.deletedAt) {
         openConfirmModal(
-          `Permanently delete ${photo.originalName}?`,
-          'This cannot be undone and removes the original from your server immediately.',
+          `Delete ${photo.originalName} permanently?`,
+          'This cannot be undone and removes the full-quality copy from your Cloud immediately.',
           async () => {
             closeLightbox();
             await emptyTrashOnServer([photo.hash]);

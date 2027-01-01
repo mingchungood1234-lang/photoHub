@@ -38,7 +38,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 enum class ServerGalleryFilter(val title: String) {
     ALL("All"),
-    NEEDS_PROXY("Needs Proxy")
+    NEEDS_PROXY("Needs Small Copy")
 }
 
 enum class ServerMediaTypeFilter(val title: String) {
@@ -2245,7 +2245,7 @@ class ServerGalleryViewModel(application: Application) : AndroidViewModel(applic
                         videoFile = vidFile ?: it.videoFile,
                         isBusy = false,
                         busyLabel = "",
-                        saveMessage = "Compressed proxy created and stored on server & local cache."
+                        saveMessage = "Small copy created and saved in Cloud."
                     )
                 }
             } catch (err: Exception) {
@@ -2253,7 +2253,7 @@ class ServerGalleryViewModel(application: Application) : AndroidViewModel(applic
                     it?.copy(
                         isBusy = false,
                         busyLabel = "",
-                        saveMessage = "Proxy creation failed: ${err.localizedMessage}"
+                        saveMessage = "Couldn't create small copy: ${err.localizedMessage}"
                     )
                 }
             }
@@ -2291,7 +2291,7 @@ class ServerGalleryViewModel(application: Application) : AndroidViewModel(applic
     fun saveProxyToGalleryFromDetail() {
         val curDetail = _detailState.value ?: return
         val photo = curDetail.photo
-        _detailState.update { it?.copy(isBusy = true, busyLabel = "Saving proxy to Gallery…", saveMessage = null) }
+        _detailState.update { it?.copy(isBusy = true, busyLabel = "Saving small copy to Gallery…", saveMessage = null) }
         viewModelScope.launch {
             if (!mediaService.canWriteGallery()) {
                 _detailState.update {
@@ -2331,7 +2331,7 @@ class ServerGalleryViewModel(application: Application) : AndroidViewModel(applic
                     var tempVid: File? = null
                     try {
                         if (videoFile == null && !photo.needsProxy) {
-                            _detailState.update { it?.copy(busyLabel = "Downloading compressed MP4 proxy…") }
+                            _detailState.update { it?.copy(busyLabel = "Downloading small video…") }
                             val dl = PhotoHubApiClient(context, settings).downloadVideoProxyToTempFile(photo.hash)
                             val cached = store.copyVideoProxy(dl, photo.hash)
                             if (cached != null) {
@@ -2350,7 +2350,7 @@ class ServerGalleryViewModel(application: Application) : AndroidViewModel(applic
                                     videoFile = videoFile,
                                     isBusy = false,
                                     busyLabel = "",
-                                    saveMessage = "Saved compressed video proxy ($sz) to Gallery."
+                                    saveMessage = "Saved small video copy ($sz) to Gallery."
                                 )
                             }
                             return@launch
@@ -2375,7 +2375,7 @@ class ServerGalleryViewModel(application: Application) : AndroidViewModel(applic
                 mediaService.saveServerProxyToGallery(photo, imgData, null)
                 val sz = android.text.format.Formatter.formatFileSize(context, imgData.size.toLong())
                 _detailState.update {
-                    it?.copy(isBusy = false, busyLabel = "", saveMessage = "Saved compressed proxy ($sz) to Gallery.")
+                    it?.copy(isBusy = false, busyLabel = "", saveMessage = "Saved small copy ($sz) to Gallery.")
                 }
             } catch (err: Exception) {
                 _detailState.update {
@@ -2503,7 +2503,7 @@ class ServerGalleryViewModel(application: Application) : AndroidViewModel(applic
                         timeline = rebuilt.first,
                         selectedYearAnchor = rebuilt.second,
                         isBatchUpdatingProtection = false,
-                        restoreBannerMessage = "Unlocked ${targetHashes.size} item(s) — allowed to re-proxy."
+                        restoreBannerMessage = "Unlocked ${targetHashes.size} item(s) — can now be shrunk to small copies."
                     )
                 }
             } catch (err: ApiHttpException) {
@@ -2527,7 +2527,7 @@ class ServerGalleryViewModel(application: Application) : AndroidViewModel(applic
                         timeline = rebuilt.first,
                         selectedYearAnchor = rebuilt.second,
                         isBatchUpdatingProtection = false,
-                        restoreBannerMessage = "Allow re-proxy failed: ${err.message}"
+                        restoreBannerMessage = "Couldn't unlock selected items: ${err.message}"
                     )
                 }
             } catch (err: Exception) {
@@ -2547,7 +2547,7 @@ class ServerGalleryViewModel(application: Application) : AndroidViewModel(applic
                         timeline = rebuilt.first,
                         selectedYearAnchor = rebuilt.second,
                         isBatchUpdatingProtection = false,
-                        restoreBannerMessage = "Allow re-proxy failed: ${err.localizedMessage ?: "Unknown error"}"
+                        restoreBannerMessage = "Couldn't unlock selected items: ${err.localizedMessage ?: "Unknown error"}"
                     )
                 }
             }
@@ -2936,7 +2936,7 @@ class ServerGalleryViewModel(application: Application) : AndroidViewModel(applic
                         isLocallyProtected = true,
                         isBusy = false,
                         busyLabel = "",
-                        saveMessage = "Restored original ($sz) to Gallery & protected it from re-proxying."
+                        saveMessage = "Downloaded full-quality photo ($sz) to Gallery — kept untouched."
                     )
                 }
             } catch (err: Exception) {
@@ -2968,7 +2968,7 @@ class ServerGalleryViewModel(application: Application) : AndroidViewModel(applic
         _detailState.update {
             it?.copy(
                 isBusy = true,
-                busyLabel = if (protected) "Protecting original…" else "Allowing re-proxy…",
+                busyLabel = if (protected) "Keeping full quality…" else "Allowing shrinking…",
                 saveMessage = null
             )
         }
@@ -2984,9 +2984,9 @@ class ServerGalleryViewModel(application: Application) : AndroidViewModel(applic
                         isBusy = false,
                         busyLabel = "",
                         saveMessage = if (protected) {
-                            "Protected: this original won't be auto re-proxied."
+                            "Full quality protected — won't be auto-shrunk."
                         } else {
-                            "Unlocked: this photo can be compressed into a proxy again."
+                            "Unlocked: this photo can be shrunk to a small copy again."
                         }
                     )
                 }

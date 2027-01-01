@@ -1395,7 +1395,8 @@ final class PhotoLibraryService {
                 let firstAsset = deletableFetch.firstObject
                 let srcVal = firstAsset?.sourceType.rawValue ?? 0
                 let sizeStr = firstAsset.map { "\($0.pixelWidth)x\($0.pixelHeight)" } ?? "?"
-                let diag = "iOS did not pop up the system Delete dialog within 8s (Auth: \(Self.authLabel(authStatus)), Deletable: \(deletableIds.count)/\(initialFetch.count), Asset: \(sizeStr) src=\(srcVal)). Check Settings -> photoHub -> Photos (Full Access), Screen Time -> Content & Privacy Restrictions -> Photos, or restart iPhone if photolibraryd stalled."
+                let diag = "Couldn't show the delete confirmation. Check Photos permission (Settings → photoHub → Photos → Full Access) and Screen Time limits, then try again."
+                NSLog("[PhotoLibraryService] iOS did not pop up the system Delete dialog within 8s (Auth: %@, Deletable: %d/%d, Asset: %@ src=%@).", Self.authLabel(authStatus), deletableIds.count, initialFetch.count, sizeStr, srcVal)
                 finishOnce(.failure(PhotoLibraryError.proxyReplacementFailed(diag)))
             }
 
@@ -1976,7 +1977,7 @@ final class PhotoLibraryService {
         // 2. Bulk proxy restore path for static photos & standalone videos (when mode == .bulkProxy)
         if case .bulkProxy = mode {
             let effectiveName = photo.originalFilename ?? photo.originalName
-            onStatus?("Downloading proxy: \(effectiveName)")
+            onStatus?("Downloading small copy: \(effectiveName)")
             var tempFileURL: URL?
             defer {
                 if let tmp = tempFileURL {
@@ -1992,7 +1993,7 @@ final class PhotoLibraryService {
                 case .downloaded(let fileURL, _):
                     downloadedURL = fileURL
                 case .generating(let retrySec):
-                    onStatus?("Generating server proxy for \(effectiveName) (retry \(attempt + 1)/6)…")
+                    onStatus?("Preparing small copy for \(effectiveName) (attempt \(attempt + 1)/6)…")
                     let backoffNs = UInt64(max(1, min(10, retrySec + attempt))) * 1_000_000_000
                     try? await Task.sleep(nanoseconds: backoffNs)
                 }

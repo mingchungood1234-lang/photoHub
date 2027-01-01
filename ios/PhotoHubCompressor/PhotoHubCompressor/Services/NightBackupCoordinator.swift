@@ -134,36 +134,36 @@ enum NightBackupPauseReason: String, Codable, Equatable, Sendable {
     var displayTitle: String {
         switch self {
         case .offlineHomeNode:
-            return "Home storage node offline (503)"
+            return "Home storage is offline."
         case .bufferFull:
-            return "Server staging buffer full (507)"
+            return "Upload queue is busy right now."
         case .waitingWifi:
             return "Waiting for Wi-Fi"
         case .waitingPower:
-            return "Waiting for charger"
+            return "Waiting to be plugged in"
         case .lowDiskSpace:
-            return "Paused — low iPhone storage (< 2 GB free)"
+            return "Paused — low iPhone storage"
         case .expiredWaitingResume:
-            return "System paused — resuming automatically overnight"
+            return "Paused — resuming automatically"
         case .userPaused:
-            return "Paused by user"
+            return "Upload paused"
         }
     }
 
     var detailMessage: String {
         switch self {
         case .offlineHomeNode:
-            return "Staged files are kept intact. Night Backup will retry automatically with backoff when your home node returns online."
+            return "Uploads are paused to keep your photos safe and will retry when it's back online."
         case .bufferFull:
-            return "Server SSD buffer is draining to storage. Night Backup will resume automatically with backoff."
+            return "Wait a few minutes and try again."
         case .waitingWifi:
-            return "Connect to Wi-Fi (or disable Wi-Fi Only) to continue uploading."
+            return "Connect to Wi-Fi (or turn off Wi-Fi Only) to continue."
         case .waitingPower:
-            return "Plug in your iPhone (or disable Require Charging) to continue overnight uploads."
+            return "Plug in your iPhone (or turn off Only While Plugged In) to continue."
         case .lowDiskSpace:
-            return "PhotoHub keeps at least 2 GB free on your iPhone. Free space or wait for active uploads to drain."
+            return "PhotoHub keeps at least 2 GB free on your iPhone. Free space or wait for active uploads to finish."
         case .expiredWaitingResume:
-            return "Active uploads continue via iOS background URLSession; a BGProcessingTask wake is scheduled to refill the rolling window."
+            return "Your phone will continue uploading in scheduled bursts overnight."
         case .userPaused:
             return "Tap Resume to continue uploading remaining items."
         }
@@ -181,11 +181,24 @@ enum NightBackupEngine: Equatable, Sendable {
         case .idle:
             return "Ready"
         case .continuousBackgroundIOS26:
-            return "Continuous Background (iOS 26+)"
+            return "Runs While Locked"
         case .backgroundSessionAndProcessing:
-            return "Background URLSession + BGProcessingTask"
+            return "Runs in Background"
         case .foregroundFallback:
-            return "Foreground Fallback"
+            return "Keep Screen Open"
+        }
+    }
+
+    var helperSubtitle: String? {
+        switch self {
+        case .idle:
+            return nil
+        case .continuousBackgroundIOS26:
+            return "You can lock your phone while uploads continue."
+        case .backgroundSessionAndProcessing:
+            return "Phone continues uploads in scheduled bursts."
+        case .foregroundFallback:
+            return "Automatic background uploads aren't enabled in this build. Keep this screen open to finish uploads."
         }
     }
 
@@ -838,7 +851,7 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
 
         await publishStateToMain()
         await MainActor.run {
-            statusBanner = "Night Backup paused. Tap Resume anytime to continue."
+            statusBanner = "Overnight Backup paused. Tap Resume anytime to continue."
         }
     }
 
@@ -937,7 +950,7 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
 
         await MainActor.run {
             activeEngine = .idle
-            statusBanner = "Night Backup cancelled and staging cleared."
+            statusBanner = "Overnight Backup stopped and temporary files cleared."
         }
         await publishStateToMain()
     }
@@ -1976,13 +1989,13 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
                     state.lastErrorMessage = nil
                 case NSURLErrorCancelledReasonBackgroundUpdatesDisabled: // 1: Background App Refresh disabled
                     state.pauseReason = .expiredWaitingResume
-                    state.lastErrorMessage = "Upload interrupted because Background App Refresh is disabled."
+                    state.lastErrorMessage = "Upload paused — turn on Background App Refresh in Settings → General, then tap Resume. [NSURLErrorDomain -999 reason=1]"
                 case NSURLErrorCancelledReasonInsufficientSystemResources: // 2: low system resources
                     state.pauseReason = .expiredWaitingResume
-                    state.lastErrorMessage = "Upload paused by iOS (insufficient system resources) — resuming automatically."
+                    state.lastErrorMessage = "Upload paused by iOS to save system resources — resuming automatically. [NSURLErrorDomain -999 reason=2]"
                 default:
                     state.pauseReason = .expiredWaitingResume
-                    state.lastErrorMessage = "Upload paused — tap Resume to continue."
+                    state.lastErrorMessage = "Upload paused — tap Resume to continue. [NSURLErrorDomain -999 reason=\(reasonCode)]"
                 }
             } else {
                 // Routine cancellation (duplicate skip, handover, view dismissal, network switch): silent requeue
@@ -2007,8 +2020,8 @@ final class NightBackupCoordinator: ObservableObject, @unchecked Sendable {
         // 1. Check 503 HOME_NODE_OFFLINE / 507 STAGING_BUFFER_FULL -> keep staged file intact, pause with backoff
         if statusCode == 503 || statusCode == 507 {
             let pauseMsg = (statusCode == 503)
-                ? "Home storage node offline (503) — retrying with backoff."
-                : "Server staging buffer full (507) — retrying with backoff."
+                ? "HTTP 503 HOME_NODE_OFFLINE"
+                : "HTTP 507 STAGING_BUFFER_FULL"
             lock.lock()
             if let curIdx = state.stagedEntries.firstIndex(where: { $0.entryId == entryId }) {
                 state.stagedEntries[curIdx].taskIdentifier = nil

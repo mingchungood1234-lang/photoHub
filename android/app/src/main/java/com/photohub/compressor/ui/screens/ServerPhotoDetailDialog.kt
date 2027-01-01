@@ -180,7 +180,7 @@ fun ServerPhotoDetailDialog(
                     InfoDetailRow("Filename", photo.originalName)
                     InfoDetailRow("Date", dateStr)
                     InfoDetailRow("Original Size", masterStr)
-                    InfoDetailRow("Proxy Size", proxyStr)
+                    InfoDetailRow("Small Copy Size", proxyStr)
                     photo.cameraModel?.takeIf { it.isNotBlank() }?.let { cam ->
                         InfoDetailRow("Camera", cam)
                     }
@@ -306,7 +306,7 @@ fun ServerPhotoDetailDialog(
                                             strokeWidth = 2.dp
                                         )
                                         Text(
-                                            "Loading video proxy…",
+                                            "Loading small video…",
                                             style = MaterialTheme.typography.labelSmall,
                                             fontWeight = FontWeight.SemiBold,
                                             color = LightboxInk
@@ -323,13 +323,13 @@ fun ServerPhotoDetailDialog(
                             ) {
                                 SunnyMascot(mood = MascotMood.HAPPY, size = 78.dp)
                                 Text(
-                                    "No Video Proxy Yet",
+                                    "No Small Video Copy Yet",
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold,
                                     color = LightboxInk
                                 )
                                 Text(
-                                    "Tap Create Video Proxy below to generate a lightweight playable MP4 & thumbnail.",
+                                    "Tap Create Small Video below to make a fast-loading copy for browsing.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = LightboxMuted,
                                     textAlign = TextAlign.Center
@@ -454,7 +454,7 @@ fun ServerPhotoDetailDialog(
                                     }
                                 )
                                 DropdownMenuItem(
-                                    text = { Text(if (isOriginalProtected) "Allow Re-Proxy" else "Protect Original") },
+                                    text = { Text(if (isOriginalProtected) "Allow Shrinking" else "Keep Full Quality") },
                                     leadingIcon = { Icon(if (isOriginalProtected) Icons.Rounded.LockOpen else Icons.Rounded.Lock, null) },
                                     onClick = {
                                         showDetailMoreMenu = false
@@ -598,7 +598,7 @@ fun ServerPhotoDetailDialog(
                                     LightboxBadgePill(text = "${photo.daysRemaining}d left in Trash", color = PhotoHubRed)
                                 } else {
                                     LightboxBadgePill(
-                                        text = if (photo.needsProxy) "Needs Proxy" else (smallStr?.let { "Proxy $it" } ?: "Proxy Ready"),
+                                        text = if (photo.needsProxy) "Needs Small Copy" else (smallStr?.let { "Small Copy $it" } ?: "Small Copy Ready"),
                                         color = if (photo.needsProxy) PhotoHubAmber else PhotoHubMint
                                     )
                                 }
@@ -656,7 +656,7 @@ fun ServerPhotoDetailDialog(
                                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                                         ) {
                                             Text(
-                                                "Allow Re-Proxy",
+                                                "Allow Shrinking",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontWeight = FontWeight.Bold,
                                                 color = PhotoHubOrange
@@ -756,7 +756,7 @@ fun ServerPhotoDetailDialog(
                                             Icon(Icons.Rounded.AutoFixHigh, null, tint = PhotoHubAmber, modifier = Modifier.size(17.dp))
                                             Spacer(modifier = Modifier.width(6.dp))
                                             Text(
-                                                if (photo.isVideo) "Create Video Proxy" else "Create Proxy",
+                                                if (photo.isVideo) "Create Small Video" else "Create Small Copy",
                                                 style = MaterialTheme.typography.labelLarge,
                                                 fontWeight = FontWeight.Bold,
                                                 color = PhotoHubAmber
@@ -829,7 +829,7 @@ fun ServerPhotoDetailDialog(
                                             )
                                             Spacer(modifier = Modifier.width(5.dp))
                                             Text(
-                                                "Save Proxy",
+                                                "Save Small Copy",
                                                 style = MaterialTheme.typography.labelMedium,
                                                 fontWeight = FontWeight.Bold,
                                                 color = LightboxInk.copy(alpha = if (saveEnabled) 1f else 0.45f)

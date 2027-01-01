@@ -40,7 +40,9 @@ import com.photohub.compressor.data.*
 import com.photohub.compressor.network.PhotoHubApiClient
 import com.photohub.compressor.ui.components.GradientPrimaryButton
 import com.photohub.compressor.ui.components.MascotMood
+import com.photohub.compressor.ui.components.PlainLanguageErrorMapper
 import com.photohub.compressor.ui.components.SunnyMascot
+import com.photohub.compressor.ui.components.TechnicalDetailsSection
 import com.photohub.compressor.ui.theme.*
 import kotlinx.coroutines.launch
 import kotlin.math.PI
@@ -223,17 +225,31 @@ fun SharedStorageSheet(
                 }
 
                 errorMessage?.let { err ->
+                    val mapped = PlainLanguageErrorMapper.format(err)
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = PhotoHubRed.copy(alpha = 0.12f),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = err,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = PhotoHubRed,
-                            modifier = Modifier.padding(12.dp)
-                        )
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = mapped.title,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = PhotoHubRed
+                            )
+                            mapped.helper?.let { helper ->
+                                Text(
+                                    text = helper,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            TechnicalDetailsSection(details = mapped.technicalDetails)
+                        }
                     }
                 }
 
@@ -353,12 +369,12 @@ fun SharedStorageSheet(
                                     ) {
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(
-                                                text = "Static Pool Invite Link",
+                                                text = "Invite Link",
                                                 style = MaterialTheme.typography.titleSmall,
                                                 fontWeight = FontWeight.ExtraBold
                                             )
                                             Text(
-                                                text = "Reusable — stays valid until you reset it",
+                                                text = "Same link works anytime until you replace it",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
@@ -367,7 +383,7 @@ fun SharedStorageSheet(
                                             onClick = { showResetLinkConfirm = true },
                                             enabled = !isBusy
                                         ) {
-                                            Text("Reset Link", color = PhotoHubRed, fontWeight = FontWeight.SemiBold)
+                                            Text("Replace Link", color = PhotoHubRed, fontWeight = FontWeight.SemiBold)
                                         }
                                     }
 
@@ -737,7 +753,7 @@ fun SharedStorageSheet(
             title = { Text("Reset Static Invite Link?", fontWeight = FontWeight.ExtraBold) },
             text = {
                 Text(
-                    "Resetting generates a brand-new static link and immediately invalidates the old link for anyone who hasn't joined yet. Current members are unaffected."
+                    "Makes a new link and turns off the old one for anyone who hasn't joined yet. Current members stay in your pool."
                 )
             },
             confirmButton = {
@@ -762,7 +778,7 @@ fun SharedStorageSheet(
                         }
                     }
                 ) {
-                    Text(if (isBusy) "Resetting…" else "Reset Link", fontWeight = FontWeight.Bold)
+                    Text(if (isBusy) "Replacing…" else "Replace Link", fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {

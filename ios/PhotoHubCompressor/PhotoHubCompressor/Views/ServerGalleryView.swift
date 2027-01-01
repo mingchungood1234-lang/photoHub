@@ -4,7 +4,7 @@ import SwiftUI
 
 private enum ServerGalleryFilter: String, CaseIterable, Identifiable {
     case all = "All"
-    case needsProxy = "Needs Proxy"
+    case needsProxy = "Needs Small Copy"
 
     var id: String { rawValue }
 }
@@ -325,7 +325,7 @@ struct ServerGalleryView: View {
                                             Image(systemName: "wifi.slash")
                                                 .font(.caption.weight(.bold))
                                                 .foregroundColor(PhotoHubPalette.orange)
-                                            Text("Offline cache · \(errorMessage)")
+                                            Text("Offline previews · \(errorMessage)")
                                                 .font(.caption.weight(.medium))
                                                 .foregroundColor(PhotoHubPalette.ink)
                                                 .lineLimit(1)
@@ -916,8 +916,8 @@ struct ServerGalleryView: View {
                             AnimatedPulseDot(color: PhotoHubPalette.orange)
                             Text(
                                 filterMode == .needsProxy
-                                ? "Showing \(unproxiedPhotos.count) unproxied · Tap for All"
-                                : "\(unproxiedPhotos.count) item\(unproxiedPhotos.count == 1 ? "" : "s") missing proxy"
+                                ? "Showing \(unproxiedPhotos.count) without small copy · Tap for All"
+                                : "\(unproxiedPhotos.count) item\(unproxiedPhotos.count == 1 ? "" : "s") can be shrunk"
                             )
                             .font(.caption.weight(.bold))
                             .foregroundColor(PhotoHubPalette.ink)
@@ -930,7 +930,7 @@ struct ServerGalleryView: View {
                     Button {
                         startBatchProxy()
                     } label: {
-                        Text("Proxy All")
+                        Text("Shrink All Backed-Up")
                             .font(.caption.weight(.bold))
                             .foregroundColor(.white)
                             .padding(.horizontal, 12)
@@ -1014,7 +1014,7 @@ struct ServerGalleryView: View {
                     ProgressView()
                         .tint(PhotoHubPalette.mint)
                         .scaleEffect(0.85)
-                    Text("Allowing re-proxy for selected items...")
+                    Text("Allowing shrinking for selected items…")
                         .font(.caption.weight(.bold))
                         .foregroundColor(PhotoHubPalette.ink)
                         .lineLimit(1)
@@ -1240,8 +1240,8 @@ struct ServerGalleryView: View {
                                 .font(.caption.weight(.bold))
                             Text(
                                 selectedProtected.count > 0 && selectedProtected.count < selectedList.count
-                                ? "Allow Re-Proxy (\(selectedProtected.count))"
-                                : "Allow Re-Proxy"
+                                ? "Allow Shrinking (\(selectedProtected.count))"
+                                : "Allow Shrinking"
                             )
                             .font(.caption.weight(.bold))
                             .lineLimit(1)
@@ -1391,7 +1391,7 @@ struct ServerGalleryView: View {
                 refreshLocallyProtectedHashes()
                 rebuildTimeline()
                 isBatchUpdatingProtection = false
-                restoreBannerMessage = "Unlocked \(targetHashes.count) item(s) — allowed to re-proxy."
+                restoreBannerMessage = "Unlocked \(targetHashes.count) item(s) — can now be shrunk to small copies."
             } catch APIClientError.httpError(401, _) {
                 isBatchUpdatingProtection = false
                 LocalProxySyncManager.shared.cancel()
@@ -1400,7 +1400,7 @@ struct ServerGalleryView: View {
                 refreshLocallyProtectedHashes()
                 rebuildTimeline()
                 isBatchUpdatingProtection = false
-                restoreBannerMessage = "Allow re-proxy failed: \(error.localizedDescription)"
+                restoreBannerMessage = "Couldn't unlock selected items: \(error.localizedDescription)"
             }
         }
     }
@@ -1734,11 +1734,11 @@ struct ServerGalleryView: View {
             batchStatusText = ""
             batchTask = nil
             if cancelled {
-                batchBannerMessage = "Stopped after creating \(succeeded) proxy(s)."
+                batchBannerMessage = "Stopped after creating \(succeeded) small \(succeeded == 1 ? "copy" : "copies")."
             } else if failed > 0 {
-                batchBannerMessage = "Created \(succeeded) proxy(s); \(failed) failed."
+                batchBannerMessage = "Created \(succeeded) small \(succeeded == 1 ? "copy" : "copies"); \(failed) failed."
             } else {
-                batchBannerMessage = "Created compressed proxies for all \(succeeded) item(s)."
+                batchBannerMessage = "Created small copies for all \(succeeded) item(s)."
             }
             if succeeded > 0 && !cancelled {
                 LocalProxySyncManager.shared.startPrefetchIfNeeded(for: photos, settings: settings)
@@ -2025,7 +2025,7 @@ struct ServerGalleryView: View {
                                 Circle()
                                     .fill(isSelected ? Color.white : PhotoHubPalette.orange)
                                     .frame(width: 6, height: 6)
-                                Text("Needs Proxy (\(unproxiedPhotos.count))")
+                                Text("Needs Small Copy (\(unproxiedPhotos.count))")
                                     .font(.caption.weight(.bold).monospacedDigit())
                             }
                             .foregroundColor(isSelected ? .white : PhotoHubPalette.deepOrange)
@@ -3150,7 +3150,7 @@ private struct ServerPhotoDetailView: View {
                                         ProgressView()
                                             .tint(PhotoHubPalette.orange)
                                             .scaleEffect(0.85)
-                                        Text("Loading video proxy…")
+                                        Text("Loading small video…")
                                             .font(.caption.weight(.semibold))
                                             .foregroundColor(lightboxInk)
                                     }
@@ -3164,10 +3164,10 @@ private struct ServerPhotoDetailView: View {
                         } else if item.isVideo && item.needsProxy {
                             VStack(spacing: 12) {
                                 SunnyMascotView(mood: .happy, size: 78)
-                                Text("No Video Proxy Yet")
+                                Text("No Small Video Copy Yet")
                                     .font(.headline.weight(.bold))
                                     .foregroundColor(lightboxInk)
-                                Text("Tap Create Video Proxy below to generate a lightweight playable MP4 & thumbnail.")
+                                Text("Tap Create Small Video below to make a fast-loading copy for browsing.")
                                     .font(.caption)
                                     .foregroundColor(lightboxMuted)
                                     .multilineTextAlignment(.center)
@@ -3260,7 +3260,7 @@ private struct ServerPhotoDetailView: View {
                                 Button {
                                     Task { await updateOriginalProtection(!isOriginalProtected) }
                                 } label: {
-                                    Label(isOriginalProtected ? "Allow Re-Proxy" : "Protect Original", systemImage: isOriginalProtected ? "lock.open" : "lock.shield")
+                                    Label(isOriginalProtected ? "Allow Shrinking" : "Keep Full Quality", systemImage: isOriginalProtected ? "lock.open" : "lock.shield")
                                 }
                             }
 
@@ -3422,7 +3422,7 @@ private struct ServerPhotoDetailView: View {
                                             .background(PhotoHubPalette.rose.opacity(0.18), in: Capsule())
                                     } else {
                                         let proxyTint = currentPhoto.needsProxy ? PhotoHubPalette.warmAmber : PhotoHubPalette.mint
-                                        Text(currentPhoto.needsProxy ? "Needs Proxy" : (smallStr.map { "Proxy \($0)" } ?? "Proxy Ready"))
+                                        Text(currentPhoto.needsProxy ? "Needs Small Copy" : (smallStr.map { "Small Copy \($0)" } ?? "Small Copy Ready"))
                                             .font(.caption2.weight(.bold).monospacedDigit())
                                             .foregroundColor(proxyTint)
                                             .padding(.horizontal, 9)
@@ -3477,7 +3477,7 @@ private struct ServerPhotoDetailView: View {
                                             .font(.caption2.weight(.medium))
                                             .foregroundColor(lightboxMuted)
                                         Spacer()
-                                        Button("Allow Re-Proxy") {
+                                        Button("Allow Shrinking") {
                                             Task { await updateOriginalProtection(false) }
                                         }
                                         .font(.caption2.weight(.bold))
@@ -3510,7 +3510,7 @@ private struct ServerPhotoDetailView: View {
                                     } label: {
                                         HStack(spacing: 6) {
                                             Image(systemName: "wand.and.stars")
-                                            Text(currentPhoto.isVideo ? "Create Video Proxy" : "Create Proxy")
+                                            Text(currentPhoto.isVideo ? "Create Small Video" : "Create Small Copy")
                                         }
                                         .font(.caption.weight(.bold))
                                         .foregroundColor(PhotoHubPalette.warmAmber)
@@ -3569,7 +3569,7 @@ private struct ServerPhotoDetailView: View {
                                         HStack(spacing: 4) {
                                             Image(systemName: currentPhoto.isVideo ? "video" : "photo")
                                                 .font(.caption.weight(.bold))
-                                            Text("Proxy")
+                                            Text("Small Copy")
                                                 .font(.caption.weight(.bold))
                                         }
                                         .foregroundColor(lightboxInk)
@@ -3833,8 +3833,8 @@ private struct ServerPhotoDetailView: View {
     private func createProxyForCurrentItem() async {
         isBusy = true
         busyLabel = currentPhoto.isVideo
-            ? "Creating compressed MP4 video proxy..."
-            : "Creating compressed proxy..."
+            ? "Creating small video copy…"
+            : "Creating small copy…"
         saveMessage = nil
         videoUnavailableNote = nil
         defer {
@@ -3860,9 +3860,9 @@ private struct ServerPhotoDetailView: View {
                 avPlayer.play()
             }
 
-            saveMessage = "Compressed proxy created and stored on server & local cache."
+            saveMessage = "Small copy created and saved in Cloud."
         } catch {
-            saveMessage = "Proxy creation failed: \(error.localizedDescription)"
+            saveMessage = "Couldn't create small copy: \(error.localizedDescription)"
         }
     }
 
@@ -3908,7 +3908,7 @@ private struct ServerPhotoDetailView: View {
                             PhotoHubAPIClient.recordDirectS3Failure()
                             startStreamingVideoProxy(forHash: hash, forceProxy: true)
                         } else {
-                            videoUnavailableNote = "No compressed video proxy on server yet. Tap Create Video Proxy below, or Share Original."
+                            videoUnavailableNote = "No small video copy yet. Tap Create Small Video below, or Share Original."
                         }
                     default:
                         break
@@ -3974,7 +3974,7 @@ private struct ServerPhotoDetailView: View {
 
     private func saveCompressedProxyToPhotos() async {
         isBusy = true
-        busyLabel = "Saving proxy to Photos..."
+        busyLabel = "Saving small copy to Photos…"
         saveMessage = nil
         defer {
             isBusy = false
@@ -4025,7 +4025,7 @@ private struct ServerPhotoDetailView: View {
                 }
 
                 if videoURL == nil, !photo.needsProxy {
-                    busyLabel = "Downloading compressed MP4 proxy..."
+                    busyLabel = "Downloading small video…"
                     let client = PhotoHubAPIClient(settings: settings)
                     let downloaded = try await client.downloadVideoProxyToTempFile(hash: photo.hash)
                     tempDownloadURL = downloaded
@@ -4033,14 +4033,14 @@ private struct ServerPhotoDetailView: View {
                 }
 
                 if let videoURL {
-                    busyLabel = "Saving video proxy to Photos..."
+                    busyLabel = "Saving small video to Photos…"
                     _ = try await PhotoLibraryService.saveServerProxyToPhotosAsync(
                         photo: photo,
                         videoURL: videoURL
                     )
                     let sizeBytes = (try? videoURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map { Int64($0) } ?? 0
                     let sizeStr = ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file)
-                    saveMessage = "Saved compressed video proxy (\(sizeStr)) to Photos."
+                    saveMessage = "Saved small video copy (\(sizeStr)) to Photos."
                     return
                 }
             }
@@ -4063,7 +4063,7 @@ private struct ServerPhotoDetailView: View {
                 return
             }
 
-            busyLabel = "Saving proxy to Photos..."
+            busyLabel = "Saving small copy to Photos…"
             _ = try await PhotoLibraryService.saveServerProxyToPhotosAsync(
                 photo: photo,
                 imageData: dataToSave
@@ -4154,7 +4154,7 @@ private struct ServerPhotoDetailView: View {
             replaceCurrentPhoto(updated)
             saveMessage = protected
                 ? "Protected: this original won't be auto re-proxied."
-                : "Unlocked: this photo can be compressed into a proxy again."
+                : "Unlocked: this photo can be shrunk to a small copy again."
         } catch {
             saveMessage = "Failed to update protection: \(error.localizedDescription)"
         }
@@ -4319,7 +4319,7 @@ private struct PhotoInfoDetailSheet: View {
                     )
                     if let proxySz = photo.videoProxySize ?? photo.proxySize, proxySz > 0 {
                         infoRow(
-                            "Proxy Size",
+                            "Small Copy Size",
                             ByteCountFormatter.string(fromByteCount: proxySz, countStyle: .file)
                         )
                     }
@@ -4862,8 +4862,8 @@ private struct RestoreMissingProxiesSheetView: View {
 
             if !targetItems.isEmpty {
                 let estStr = ByteCountFormatter.string(fromByteCount: estimatedDownloadBytes, countStyle: .file)
-                let liveLabel = restoreLiveAsLive ? "\(liveMissingCount) Live Photo(s) (full Live)" : "\(liveMissingCount) Live Photo(s) (static proxy)"
-                Text("\(liveLabel), \(staticPhotoMissingCount) static photo(s) (proxy), \(videoMissingCount) video(s)")
+                let liveLabel = restoreLiveAsLive ? "\(liveMissingCount) Live Photo(s) (with motion)" : "\(liveMissingCount) Live Photo(s) (small still)"
+                Text("\(liveLabel), \(staticPhotoMissingCount) photo(s) (small copy), \(videoMissingCount) video(s)")
                     .font(.caption.weight(.semibold))
                     .foregroundColor(PhotoHubPalette.ink)
 
@@ -4877,9 +4877,16 @@ private struct RestoreMissingProxiesSheetView: View {
                         .foregroundColor(PhotoHubPalette.ink)
                 }
 
-                Toggle("Restore Live Photos as Live", isOn: $restoreLiveAsLive)
-                    .tint(PhotoHubPalette.orange)
-                    .font(.subheadline.weight(.semibold))
+                Toggle(isOn: $restoreLiveAsLive) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Include motion & sound")
+                            .font(.subheadline.weight(.semibold))
+                        Text("Uses more phone space than a still photo")
+                            .font(.caption2)
+                            .foregroundColor(PhotoHubPalette.muted)
+                    }
+                }
+                .tint(PhotoHubPalette.orange)
 
                 Toggle("Include Videos", isOn: $includeVideos)
                     .tint(PhotoHubPalette.orange)
@@ -4891,8 +4898,8 @@ private struct RestoreMissingProxiesSheetView: View {
                         .padding(.top, 2)
                     Text(
                         restoreLiveAsLive
-                            ? "Live Photos restore as full native Live Photos by default; static photos restore as lightweight proxies. Restored items keep original dates & GPS and won't be re-uploaded."
-                            : "Live Photos will restore as static proxies to save space. Full Live originals remain safe on your Home Server."
+                            ? "Live Photos download with full motion & sound; other photos download as small copies. Uses much less space — you can grab full quality anytime."
+                            : "Uses much less space by downloading small copies. Full quality Live Photos stay safe in Cloud and can be downloaded anytime."
                     )
                     .font(.caption)
                     .foregroundColor(PhotoHubPalette.muted)
@@ -4904,7 +4911,7 @@ private struct RestoreMissingProxiesSheetView: View {
                 Button {
                     startRestoreLoop()
                 } label: {
-                    Text("Restore \(targetItems.count) Missing Item(s)")
+                    Text("Download Small Copies (\(targetItems.count))")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(PhotoHubPrimaryButtonStyle())
@@ -4947,7 +4954,7 @@ private struct RestoreMissingProxiesSheetView: View {
             VStack(alignment: .leading, spacing: 6) {
                 summaryRow("Restored", count: restoredCount, color: PhotoHubPalette.mint)
                 summaryRow("Already on Phone", count: alreadyOnPhoneCount, color: PhotoHubPalette.muted)
-                summaryRow("Pending Proxy / Skipped", count: skippedPendingCount, color: PhotoHubPalette.warmAmber)
+                summaryRow("Preparing Small Copy / Skipped", count: skippedPendingCount, color: PhotoHubPalette.warmAmber)
                 summaryRow("Failed", count: failedCount, color: PhotoHubPalette.rose)
             }
             .padding(12)

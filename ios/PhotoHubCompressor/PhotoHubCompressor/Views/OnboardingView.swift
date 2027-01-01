@@ -621,7 +621,7 @@ private struct UploadFlowAnimationView: View {
                     Image(systemName: "iphone")
                         .font(.title3.weight(.bold))
                         .foregroundColor(PhotoHubPalette.ink)
-                    Text("SHA-256 Verified Upload")
+                    Text("Verified Full-Quality Upload")
                         .font(.caption.weight(.bold))
                         .foregroundColor(PhotoHubPalette.ink)
                 }
@@ -673,7 +673,7 @@ private struct OptimizeStorageAnimationView: View {
                                 .foregroundColor(optimized ? PhotoHubPalette.mint : PhotoHubPalette.orange)
                         }
                         .frame(width: 82, height: 82)
-                        Text(optimized ? "Preview · 2 MB" : "Original · 48 MB")
+                        Text(optimized ? "Small Copy · 2 MB" : "Full Quality · 48 MB")
                             .font(.caption2.weight(.heavy).monospacedDigit())
                             .foregroundColor(optimized ? PhotoHubPalette.mint : PhotoHubPalette.deepOrange)
                     }

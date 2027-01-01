@@ -12063,6 +12063,7 @@ test('98. S3 SSD Staging Buffer + Drain Worker: offline staging, Range/filename 
 
   const ctx = await startTestServer({
     userKeys: 'buf_98:alice',
+    adminKey: 'admin_98_secret',
     storageBackend: 's3',
     storageMode: 's3',
     s3Endpoint,
@@ -12089,6 +12090,7 @@ test('98. S3 SSD Staging Buffer + Drain Worker: offline staging, Range/filename 
   });
 
   const headers = { 'X-API-Key': 'buf_98' };
+  const adminHeaders = { 'X-API-Key': 'buf_98', 'X-Admin-Key': 'admin_98_secret' };
   const waitFor = async (predicate, timeoutMs = 4000) => {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
@@ -12140,18 +12142,18 @@ test('98. S3 SSD Staging Buffer + Drain Worker: offline staging, Range/filename 
 
   // 3. Exhausted retries mark record as "failed" WITHOUT deleting staged file
   const reachedFailed = await waitFor(async () => {
-    const status = await (await ctx.request('/api/storage/buffer-status', { headers })).json();
+    const status = await (await ctx.request('/api/storage/buffer-status', { headers: adminHeaders })).json();
     return status.failedCount >= 1;
   });
   assert.equal(reachedFailed, true, 'Staged upload should transition to failed after exhausting retries');
-  const bufStatusFailed = await (await ctx.request('/api/storage/buffer-status', { headers })).json();
+  const bufStatusFailed = await (await ctx.request('/api/storage/buffer-status', { headers: adminHeaders })).json();
   assert.equal(bufStatusFailed.enabled, true);
   assert.equal(bufStatusFailed.stagingFiles, 1, 'Staged file MUST NOT be deleted on failure');
   assert.ok(bufStatusFailed.lastDrainError);
 
   // 4. Bring Garage S3 online and trigger POST /api/storage/drain/retry-failed -> drains, verifies HeadObject, moves to cache/
   s3FailWrites = false;
-  const retryRes = await ctx.request('/api/storage/drain/retry-failed', { method: 'POST', headers });
+  const retryRes = await ctx.request('/api/storage/drain/retry-failed', { method: 'POST', headers: adminHeaders });
   assert.equal(retryRes.status, 200);
   assert.equal((await retryRes.json()).requeued, 1);
 
@@ -12335,6 +12337,7 @@ test('99. S3 SSD LRU Read Cache: cold MISS->HIT, Range bypass, pinned device-pro
   // Cache budget = 5000 bytes so 3 x 2200-byte originals trigger deterministic LRU eviction
   const ctx = await startTestServer({
     userKeys: 'lru_99:bob',
+    adminKey: 'admin_99_secret',
     storageBackend: 's3',
     storageMode: 's3',
     s3Endpoint,
@@ -12360,6 +12363,7 @@ test('99. S3 SSD LRU Read Cache: cold MISS->HIT, Range bypass, pinned device-pro
   });
 
   const headers = { 'X-API-Key': 'lru_99' };
+  const adminHeaders = { 'X-API-Key': 'lru_99', 'X-Admin-Key': 'admin_99_secret' };
   const ssd = ctx.app.locals.ssdBufferService;
   const waitFor = async (predicate, timeoutMs = 4000) => {
     const deadline = Date.now() + timeoutMs;
@@ -12495,7 +12499,7 @@ test('99. S3 SSD LRU Read Cache: cold MISS->HIT, Range bypass, pinned device-pro
   assert.equal(await ssd.findCacheFile(coldKey), null, 'Oldest unpinned original must be evicted once reader releases');
   assert.ok(await ssd.findCacheFile(putProxyJson.deviceProxyPath), 'Pinned device proxy must survive LRU eviction');
 
-  const statusAfterEvict = await (await ctx.request('/api/storage/buffer-status', { headers })).json();
+  const statusAfterEvict = await (await ctx.request('/api/storage/buffer-status', { headers: adminHeaders })).json();
   assert.ok(statusAfterEvict.pinnedProxyBytes >= proxyBytes.length);
 
   // 4. Permanent delete of Live Photo primary cascades to paired_video and cleans staging/, cache/, cache_entries & S3
@@ -12711,4 +12715,178 @@ test('100. Static reusable storage-pool & share links, rotate reset, and batch P
   const singleJson = await singleRes.json();
   assert.equal(singleJson.exists, true);
   assert.equal(singleJson.hash, up1.hash);
+});
+
+test('101. Role separation on storage health endpoints (401/403 ADMIN_REQUIRED vs 200 admin) & user-scoped my-sync-status', async (t) => {
+  const s3Objects = new Map();
+  let s3FailWrites = true;
+
+  const mockS3 = http.createServer((req, res) => {
+    const parsed = new URL(req.url, 'http://127.0.0.1');
+    const parts = parsed.pathname.replace(/^\/+/, '').split('/');
+    const key = parts.slice(1).map((p) => decodeURIComponent(p)).join('/');
+    if (req.method === 'PUT') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        if (s3FailWrites) {
+          res.statusCode = 503;
+          res.end('<Error><Code>ServiceUnavailable</Code></Error>');
+          return;
+        }
+        s3Objects.set(key, {
+          buffer: Buffer.concat(chunks),
+          contentType: req.headers['content-type'] || 'application/octet-stream',
+        });
+        res.statusCode = 200;
+        res.setHeader('ETag', '"etag-101"');
+        res.end();
+      });
+      return;
+    }
+    if (req.method === 'HEAD') {
+      const obj = s3Objects.get(key);
+      if (!obj) {
+        res.statusCode = 404;
+        res.end();
+        return;
+      }
+      res.statusCode = 200;
+      res.setHeader('Content-Length', String(obj.buffer.length));
+      res.end();
+      return;
+    }
+    res.statusCode = 404;
+    res.end();
+  });
+
+  await new Promise((r) => mockS3.listen(0, '127.0.0.1', r));
+  const s3Endpoint = `http://127.0.0.1:${mockS3.address().port}`;
+
+  const ctx = await startTestServer({
+    userKeys: 'alice_101:alice101,bob_101:bob101',
+    adminKey: 'super_admin_101',
+    storageBackend: 's3',
+    storageMode: 's3',
+    s3Endpoint,
+    s3Bucket: 'garage-role-101',
+    s3Region: 'garage',
+    s3AccessKeyId: 'GK_101',
+    s3SecretAccessKey: 'SECRET_101',
+    s3ForcePathStyle: true,
+    s3SsdBufferEnabled: true,
+    vpsStagingMaxBytes: 5 * 1024 * 1024,
+    vpsCacheMaxBytes: 5 * 1024 * 1024,
+    vpsMinFreeBytes: 1024,
+    stagingDrainPollMs: 40,
+    stagingDrainMaxRetries: 1,
+    stagingDrainBackoffMs: [15],
+    ssdBufferStatfsFn: async () => ({ freeBytes: 500 * 1024 * 1024 }),
+    rateLimitEnabled: false,
+  });
+
+  t.after(async () => {
+    await ctx.cleanup();
+    if (typeof mockS3.closeAllConnections === 'function') mockS3.closeAllConnections();
+    await new Promise((r) => mockS3.close(r));
+  });
+
+  const aliceHeaders = { 'X-API-Key': 'alice_101' };
+  const bobHeaders = { 'X-API-Key': 'bob_101' };
+  const adminHeaders = { 'X-API-Key': 'alice_101', 'X-Admin-Key': 'super_admin_101' };
+
+  // 1. Unauthenticated requests -> 401
+  assert.equal((await ctx.request('/api/storage/buffer-status')).status, 401);
+  assert.equal((await ctx.request('/api/storage/drain/retry-failed', { method: 'POST' })).status, 401);
+  assert.equal((await ctx.request('/api/storage/my-sync-status')).status, 401);
+
+  // 2. Authenticated non-admin -> 403 ADMIN_REQUIRED on both admin infrastructure endpoints
+  const nonAdminBuf = await ctx.request('/api/storage/buffer-status', { headers: aliceHeaders });
+  assert.equal(nonAdminBuf.status, 403);
+  const nonAdminBufJson = await nonAdminBuf.json();
+  assert.equal(nonAdminBufJson.success, false);
+  assert.equal(nonAdminBufJson.code, 'ADMIN_REQUIRED');
+
+  const nonAdminRetry = await ctx.request('/api/storage/drain/retry-failed', { method: 'POST', headers: bobHeaders });
+  assert.equal(nonAdminRetry.status, 403);
+  const nonAdminRetryJson = await nonAdminRetry.json();
+  assert.equal(nonAdminRetryJson.success, false);
+  assert.equal(nonAdminRetryJson.code, 'ADMIN_REQUIRED');
+
+  // 3. Upload a staged item as Alice while Garage S3 is down -> transitions to failed
+  const aliceBytes = Buffer.from('\xff\xd8\xff\xe0ALICE-ROLE-101-BYTES\xff\xd9', 'latin1');
+  const aliceSha = crypto.createHash('sha256').update(aliceBytes).digest('hex');
+  const upRes = await ctx.request('/api/upload', {
+    method: 'POST',
+    headers: {
+      ...aliceHeaders,
+      'Content-Type': 'image/jpeg',
+      'X-File-Name': 'ALICE_101.jpg',
+      'X-File-Sha256': aliceSha,
+    },
+    body: aliceBytes,
+  });
+  assert.equal(upRes.status, 200);
+
+  // Wait for Alice's item to reach failed
+  const deadline = Date.now() + 3000;
+  let aliceSync = null;
+  while (Date.now() < deadline) {
+    aliceSync = await (await ctx.request('/api/storage/my-sync-status', { headers: aliceHeaders })).json();
+    if (aliceSync.failedCount >= 1) break;
+    await new Promise((r) => setTimeout(r, 30));
+  }
+
+  // 4. GET /api/storage/my-sync-status returns ONLY per-user counts + acceptingUploads (zero VPS infra fields)
+  assert.equal(aliceSync.success, true);
+  assert.equal(aliceSync.failedCount, 1);
+  assert.equal(aliceSync.pendingCount, 0);
+  assert.equal(aliceSync.syncingCount, 0);
+  assert.equal(aliceSync.acceptingUploads, true);
+  assert.deepEqual(
+    Object.keys(aliceSync).sort(),
+    ['acceptingUploads', 'failedCount', 'pendingCount', 'success', 'syncingCount']
+  );
+
+  // Bob's my-sync-status MUST NOT see Alice's failed upload
+  const bobSync = await (await ctx.request('/api/storage/my-sync-status', { headers: bobHeaders })).json();
+  assert.equal(bobSync.success, true);
+  assert.equal(bobSync.pendingCount, 0);
+  assert.equal(bobSync.syncingCount, 0);
+  assert.equal(bobSync.failedCount, 0);
+  assert.equal(bobSync.acceptingUploads, true);
+
+  // 5. Authenticated Admin -> 200 on buffer-status (includes perUserCache array) & 200 on retry-failed
+  const adminBufRes = await ctx.request('/api/storage/buffer-status', { headers: adminHeaders });
+  assert.equal(adminBufRes.status, 200);
+  const adminBuf = await adminBufRes.json();
+  assert.equal(adminBuf.enabled, true);
+  assert.equal(adminBuf.failedCount, 1);
+  assert.ok(Array.isArray(adminBuf.perUserCache));
+
+  s3FailWrites = false;
+  const adminRetryRes = await ctx.request('/api/storage/drain/retry-failed', {
+    method: 'POST',
+    headers: adminHeaders,
+  });
+  assert.equal(adminRetryRes.status, 200);
+  assert.equal((await adminRetryRes.json()).requeued, 1);
+
+  // Wait for drain to finish -> Alice's my-sync-status returns all zeros, and perUserCache shows alice101
+  const syncDeadline = Date.now() + 3000;
+  let aliceDone = null;
+  while (Date.now() < syncDeadline) {
+    aliceDone = await (await ctx.request('/api/storage/my-sync-status', { headers: aliceHeaders })).json();
+    if (aliceDone.pendingCount === 0 && aliceDone.syncingCount === 0 && aliceDone.failedCount === 0) break;
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  assert.equal(aliceDone.pendingCount, 0);
+  assert.equal(aliceDone.syncingCount, 0);
+  assert.equal(aliceDone.failedCount, 0);
+
+  const adminAfter = await (await ctx.request('/api/storage/buffer-status', { headers: adminHeaders })).json();
+  assert.ok(
+    adminAfter.perUserCache.some((u) => u.userFolder === 'alice101' && u.files >= 1 && u.totalBytes >= aliceBytes.length),
+    `Expected perUserCache to include alice101, got ${JSON.stringify(adminAfter.perUserCache)}`
+  );
 });

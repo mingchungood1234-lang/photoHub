@@ -591,6 +591,41 @@ class SsdBufferService {
     return { totalFiles, totalBytes, pinnedBytes, unpinnedBytes };
   }
 
+  _getPerUserCacheBreakdown(limit = 50) {
+    if (!this.enabled) return [];
+    if (this.cacheIndex && typeof this.cacheIndex.getPerUserBreakdown === 'function') {
+      return this.cacheIndex.getPerUserBreakdown(limit);
+    }
+    const byUser = new Map();
+    for (const row of this._memCacheMap.values()) {
+      const slash = String(row.s3Key || '').indexOf('/');
+      const userFolder = slash > 0 ? row.s3Key.slice(0, slash) : '_root';
+      const entry = byUser.get(userFolder) || {
+        userFolder,
+        files: 0,
+        totalBytes: 0,
+        pinnedBytes: 0,
+        unpinnedBytes: 0,
+      };
+      entry.files += 1;
+      entry.totalBytes += Number(row.sizeBytes) || 0;
+      if (row.isPinned) entry.pinnedBytes += Number(row.sizeBytes) || 0;
+      else entry.unpinnedBytes += Number(row.sizeBytes) || 0;
+      byUser.set(userFolder, entry);
+    }
+    return Array.from(byUser.values())
+      .sort((a, b) => b.totalBytes - a.totalBytes)
+      .slice(0, limit);
+  }
+
+  async isAcceptingUploads() {
+    if (!this.enabled) return true;
+    if (this._stagingBytes >= this.stagingMaxBytes) return false;
+    const freeDiskBytes = await this.getFreeDiskBytes();
+    if (freeDiskBytes !== null && freeDiskBytes <= this.minFreeBytes) return false;
+    return true;
+  }
+
   _listOldestUnpinned(limit = 100) {
     if (this.cacheIndex) {
       return this.cacheIndex.listOldestUnpinned(limit);
@@ -815,6 +850,7 @@ class SsdBufferService {
   async getStatus() {
     const freeDiskBytes = await this.getFreeDiskBytes();
     const cacheSummary = this._getCacheSummary();
+    const perUserCache = this._getPerUserCacheBreakdown();
     return {
       enabled: this.enabled,
       stagingFiles: this._stagingFiles.size,
@@ -826,6 +862,7 @@ class SsdBufferService {
       pinnedProxyBytes: cacheSummary.pinnedBytes,
       freeDiskBytes,
       minFreeBytes: this.minFreeBytes,
+      perUserCache,
     };
   }
 

@@ -25,17 +25,26 @@ enum APIClientError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalidServerURL:
-            return "Server connection is not configured for this build."
+            return "Cloud connection isn't configured in this build."
         case .httpError(let code, let message):
+            if code == 413 {
+                return "This file is too large for this connection. Connect via your direct home/Tailscale route or split into smaller parts."
+            }
+            if code == 503 {
+                return "Home storage is offline. Uploads are paused to keep your photos safe and will retry when it's back online."
+            }
+            if code == 507 {
+                return "Upload queue is busy right now. Wait a few minutes and try again."
+            }
             return "Server returned HTTP \(code): \(message)"
-        case .homeNodeOffline(let message):
-            return message.isEmpty ? "Home storage node is offline." : message
-        case .stagingBufferFull(let message):
-            return message.isEmpty ? "Server staging buffer is temporarily full. Retrying with backoff." : message
+        case .homeNodeOffline:
+            return "Home storage is offline. Uploads are paused to keep your photos safe and will retry when it's back online."
+        case .stagingBufferFull:
+            return "Upload queue is busy right now. Wait a few minutes and try again."
         case .checksumNotConfirmed(let detail):
-            return "Backend did not confirm master checksum: \(detail)"
+            return "Cloud couldn't verify the uploaded file (\(detail))."
         case .invalidResponse:
-            return "Unexpected response from PhotoHub server."
+            return "Unexpected response from photoHub Cloud."
         }
     }
 }

@@ -1000,7 +1000,7 @@ private fun OnePhotoTestRunStage(
                         TestRunStepRow(
                             number = 2,
                             label = "Verifying backup integrity",
-                            detail = if (step2Status == TestStepStatus.DONE) "SHA-256 & server record confirmed" else null,
+                            detail = if (step2Status == TestStepStatus.DONE) "Full-quality copy confirmed in Cloud" else null,
                             status = step2Status
                         )
                         val sizeDetail = if (beforeBytes != null && afterBytes != null) {
@@ -1008,7 +1008,7 @@ private fun OnePhotoTestRunStage(
                         } else null
                         TestRunStepRow(
                             number = 3,
-                            label = "Saving compressed local proxy",
+                            label = "Saving small copy to Gallery",
                             detail = sizeDetail,
                             status = step3Status
                         )

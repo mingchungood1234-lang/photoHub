@@ -428,6 +428,33 @@ class SqliteCacheIndex {
     };
   }
 
+  getPerUserBreakdown(limit = 50) {
+    if (this.closed) return [];
+    const safeLimit = Math.max(1, Math.min(200, Number(limit) || 50));
+    const stmt = this.db.prepare(`
+      SELECT
+        CASE
+          WHEN INSTR(s3_key, '/') > 1 THEN SUBSTR(s3_key, 1, INSTR(s3_key, '/') - 1)
+          ELSE '_root'
+        END AS user_folder,
+        COUNT(*) AS files,
+        COALESCE(SUM(size_bytes), 0) AS total_bytes,
+        COALESCE(SUM(CASE WHEN is_pinned = 1 THEN size_bytes ELSE 0 END), 0) AS pinned_bytes,
+        COALESCE(SUM(CASE WHEN is_pinned = 0 THEN size_bytes ELSE 0 END), 0) AS unpinned_bytes
+      FROM cache_entries
+      GROUP BY user_folder
+      ORDER BY total_bytes DESC
+      LIMIT ?
+    `);
+    return stmt.all(safeLimit).map((r) => ({
+      userFolder: String(r.user_folder || '_root'),
+      files: Number(r.files) || 0,
+      totalBytes: Number(r.total_bytes) || 0,
+      pinnedBytes: Number(r.pinned_bytes) || 0,
+      unpinnedBytes: Number(r.unpinned_bytes) || 0,
+    }));
+  }
+
   close() {
     if (this.closed) return;
     this.closed = true;

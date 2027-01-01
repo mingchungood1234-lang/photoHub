@@ -300,7 +300,7 @@ class PhotoUploadWorker(
             commitGate?.cancelAll()
 
             if (transientStoragePause.get()) {
-                bgManager.updateSummary("Storage temporarily busy/offline — retrying automatically")
+                bgManager.updateSummary("Home storage offline or busy — retrying automatically")
                 return Result.retry()
             }
 

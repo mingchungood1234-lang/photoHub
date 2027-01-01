@@ -333,7 +333,7 @@ struct DuplicateCleanerSheet: View {
                     .foregroundColor(PhotoHubPalette.ink)
                     .lineLimit(1)
 
-                Text(item.isProxy ? "Proxy" : "\(item.pixelWidth)×\(item.pixelHeight)")
+                Text(item.isProxy ? "Small Copy" : "\(item.pixelWidth)×\(item.pixelHeight)")
                     .font(.system(size: 10, weight: .medium))
                     .foregroundColor(PhotoHubPalette.muted)
                     .lineLimit(1)

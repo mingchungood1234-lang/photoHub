@@ -128,13 +128,13 @@ struct SharedStorageView: View {
         } message: {
             Text("You will return to your own storage plan. Your photos and videos will NOT be deleted.")
         }
-        .alert("Reset Static Invite Link?", isPresented: $showResetLinkConfirm) {
-            Button("Reset Link", role: .destructive) {
+        .alert("Replace Invite Link?", isPresented: $showResetLinkConfirm) {
+            Button("Replace Link", role: .destructive) {
                 Task { await rotateInvite() }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Resetting creates a new static invite link and immediately invalidates the old link for anyone who hasn't joined yet.")
+            Text("Makes a new link and turns off the old one for anyone who hasn't joined yet. Current members stay in your pool.")
         }
         .sheet(item: $editingMember) { member in
             editCapSheet(member: member)
@@ -241,10 +241,10 @@ struct SharedStorageView: View {
         return cardContainer {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Static Pool Invite Link")
+                    Text("Invite Link")
                         .font(.subheadline.weight(.bold))
                         .foregroundColor(PhotoHubPalette.ink)
-                    Text(slotsFull ? "All \(pool.effectiveMaxFriends) friend slots are full." : String(format: "Reusable link · Up to %.1f GB available", freeGb))
+                    Text(slotsFull ? "All \(pool.effectiveMaxFriends) friend slots are full." : String(format: "Same link works anytime · Up to %.1f GB available", freeGb))
                         .font(.caption)
                         .foregroundColor(PhotoHubPalette.muted)
                 }
@@ -262,7 +262,7 @@ struct SharedStorageView: View {
                     Button(role: .destructive) {
                         showResetLinkConfirm = true
                     } label: {
-                        Label("Reset Link", systemImage: "arrow.triangle.2.circlepath")
+                        Label("Replace Link", systemImage: "arrow.triangle.2.circlepath")
                     }
                     .disabled(isWorking)
                 } label: {
@@ -274,7 +274,7 @@ struct SharedStorageView: View {
 
             if let link = staticLink {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Reusable — stays active until you reset it")
+                    Text("Same link works anytime until you replace it")
                         .font(.caption2.weight(.semibold))
                         .foregroundColor(PhotoHubPalette.muted)
                     Text(link)
@@ -319,7 +319,7 @@ struct SharedStorageView: View {
                 Button {
                     Task { await fetchStaticInvite() }
                 } label: {
-                    Label("Load Static Invite Link", systemImage: "link")
+                    Label("Show Invite Link", systemImage: "link")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(PhotoHubSoftButtonStyle())
@@ -657,7 +657,7 @@ struct SharedStorageView: View {
             if let updated = result.pool {
                 pool = updated
             }
-            toastMessage = "Static link reset. Old link revoked."
+            toastMessage = "Invite link replaced. Old link turned off."
         } catch {
             errorMessage = error.localizedDescription
         }

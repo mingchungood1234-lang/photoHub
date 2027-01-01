@@ -5222,3 +5222,271 @@ body.is-gallery-view .user-chip {
     grid-template-columns: 1fr;
   }
 }
+
+/* ==================== COLLAPSIBLE TECHNICAL DETAILS ==================== */
+
+.technical-details {
+  margin-top: 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--canvas);
+  padding: 6px 10px;
+  font-size: 0.78rem;
+}
+
+.technical-details > summary {
+  cursor: pointer;
+  font-weight: 700;
+  color: var(--muted);
+  user-select: none;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.technical-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.technical-details > summary::after {
+  content: '▾';
+  font-size: 0.82rem;
+  opacity: 0.8;
+  transition: transform 0.16s ease;
+}
+
+.technical-details[open] > summary::after {
+  transform: rotate(180deg);
+}
+
+.technical-details-body {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.technical-details-pre {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.72rem;
+  line-height: 1.45;
+  color: var(--muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-x: auto;
+  max-width: 100%;
+  user-select: text;
+}
+
+.technical-details-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* ==================== USER SYNC STATUS PILL ==================== */
+
+.user-sync-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  font-size: 0.76rem;
+  font-weight: 700;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.user-sync-pill .sync-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--muted);
+  flex-shrink: 0;
+}
+
+.user-sync-pill--ok {
+  color: var(--mint);
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+.user-sync-pill--ok .sync-dot {
+  background: var(--mint);
+}
+
+.user-sync-pill--pending {
+  color: var(--ink);
+  border-color: var(--border);
+}
+
+.user-sync-pill--pending .sync-dot {
+  background: #3b82f6;
+}
+
+.user-sync-pill--warn {
+  color: #d97706;
+  border-color: rgba(245, 158, 11, 0.4);
+}
+
+.user-sync-pill--warn .sync-dot {
+  background: #f59e0b;
+}
+
+.user-sync-pill--danger {
+  color: var(--rose);
+  border-color: rgba(244, 63, 94, 0.4);
+}
+
+.user-sync-pill--danger .sync-dot {
+  background: var(--rose);
+}
+
+/* ==================== ADMIN SERVER STORAGE HEALTH PANEL ==================== */
+
+.admin-storage-card {
+  margin-top: 14px;
+  padding: 14px;
+  border-radius: 16px;
+  border: 1px solid var(--border);
+  background: var(--canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.admin-storage-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.admin-storage-head-sub {
+  font-size: 0.78rem;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+.admin-storage-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.admin-metric-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.admin-metric-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.admin-metric-title {
+  font-size: 0.84rem;
+  font-weight: 800;
+  color: var(--ink);
+}
+
+.admin-metric-val {
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.admin-metric-sub {
+  font-size: 0.74rem;
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+.admin-bar-track {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--canvas);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.admin-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #3b82f6;
+  transition: width 0.25s ease;
+}
+
+.admin-bar-fill--neutral {
+  background: #64748b;
+}
+
+.admin-bar-fill--blue {
+  background: #3b82f6;
+}
+
+.admin-bar-fill--amber {
+  background: #f59e0b;
+}
+
+.admin-bar-fill--red {
+  background: var(--rose);
+}
+
+.admin-sub-breakdown {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 4px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+  font-size: 0.74rem;
+}
+
+.admin-sub-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--muted);
+}
+
+.admin-sub-row strong {
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.admin-user-cache-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.75rem;
+}
+
+.admin-user-cache-table th,
+.admin-user-cache-table td {
+  text-align: left;
+  padding: 5px 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+.admin-user-cache-table th {
+  color: var(--muted);
+  font-weight: 700;
+}

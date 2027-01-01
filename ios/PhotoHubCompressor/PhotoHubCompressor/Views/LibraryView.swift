@@ -383,12 +383,12 @@ struct LibraryView: View {
                 if let pause = cp.pauseReason {
                     return "\(pause.displayTitle) · \(done)/\(max(1, cp.totalCandidates))"
                 }
-                return "\(done)/\(max(1, cp.totalCandidates)) · Staging \(stagedStr)"
+                return "\(done)/\(max(1, cp.totalCandidates)) · Temp space \(stagedStr)"
             }
             if cp.sessionFinishedAt != nil && cp.totalCandidates > 0 {
-                return "Last run: \(cp.completedCount) uploaded · 0 MB staging"
+                return "Last run: \(cp.completedCount) uploaded · 0 B temp space"
             }
-            return "Plug in on Wi-Fi · bounded \(settings.nightBackupWindowLimitMB >= 1024 ? "1 GB" : "\(settings.nightBackupWindowLimitMB) MB") staging"
+            return "Back up large batches while you sleep · max \(settings.nightBackupWindowLimitMB >= 1024 ? "1 GB" : "\(settings.nightBackupWindowLimitMB) MB") temp"
         }()
 
         return Button {
@@ -402,7 +402,7 @@ struct LibraryView: View {
                     .background(PhotoHubPalette.orange.opacity(0.13), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(cp.isActive ? "Night Backup Active" : "Start Night Backup")
+                    Text(cp.isActive ? "Overnight Backup Running" : "Overnight Backup")
                         .font(.subheadline.weight(.bold))
                         .foregroundColor(PhotoHubPalette.ink)
                     Text(subtitle)
@@ -545,7 +545,7 @@ struct LibraryView: View {
                             showingProxyDetectorPicker = true
                         }
                     } label: {
-                        Label("Check or Restore Proxy", systemImage: "magnifyingglass")
+                        Label("Check or Restore Small Copy", systemImage: "magnifyingglass")
                     }
                     .disabled(viewModel.isInspectingGalleryPicks || viewModel.isProcessing)
 
@@ -579,7 +579,7 @@ struct LibraryView: View {
                         showingMoreToolsSheet = false
                         viewModel.scanLibrary()
                     } label: {
-                        Label("Scan Library Now", systemImage: "arrow.clockwise")
+                        Label("Check New Photos", systemImage: "arrow.clockwise")
                     }
                     .disabled(viewModel.isScanning || viewModel.isProcessing)
                 }
@@ -649,9 +649,14 @@ struct LibraryView: View {
                                     viewModel.scanLibrary()
                                 }
                             )) {
-                                Text("Include restored originals (\(viewModel.restoredOriginalsCount))")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundColor(PhotoHubPalette.ink)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Also shrink downloaded originals (\(viewModel.restoredOriginalsCount))")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundColor(PhotoHubPalette.ink)
+                                    Text("Off by default so full-quality copies you downloaded stay untouched")
+                                        .font(.caption2)
+                                        .foregroundColor(PhotoHubPalette.muted)
+                                }
                             }
                             .tint(PhotoHubPalette.orange)
                             .disabled(viewModel.isScanning || viewModel.isProcessing)
@@ -797,11 +802,21 @@ struct LibraryView: View {
                 .padding(.vertical, 8)
                 .background(PhotoHubPalette.mint.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             } else {
-                Picker("Mode", selection: $keepLocalProxyInPhotos) {
-                    Text("Keep Proxy").tag(true)
-                    Text("Delete Only").tag(false)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("After backing up, keep:")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(PhotoHubPalette.muted)
+                    Picker("After backing up, keep:", selection: $keepLocalProxyInPhotos) {
+                        Text("Small copy").tag(true)
+                        Text("Cloud only").tag(false)
+                    }
+                    .pickerStyle(.segmented)
+                    Text(keepLocalProxyInPhotos
+                         ? "Browse photos offline. Turn off to store in Cloud only."
+                         : "Frees maximum phone space. Full quality stays in Cloud.")
+                        .font(.caption2)
+                        .foregroundColor(PhotoHubPalette.muted)
                 }
-                .pickerStyle(.segmented)
 
                 if viewModel.restoredOriginalsCount > 0 || viewModel.includeRestoredOriginals {
                     Toggle(isOn: Binding(
@@ -811,15 +826,20 @@ struct LibraryView: View {
                             viewModel.scanLibrary()
                         }
                     )) {
-                        HStack(spacing: 6) {
-                            Text("Include restored originals")
-                                .font(.caption.weight(.semibold))
-                                .foregroundColor(PhotoHubPalette.ink)
-                            if viewModel.restoredOriginalsCount > 0 {
-                                Text("(\(viewModel.restoredOriginalsCount))")
-                                    .font(.caption.weight(.bold))
-                                    .foregroundColor(PhotoHubPalette.orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text("Also shrink downloaded originals")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(PhotoHubPalette.ink)
+                                if viewModel.restoredOriginalsCount > 0 {
+                                    Text("(\(viewModel.restoredOriginalsCount))")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundColor(PhotoHubPalette.orange)
+                                }
                             }
+                            Text("Off by default so full-quality copies you downloaded stay untouched")
+                                .font(.caption2)
+                                .foregroundColor(PhotoHubPalette.muted)
                         }
                     }
                     .tint(PhotoHubPalette.orange)
@@ -841,8 +861,8 @@ struct LibraryView: View {
                 Image(systemName: (!isBackupOnlyMode && keepLocalProxyInPhotos) ? "sparkles" : "icloud.and.arrow.up.fill")
                 Text(
                     isBackupOnlyMode
-                    ? "Back Up \(viewModel.selectedCount) (Keep Originals)"
-                    : (keepLocalProxyInPhotos ? "Compress \(viewModel.selectedCount)" : "Backup \(viewModel.selectedCount)")
+                    ? "Back Up \(viewModel.selectedCount) (Full Quality)"
+                    : (keepLocalProxyInPhotos ? "Back Up & Free Space (\(viewModel.selectedCount))" : "Back Up \(viewModel.selectedCount)")
                 )
                 .font(.headline.weight(.bold))
             }
@@ -1055,10 +1075,10 @@ private struct GalleryProxyInspectionSheet: View {
                         .padding(.vertical, 4)
                     }
                 } header: {
-                    Text(proxyCount > 0 ? "\(proxyCount) Proxy · \(items.count) Checked" : "\(items.count) Original")
+                    Text(proxyCount > 0 ? "\(proxyCount) Small Copy · \(items.count) Checked" : "\(items.count) Full Quality")
                 }
             }
-            .navigationTitle("Proxy Check")
+            .navigationTitle("Small Copy Check")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -1079,9 +1099,9 @@ private struct GalleryProxyInspectionSheet: View {
     private func verdictBadge(for kind: GalleryMediaKind) -> some View {
         let (title, color): (String, Color) = {
             switch kind {
-            case .proxy: return ("PROXY", PhotoHubPalette.orange)
-            case .originalBackedUp: return ("ORIGINAL · SYNCED", PhotoHubPalette.mint)
-            case .originalUnbacked: return ("ORIGINAL", PhotoHubPalette.muted)
+            case .proxy: return ("SMALL COPY", PhotoHubPalette.orange)
+            case .originalBackedUp: return ("FULL QUALITY · BACKED UP", PhotoHubPalette.mint)
+            case .originalUnbacked: return ("FULL QUALITY", PhotoHubPalette.muted)
             case .unknown: return ("UNKNOWN", PhotoHubPalette.muted)
             }
         }()
@@ -1116,16 +1136,16 @@ private struct CleanupPreviewSheet: View {
                             .font(.title2)
                             .foregroundColor(PhotoHubPalette.mint)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Free Up ~\(sizeStr)")
+                            Text("Confirm Photos to Remove")
                                 .font(.headline.weight(.heavy))
                                 .foregroundColor(PhotoHubPalette.ink)
-                            Text("\(stagedItems.count) backed-up original\(stagedItems.count == 1 ? "" : "s") SHA-256 verified on server")
+                            Text("Full quality is already safe in Cloud · frees ~\(sizeStr)")
                                 .font(.caption)
                                 .foregroundColor(PhotoHubPalette.muted)
                         }
                         Spacer()
                     }
-                    Text("Review the verified items below before Apple Photos asks to remove the local copies.")
+                    Text("Review \(stagedItems.count) backed-up item\(stagedItems.count == 1 ? "" : "s") below before Photos asks to remove the phone copies (recoverable from Recently Deleted).")
                         .font(.caption)
                         .foregroundColor(PhotoHubPalette.muted)
                 }
@@ -1166,7 +1186,7 @@ private struct CleanupPreviewSheet: View {
                     Button {
                         onConfirmDelete()
                     } label: {
-                        Label("Free ~\(sizeStr) Now", systemImage: "trash")
+                        Label("Remove from iPhone (~\(sizeStr))", systemImage: "trash")
                             .font(.headline.weight(.bold))
                             .frame(maxWidth: .infinity)
                     }
@@ -1182,7 +1202,7 @@ private struct CleanupPreviewSheet: View {
                 .padding(16)
                 .background(PhotoHubPalette.card)
             }
-            .navigationTitle("Ready to Free Space")
+            .navigationTitle("Confirm Photos to Remove")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {

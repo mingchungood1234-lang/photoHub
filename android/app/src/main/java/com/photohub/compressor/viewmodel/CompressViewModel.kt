@@ -936,7 +936,7 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
                         it.copy(
                             isLoadingCleanupPreview = false,
                             cleanupPreviewItems = null,
-                            statusBanner = "No items passed the 4-step backup & local proxy verification gate yet."
+                            statusBanner = "No backed-up items are ready to remove yet."
                         )
                     }
                 }
@@ -1019,7 +1019,7 @@ class CompressViewModel(application: Application) : AndroidViewModel(application
                     _uiState.update {
                         it.copy(
                             isAwaitingDeleteConfirmation = false,
-                            statusBanner = "Skipped cleanup: items must pass 4-step backup & proxy verification first."
+                            statusBanner = "Wait until backup verification finishes before removing phone copies."
                         )
                     }
                 }
